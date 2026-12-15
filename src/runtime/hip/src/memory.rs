@@ -1164,6 +1164,16 @@ impl IndexSpec {
     pub fn fits_i32(&self) -> bool {
         self.signed || (self.mask == u32::MAX && self.bound <= 1 << 31)
     }
+
+    /// Whether this spec admits every value `other` admits, so indices of
+    /// `other` may be copied into a buffer of this spec
+    /// ([`Stream::copy_indices`](crate::Stream::copy_indices)).
+    pub fn covers(&self, other: &IndexSpec) -> bool {
+        self.mask == other.mask
+            && other.bound <= self.bound
+            && (!self.signed || other.fits_i32())
+            && (self.padded || !other.padded)
+    }
 }
 
 /// The source of kernel-written indices that are valid only together with
@@ -1289,6 +1299,13 @@ impl DeviceIndices {
         }
     }
 
+    /// Turns the indices into an immutable [`IndexTensor`] that every stream
+    /// may read, waiting for `stream` (the home stream) as
+    /// [`DeviceBuffer::freeze`] does.
+    pub fn freeze(self, stream: &Stream) -> Result<IndexTensor, HipError> {
+        Ok(IndexTensor { values: self.buffer.freeze(stream)?, spec: self.spec })
+    }
+
     /// Records that the values in `range` were computed from `derivation`.
     ///
     /// # Safety
@@ -1363,6 +1380,43 @@ impl DeviceIndexPair {
             values: self.buffer.slice(range),
             spec,
             generation: self.generation,
+            derived: None,
+        }
+    }
+}
+
+/// Immutable device indices that every stream may read, for constant index
+/// tables (a model's token lists, for example): frozen [`DeviceIndices`]
+/// ([`DeviceIndices::freeze`]), whose values keep their [`IndexSpec`].
+#[derive(Clone)]
+pub struct IndexTensor {
+    values: DeviceTensor<u32>,
+    spec: IndexSpec,
+}
+
+impl IndexTensor {
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn spec(&self) -> IndexSpec {
+        self.spec
+    }
+
+    pub fn view(&self) -> IndexSlice<'_> {
+        IndexSlice { values: self.values.view(), spec: self.spec, generation: 0, derived: None }
+    }
+
+    /// Sub-view; panics on an out-of-range request, like slice indexing.
+    pub fn slice(&self, range: Range<usize>) -> IndexSlice<'_> {
+        IndexSlice {
+            values: self.values.slice(range),
+            spec: self.spec,
+            generation: 0,
             derived: None,
         }
     }
@@ -1695,7 +1749,40 @@ impl<T: DeviceCopy> Drop for PinnedBuffer<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bf16, Derivation, F16};
+    use super::{Bf16, Derivation, F16, IndexSpec};
+
+    /// A spec covers another when it admits every value the other does:
+    /// a lower bound, no padding where it has none, and signed values only
+    /// from a spec whose values fit an `i32`.
+    #[test]
+    fn specs_cover_the_values_they_admit() {
+        let table = IndexSpec::below(1000).padded().signed();
+        assert!(table.covers(&table));
+        assert!(table.covers(&IndexSpec::below(10)));
+        assert!(table.covers(&IndexSpec::below(1000).padded()));
+        assert!(!table.covers(&IndexSpec::below(1001)));
+        assert!(!IndexSpec::below(1000).covers(&IndexSpec::below(10).padded()));
+        assert!(!IndexSpec::below(u32::MAX).signed().covers(&IndexSpec::below(u32::MAX)));
+        assert!(!table.covers(&IndexSpec::below(10).masked(0xFFFF)));
+        // Every value a covered spec admits, the covering one admits.
+        let specs = [
+            IndexSpec::below(3),
+            IndexSpec::below(3).padded(),
+            IndexSpec::below(1 << 31).signed(),
+            IndexSpec::below(u32::MAX),
+            IndexSpec::below(5).masked(0xF).padded(),
+            IndexSpec::below(7).masked(0xF),
+        ];
+        for a in specs {
+            for b in specs {
+                if a.covers(&b) {
+                    for value in [0, 2, 4, 6, 15, 16, 1 << 31, u32::MAX - 1, u32::MAX] {
+                        assert!(!b.admits(value) || a.admits(value), "{a:?} {b:?} {value}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn geometry_derivations_name_their_producer_and_tag() {

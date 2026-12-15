@@ -1309,7 +1309,7 @@ pub struct Qwen4expEngine {
     /// naming it: the host reads only that it stops.
     stop_token: i32,
     /// Rows one verification writes past the frontier.
-    max_speculative: u32,
+    max_verify: u32,
     expanded_q8_0: usize,
     device_probe: DeviceProbe,
 }
@@ -1461,7 +1461,7 @@ impl Qwen4expEngine {
             identity: component_identity,
             mode,
             stop_token: stop_token as i32,
-            max_speculative,
+            max_verify: model.max_verify(),
             expanded_q8_0: model.expanded_q8_0_tensors(),
             steps,
             batch_fallbacks: model.batch_fallback_log(),
@@ -1577,8 +1577,9 @@ impl Qwen4expEngine {
 
     /// One request's round (`DecodeStep`): a one-token budget selects from
     /// the frontier and appends the token, as the runner's single-token
-    /// steps; a wider one runs an MTP cycle of the whole remaining budget,
-    /// whose policy recognizes a short tail.
+    /// steps; a wider one runs a cycle of the whole remaining budget, whose
+    /// policy recognizes a short tail: drafts and their verification, or
+    /// without a drafter the grammar's forced tokens (Gufo #1855).
     fn round_alone(&self, lane: &mut RoundLane<'_, Qwen4expSession>) -> Result<Round> {
         let state = &mut *lane.state;
         if lane.budget <= 1 {
@@ -1611,7 +1612,10 @@ impl Qwen4expEngine {
                     lane.stop_at_eos,
                     1,
                 )
-                .map_err(|e| runtime(format!("{} MTP decode failed: {e}", self.name)))?
+                .map_err(|e| {
+                    let what = if self.drafts() { "MTP decode" } else { "decode" };
+                    runtime(format!("{} {what} failed: {e}", self.name))
+                })?
         };
         Ok(self.round(decoded, &before, &state.session.statistics()))
     }
@@ -1832,6 +1836,13 @@ impl Engine for Qwen4expEngine {
         self.drafts().then_some(self as &dyn Speculation<Qwen4expSession>)
     }
 
+    /// Without a drafter, a greedy constrained request's round verifies the
+    /// grammar's forced tokens after its anchor in one pass
+    /// (`Model::append_forced_span`, Gufo #1855).
+    fn constrained_speculation(&self) -> Option<&dyn Speculation<Qwen4expSession>> {
+        (!self.drafts()).then_some(self as &dyn Speculation<Qwen4expSession>)
+    }
+
     fn images(&self) -> Option<&Qwen4expImages> {
         self.images.as_ref()
     }
@@ -1893,7 +1904,7 @@ impl Speculation<Qwen4expSession> for Qwen4expEngine {
     }
 
     fn round_rows(&self) -> usize {
-        self.max_speculative as usize
+        self.max_verify as usize
     }
 
     fn concurrency(&self) -> Concurrency {

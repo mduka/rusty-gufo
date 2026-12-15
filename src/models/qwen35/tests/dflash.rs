@@ -198,7 +198,7 @@ fn propose(
     sampling: Option<(f32, &mut u64)>,
 ) -> Proposal {
     let position = sequence.len() as u32 - 1;
-    draft.propose(ctx, sequence, position, 7, sampling, None).unwrap()
+    draft.propose(ctx, sequence, position, 7, sampling, None, None).unwrap()
 }
 
 /// Greedy requests may start copying after 12 matching tokens only once the
@@ -465,6 +465,7 @@ fn batched_penalized_proposals_match_single_sessions() {
                     limit(index),
                     sampled.then_some((temperatures[index], &mut expected_rng[index])),
                     Some(&penalties[index]),
+                    None,
                 )
                 .unwrap();
             accepted[index] = (index % 4).min(proposal.tokens.len());
@@ -509,6 +510,7 @@ fn batched_penalized_proposals_match_single_sessions() {
                                 sampling: (temperatures[index] > 0.0)
                                     .then_some((temperatures[index], rng)),
                                 penalties: Some(&penalties[index]),
+                                sampler: None,
                             }
                         })
                         .collect();
@@ -534,6 +536,7 @@ fn batched_penalized_proposals_match_single_sessions() {
                     max_tokens: limit(index),
                     sampling: (temperatures[index] > 0.0).then_some((temperatures[index], rng)),
                     penalties: Some(&penalties[index]),
+                    sampler: None,
                 })
                 .collect();
             Draft::propose_batch(&mut ctx, &mut requests).unwrap()

@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use gufo_core::json_constraint::{ConstraintVocabulary, JsonConstraint, Piece, TokenConstraint};
 use gufo_core::sampling::SamplingConfig;
 use gufo_core::text::{
     ContinuationInputPrefix, ErrorKind, GenerationErrorCode, PromptTooLong, TextSchedulingProfile,
@@ -145,6 +146,143 @@ fn multi_token_decode_publishes_draft_metrics_and_disables_prefix_reuse() {
     control.wait_for_invalidations(1);
     let second = wait(&mut submit(&scheduler, &[7, 70], 2));
     assert!(!second.cache_hit, "runner-disabled prefix reuse cannot retain speculative state");
+}
+
+/// A greedy request constrained to `{}`: the fake decodes 100, 101, ...
+/// after prompt `[1]`, which the vocabulary spells `{` and `}`.
+fn constrained_config(pieces: &[(u32, &str)]) -> SamplingConfig {
+    let schema = gufo_core::json::parse_str(
+        r#"{"type":"object","properties":{},"additionalProperties":false}"#,
+    )
+    .expect("schema");
+    let grammar = JsonConstraint::compile(&schema, false).expect("grammar");
+    let vocabulary = ConstraintVocabulary::new(256, |token| {
+        let text = pieces
+            .iter()
+            .find(|&&(id, _)| id == token)
+            .map_or_else(|| vec![token as u8], |&(_, piece)| piece.as_bytes().to_vec());
+        Ok(Piece { text, stop: false })
+    })
+    .expect("vocabulary");
+    SamplingConfig {
+        constraint: Some(Arc::new(TokenConstraint::new(grammar, Arc::new(vocabulary)))),
+        ..SamplingConfig::default()
+    }
+}
+
+fn submit_sampled(
+    scheduler: &Scheduler,
+    prompt: &[Token],
+    max_tokens: usize,
+    sampling: &SamplingConfig,
+) -> SchedulerRequest {
+    scheduler
+        .submit(prompt.to_vec(), max_tokens, sampling, None, false, RequestMetadata::default())
+        .expect("submit")
+}
+
+/// A runner without multi-token decode takes multi-token steps only for
+/// greedy constrained requests decoding alone; others keep one-token steps
+/// (Gufo #1855).
+#[test]
+fn constrained_multi_token_decode_routes_greedy_constrained_requests() {
+    let control =
+        FakeControl::new(Config { constrained_multi_token_decode: true, ..Config::default() });
+    let scheduler = scheduler(&control, 1);
+    let constrained = constrained_config(&[(100, "{"), (101, "}")]);
+
+    let greedy = wait(&mut submit_sampled(&scheduler, &[1], 2, &constrained));
+    assert_eq!(
+        greedy.tokens,
+        expected_tokens(1, 2),
+        "constrained multi-token steps keep the trajectory"
+    );
+    assert_eq!(greedy.draft_rounds, 1, "a greedy constrained request decodes through decode_step");
+
+    let plain = wait(&mut submit(&scheduler, &[1], 2));
+    assert!(
+        plain.tokens == expected_tokens(1, 2) && plain.draft_rounds == 0,
+        "an unconstrained request keeps one-token steps"
+    );
+
+    let sampled = SamplingConfig { temperature: 0.7, seed: 3, ..constrained };
+    let drawn = wait(&mut submit_sampled(&scheduler, &[1], 2, &sampled));
+    assert!(
+        drawn.tokens == expected_tokens(1, 2) && drawn.draft_rounds == 0,
+        "a sampled constrained request keeps one-token steps"
+    );
+}
+
+/// Two constrained requests whose multi-token steps publish their previews
+/// and then wait at their complete-prompt captures, which the test holds.
+fn previewed_pair(
+    config: Config,
+    sampling: &SamplingConfig,
+) -> (GenerationResult, GenerationResult) {
+    let entered = Arc::new(Semaphore::default());
+    let release = Arc::new(Semaphore::default());
+    let held = Arc::new(AtomicUsize::new(0));
+    let previews = config.previews.clone();
+    let callback = {
+        let (entered, release) = (entered.clone(), release.clone());
+        Arc::new(move || {
+            if previews.load(Ordering::SeqCst) != 0 && held.fetch_add(1, Ordering::SeqCst) < 2 {
+                entered.release();
+                release.acquire();
+            }
+        })
+    };
+    let control = FakeControl::new(Config {
+        max_context: 4096,
+        constrained_multi_token_decode: true,
+        preview_first_token: true,
+        supports_batched_advance: true,
+        snapshot_callback: Some(callback),
+        ..config
+    });
+    let scheduler = chunked(&control, 2, 2);
+    let mut a = submit_sampled(&scheduler, &[1, 10], 2, sampling);
+    let mut b = submit_sampled(&scheduler, &[2, 20], 2, sampling);
+    assert!(
+        entered.try_acquire_for(TEST_TIMEOUT) && entered.try_acquire_for(TEST_TIMEOUT),
+        "both captures start after their previews"
+    );
+    release.release_n(2);
+    (wait(&mut a), wait(&mut b))
+}
+
+/// Constrained requests' multi-token steps publish their previewed first
+/// tokens, then wait for their prompt snapshots; the plain batched step that
+/// resumes them together advances those tokens without publishing them
+/// again (Gufo #1855).
+#[test]
+fn previewed_tokens_join_plain_batch() {
+    let constrained = constrained_config(&[(100, "{"), (101, "}"), (200, "{"), (201, "}")]);
+    let (a, b) = previewed_pair(Config::default(), &constrained);
+    assert!(
+        a.tokens == expected_tokens(1, 2) && b.tokens == expected_tokens(2, 2),
+        "each previewed token is published once"
+    );
+}
+
+/// As above, with a previewed stop: the preview already published its
+/// terminal logprobs, so the plain batch completes the request without
+/// publishing them again (Gufo #1855).
+#[test]
+fn previewed_stops_join_plain_batch() {
+    let constrained = SamplingConfig { logprobs: Some(2), ..constrained_config(&[]) };
+    let (a, b) = previewed_pair(Config { stop_after: Some(0), ..Config::default() }, &constrained);
+    assert!(
+        a.tokens.is_empty()
+            && b.tokens.is_empty()
+            && a.finish_reason == FinishReason::Stop
+            && b.finish_reason == FinishReason::Stop,
+        "previewed stops end their requests"
+    );
+    assert!(
+        a.logprobs.len() == 1 && b.logprobs.len() == 1,
+        "each previewed stop publishes its terminal logprobs once"
+    );
 }
 
 /// A runner without prefix reuse captures nothing, so neither the snapshot

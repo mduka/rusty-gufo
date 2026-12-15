@@ -15,6 +15,9 @@ pub(super) struct Worker<R: TextModelRunner> {
     pub(super) skip_final_advance: bool,
     pub(super) incremental_text_is_exact: bool,
     pub(super) multi_token_decode: bool,
+    /// Greedy constrained requests decoding alone take multi-token steps
+    /// without `multi_token_decode` (Gufo #1855).
+    pub(super) constrained_multi_token_decode: bool,
     pub(super) batched_multi_token_decode: bool,
     pub(super) batched_multi_token_decode_max_width: usize,
     pub(super) log_progress: bool,

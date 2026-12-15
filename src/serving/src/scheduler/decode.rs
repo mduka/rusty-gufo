@@ -5,7 +5,9 @@ use super::*;
 impl<R: TextModelRunner> Worker<R> {
     pub(super) fn step_decode(&mut self, work: &mut Work<R>) {
         self.consecutive_active_prefill_chunks = 0;
-        if self.multi_token_decode {
+        if self.multi_token_decode
+            || (self.constrained_multi_token_decode && work.greedy_constrained())
+        {
             // A batched plain advance can defer a published token for
             // snapshot capture. The multi-token step rejects a pending token,
             // so advance it first, as the plain path below does through

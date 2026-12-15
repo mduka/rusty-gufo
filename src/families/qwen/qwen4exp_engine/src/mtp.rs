@@ -20,7 +20,6 @@ use crate::executor::{
 use crate::forward::{AttentionControl, PrefetchWeights, at, at_mut};
 use crate::routes::{Error, launch_error};
 use crate::state::{DraftTable, PENALTY_ROWS, Session, VEC_BATCH};
-use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 /// Partial candidates per row of the argmax kernels (`kArgmaxParts`).
 const ARGMAX_PARTS: usize = 64;
@@ -199,9 +198,16 @@ impl Executor {
         let pool = if sparse { complete.saturating_sub(blocks) } else { 0 };
         let graph_pool = n / c.compress_ratio + 1;
         let graph = source == HiddenSource::Kept && n <= VEC_BATCH && pool <= graph_pool;
-        // Captured graphs bake in the head: key on the one this draft reads.
+        // Captured graphs bake in the head: key on the one this draft reads
+        // and on the draft table's extension groups (at most 16, bits 48 to
+        // 63).
         let subset =
             (token || candidates) && output.draft_subset && self.core.uses_draft_subset(session);
+        let extension = if subset {
+            session.mtp.as_ref().and_then(|m| m.draft.as_ref()).map_or(0, |t| t.extension)
+        } else {
+            0
+        };
         let key = u64::from(n)
             | (u64::from(hidden_row < 0) << 32)
             | (1 << 40)
@@ -210,6 +216,7 @@ impl Executor {
             | (u64::from(sparse) << 44)
             | (u64::from(kv_only) << 45)
             | (u64::from(subset) << 46)
+            | (u64::from(extension) << 48)
             | (u64::from(session.vision.rope().is_some()) << ROPE_KEY_BIT);
         self.core
             .upload_mtp_inputs(&self.stream, session, tokens, pos, hidden_row, source_rows)
@@ -532,7 +539,9 @@ impl Executor {
     /// row.
     pub fn read_verification_rows(&self, row: usize, logits: &mut [f32]) -> Result<(), String> {
         let vocab = self.config().vocab_size as usize;
-        let max = self.core.options.max_speculative as usize;
+        // A drafterless session's grammar verification has up to
+        // `max_verify` rows.
+        let max = self.core.options.max_verify as usize;
         if row >= max
             || logits.is_empty()
             || !logits.len().is_multiple_of(vocab)
@@ -1008,7 +1017,7 @@ impl Core {
             match small {
                 Some((table, draft)) => {
                     pass.draft_logits(draft, table, 0, token && !candidates)?;
-                    draft.prefix.rows + DRAFT_VOCAB_EXTRA_ROWS
+                    draft.prefix.rows + table.table_rows
                 }
                 None => {
                     pass.ctx.dense(
@@ -1047,14 +1056,14 @@ impl Core {
                 ids,
                 n,
                 prefix,
-                table.ids.view(),
-                DRAFT_VOCAB_EXTRA_ROWS,
+                table.ids.slice(0..table.table_rows as usize),
+                table.table_rows,
                 vocab,
             )
             .map_err(launch_error("draft ID remap"))
         };
         if candidates {
-            let count = MTP_CANDIDATES.min((prefix + DRAFT_VOCAB_EXTRA_ROWS) as usize);
+            let count = MTP_CANDIDATES.min((prefix + table.table_rows) as usize);
             remap(self.s.mtp_ids.slice_mut(0..count), count as u32)?;
         }
         if token {

@@ -11,6 +11,9 @@
 //!   leaves.
 //! - Where the engine promises it, states decoding together emit what each
 //!   emits alone.
+//! - A greedy request under a JSON schema emits the same tokens in steps of
+//!   many tokens, its drafts or the grammar's forced tokens verified in one
+//!   pass, as in one-token steps ([`check_constrained_steps`]).
 
 // Test code: a failed step is a failed check.
 #![allow(clippy::unwrap_used)]
@@ -22,6 +25,7 @@ use gufo_cache::{
     Adapter, Completion, ComponentId, ComponentKind, ComponentPosition, MutationGuard, Region,
     Result as CacheResult, Rows, TransferResult, first_chunk_row,
 };
+use gufo_core::json_constraint::{JsonConstraint, TokenConstraint};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::{
     TextModelRunner, TextPrefillPass, TextPrefillProgress, TextRunnerDecode, TextRunnerState, Token,
@@ -576,6 +580,70 @@ pub fn check_batch<E: Engine>(
     assert_eq!(together, alone, "states decoding together diverged from decoding alone");
     let positions: Vec<u32> = slots.iter().map(|s| s.engine().position()).collect();
     println!("batch of {width}: equal to decoding alone, at positions {positions:?}");
+}
+
+/// A greedy request under a JSON schema whose string the grammar forces and
+/// whose integer the model picks emits the same tokens in steps of up to
+/// `budget` tokens as in one-token steps, at most `max_tokens` of them
+/// (Gufo #1780, #1855). A runner whose rounds emit several tokens, or that
+/// verifies the grammar's forced tokens without a drafter, takes at least
+/// one wider step; an engine decoding in one-token rounds (the 27B without
+/// DFlash2) claims multi-token decoding but takes none.
+pub fn check_constrained_steps<E: Engine>(
+    runner: &EngineRunner<E>,
+    adapter: &InventoryAdapter<E>,
+    budget: usize,
+    max_tokens: usize,
+) {
+    let schema = gufo_core::json::parse_str(concat!(
+        r#"{"type":"object","required":["s","n"],"additionalProperties":false,"#,
+        r#""properties":{"s":{"enum":["the quick brown fox jumps over the lazy "#,
+        r#"dog and runs back home"]},"n":{"type":"integer"}}}"#,
+    ))
+    .unwrap();
+    let constraint = Arc::new(TokenConstraint::new(
+        JsonConstraint::compile(&schema, true).unwrap(),
+        Arc::new(runner.build_constraint_vocabulary().unwrap()),
+    ));
+    let config = SamplingConfig {
+        temperature: 0.0,
+        constraint: Some(constraint),
+        ..SamplingConfig::default()
+    };
+    let guard = Arc::new(Guard::default());
+    let prompt = prompt(runner, 64, 0x0c0f_fee5);
+    let decode = |budget: usize| {
+        let mut s = slot(adapter, &guard);
+        sync(runner, &mut s, &prompt);
+        runner.reconcile_state(&mut s, 0).unwrap();
+        let mut sampler = SamplerState::new(config.clone(), &prompt).unwrap();
+        let (mut tokens, mut widest) = (Vec::new(), 0);
+        while tokens.len() < max_tokens {
+            let step =
+                runner.decode_step(&mut s, budget.min(max_tokens - tokens.len()), &mut sampler);
+            let step = step.unwrap();
+            for selection in &step.selections {
+                sampler.accept(selection.token).unwrap();
+            }
+            widest = widest.max(step.selections.len());
+            tokens.extend(step.selections.iter().map(|selection| selection.token));
+            if step.stop {
+                break;
+            }
+        }
+        (tokens, widest)
+    };
+    let (stepped, _) = decode(1);
+    let (spanned, widest) = decode(budget);
+    assert_eq!(spanned, stepped, "a constrained greedy request diverged in wider steps");
+    let drafts = runner.engine().speculation().is_some_and(|rounds| rounds.max_tokens() > 1);
+    if drafts || runner.descriptor().capabilities.constrained_multi_token_decode {
+        assert!(widest > 1, "no step verified several tokens of the constrained request");
+    }
+    println!(
+        "constrained steps of {budget}: {} tokens equal one-token steps, widest step {widest}",
+        spanned.len()
+    );
 }
 
 /// Runs every check `conformance` names.

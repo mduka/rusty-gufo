@@ -154,16 +154,30 @@ impl<R: TextModelRunner> Worker<R> {
                 // step.
                 return Ok(Some(Instant::now()));
             }
+            // A multi-token step that then waited for its prompt snapshot
+            // may have published a previewed token or stop already
+            // (`prepare_first_snapshot`). Its capture holds the state until
+            // collected: the selection below needs it back.
+            if work.preview_stops && !self.prepare_first_snapshot(work)? {
+                return Ok(None);
+            }
+            if work.capture_held() && !work.runner()?.prepare_prompt_snapshot() {
+                work.decode_waits_for_capture = true;
+                return Ok(None);
+            }
             work.shared.set_phase(TextRequestPhase::Decoding);
             let decode_start = Instant::now();
             let selection = work.runner()?.select_next()?;
+            if work.preview_token.is_some_and(|token| token != selection.token) {
+                return Err(Error::runtime("first-token preview disagrees with decoding"));
+            }
             if selection.stop {
                 self.publish_terminal_logprobs(work, selection.logprobs.as_ref())?;
                 work.result.decode_ms += elapsed_ms(decode_start);
                 self.complete_success(work, FinishReason::Stop)?;
                 return Ok(None);
             }
-            if !self.publish_selection(work, &selection) {
+            if !self.publish_decoded_selection(work, &selection) {
                 return Ok(None);
             }
             work.result.decode_ms += elapsed_ms(decode_start);

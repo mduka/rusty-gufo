@@ -111,7 +111,8 @@ pub use mapped::{MappedFile, advise_random_access, huge_page_buffer};
 pub use memory::{
     Allocation, AllocationEvents, Bf16, Derivation, DeviceBuffer, DeviceCopy, DeviceIndexPair,
     DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, IndexSlice, IndexSliceMut,
-    IndexSpec, PinnedBuffer, QuantSlice, QuantTensor, SharedBytes, thread_allocation_events,
+    IndexSpec, IndexTensor, PinnedBuffer, QuantSlice, QuantTensor, SharedBytes,
+    thread_allocation_events,
 };
 pub use probe::{DeviceProbe, DeviceProbeStatus, exit_immediately};
 pub use queues::cap_hardware_queues;

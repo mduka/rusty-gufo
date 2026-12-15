@@ -137,7 +137,10 @@ The engine under the host's runner, AR and with DFlash2
 both required): checkpoints of 3, 1,031 and 4,700 tokens round-trip through
 the inventory adapter, a 4,700-token prefill in four layer groups equals the
 unsplit one, and four states decoding together emit what each emits alone
-(`gufo_engine_runner::testing::conformance`). `tests/component_adapter.rs`
+(`gufo_engine_runner::testing::conformance`); a greedy request under a JSON
+schema emits the same tokens in wide steps, DFlash2's drafts and the
+grammar's forced tokens verified in one pass, as in one-token steps
+(`check_constrained_steps`, Gufo #1780). `tests/component_adapter.rs`
 restores checkpoints at an inner boundary and at the prompt's end, with rows
 copied or borrowed from the live slot, into fresh and used slots, also on the
 copy engine, and continues with the tokens and log probabilities of the

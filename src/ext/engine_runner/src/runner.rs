@@ -904,6 +904,8 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
                 partial_prefill_retention: info.retains_cancelled_prefill,
                 prefill_rollback: info.prefill_rollback,
                 prefill_alignment: info.prefill_alignment.max(1),
+                constrained_multi_token_decode: !drafting
+                    && self.engine.constrained_speculation().is_some(),
             },
         }
     }
@@ -1233,6 +1235,17 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         self.fenced(slot, |slot| match self.engine.speculation() {
             Some(speculation) if self.rounds(slot, max_tokens) => {
                 self.round(speculation, slot, max_tokens, sampler)
+            }
+            // Without a drafter, a greedy constrained step still verifies
+            // the grammar's forced tokens in one pass (Gufo #1855).
+            None if max_tokens > 1
+                && sampler.has_constraint()
+                && !sampler.config().uses_random_sampling() =>
+            {
+                match self.engine.constrained_speculation() {
+                    Some(speculation) => self.round(speculation, slot, max_tokens, sampler),
+                    None => text::default_decode_step(self, slot, max_tokens, sampler),
+                }
             }
             _ => text::default_decode_step(self, slot, max_tokens, sampler),
         })

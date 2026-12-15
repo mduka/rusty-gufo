@@ -96,6 +96,12 @@ impl Model {
         self.executor.options().max_speculative
     }
 
+    /// Rows a verification takes at most: drafts in a speculative session,
+    /// grammar forced tokens in an autoregressive one (Gufo #1855).
+    pub(crate) fn max_verify(&self) -> u32 {
+        self.executor.options().max_verify
+    }
+
     /// The executor storage of an in-pass checkpoint a paused sync reached.
     pub(crate) fn checkpoint_storage(&self, slot: usize) -> Result<&CheckpointStorage, String> {
         self.executor.checkpoint_storage(slot)

@@ -668,6 +668,11 @@ fn start_backend<R: TextModelRunner>(
 ) -> Result<ScheduledBackend<R>> {
     report_load_stage(0.9, "Preparing sessions and cache");
     record_device_arch();
+    // Functional checks accept drafts in a drafterless mode only from a
+    // runner that verifies grammar forced tokens (tests/functional/run.py).
+    if runner.descriptor().capabilities.constrained_multi_token_decode {
+        logging::info("loader", "event=runner_capability constrained_multi_token_decode=on");
+    }
     let pool = TextRunnerPool::with_ram_cache(
         Arc::new(runner),
         session_count,

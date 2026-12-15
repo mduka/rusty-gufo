@@ -27,7 +27,6 @@ use crate::state::{
     ATTN_SPLITS, AttentionState, DraftTable, Host, LinearState, Q8tKey, ROLLBACK_ROWS, RollbackRow,
     SELECT_CHUNK, Scratch, VEC_BATCH,
 };
-use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 mod attention;
 mod hyper;

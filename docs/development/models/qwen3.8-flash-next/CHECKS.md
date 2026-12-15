@@ -64,6 +64,9 @@ adapter:
 - in-pass checkpoints equal the native in-pass restore and split passes;
 - keys keep the native rotation under dynamic YaRN, also in a capture of a
   session past the native context;
+- under dynamic YaRN a drafterless session's grammar-forced spans stop at
+  the level boundary and give the tokens and log probabilities of one-token
+  steps (`CheckDynamicYarnForcedSpan`, Gufo #1855);
 - image checkpoints restore only with their attachment;
 - a DFlash2 snapshot captured while another session decodes holds the live
   drafter window and continues exactly, and the peer's steps succeed
@@ -73,7 +76,10 @@ adapter:
 
 `conformance.rs` runs the host's checks, autoregressive and with MTP: round
 trips, refusals, lent rows, split prefills, and states decoding together
-emit what each emits alone.
+emit what each emits alone. A greedy request under a JSON schema emits the
+same tokens in wide steps as in one-token steps, autoregressive (the
+grammar's forced tokens), with MTP and with DFlash2
+(`check_constrained_steps`, Gufo #1780, #1855).
 
 ```sh
 cargo test -p gufo-qwen4exp --lib continuation

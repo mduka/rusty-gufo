@@ -21,7 +21,7 @@ use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoi
 use crate::config::Config;
 use crate::device::DeviceModel;
 use crate::dflash2::{self, Dflash2};
-use crate::dflash2_policy::{Calibration, Costs, Rate};
+use crate::dflash2_policy::{CHAIN_PRIOR, Calibration, ChainRatio, Costs, Rate};
 use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode};
 use crate::lookup::{self, LookupState, PromptLookup};
 use crate::model_traits::ModelTraits;
@@ -35,7 +35,10 @@ use crate::rope_scaling::{RopeScaling, validate_rope_scaling};
 use crate::snapshot::SnapshotInfo;
 use crate::state;
 use crate::weights::{GgufFiles, ModelTensors, MtpTensors};
-use gufo_qwen::draft_vocab::{DRAFT_VOCAB_EXTRA_ROWS, DraftVocab, draft_subset_allowed};
+use gufo_qwen::draft_vocab::{
+    DRAFT_EXTENSION_GROUPS, DRAFT_VOCAB_EXTRA_ROWS, DraftExtension, DraftVocab,
+    draft_subset_allowed,
+};
 
 mod batch;
 mod components;
@@ -62,6 +65,11 @@ const PREFILL_CHUNK_TOKENS: u32 = 4096;
 /// rows, the widest pass plus the indexer's top-k rows fills a 16,384-row
 /// ring.
 const WIDE_PREFILL_CHUNK_TOKENS: u32 = 14208;
+/// Rows an autoregressive session verifies at once: the anchor and the
+/// grammar's forced tokens after it ([`Model::append_forced_span`], Gufo
+/// #1855). Eight rows keep the decode-sized graph shapes and the seven
+/// rollback rows.
+const GRAMMAR_VERIFY_ROWS: u32 = 8;
 /// A prompt ending this close past a chunk finishes in that chunk: a
 /// separate tail pass costs about as much as this many more chunk rows
 ///.
@@ -218,6 +226,8 @@ pub struct Model {
     /// The special tokens above the draft prefix, ascending, when MTP drafts
     /// may use the small head ([`gufo_qwen::draft_vocab`]).
     draft_specials: Option<Vec<i32>>,
+    /// MTP: the draft table's on-demand extension groups by token ID.
+    draft_extension: DraftExtensionBits,
     /// The DFlash2 drafter, and those special tokens when it drafts from the
     /// draft vocabulary (its sessions' tables start with them).
     dflash: Option<Dflash2>,
@@ -232,6 +242,65 @@ pub struct Model {
     /// The tokenizer's `</think>` (`ThinkEndToken`), which closes the
     /// reasoning a sampled request's prompt lookup may copy from.
     think_end: Option<i32>,
+}
+
+/// The draft table's on-demand extension groups
+/// ([`ModelTraits::draft_extension`], Gufo #1872) by token ID: the bit of
+/// the group holding it and the bits of the groups it triggers
+/// (`draft_extension_group_`, `draft_extension_widens_`); empty without
+/// groups.
+#[derive(Debug, Default)]
+struct DraftExtensionBits {
+    group: Vec<u16>,
+    widens: Vec<u16>,
+}
+
+impl DraftExtensionBits {
+    fn at(bits: &[u16], id: i32) -> u32 {
+        usize::try_from(id).ok().and_then(|id| bits.get(id)).map_or(0, |&b| u32::from(b))
+    }
+
+    /// The bit vectors of `groups` over `vocab` token IDs, and the groups'
+    /// IDs in device order; refused unless the groups are disjoint and at
+    /// most [`DRAFT_EXTENSION_GROUPS`].
+    fn new(
+        groups: Vec<crate::model_traits::DraftExtensionGroup>,
+        vocab: usize,
+    ) -> Result<(Self, Vec<Vec<i32>>), String> {
+        if groups.len() > DRAFT_EXTENSION_GROUPS as usize {
+            return Err("too many draft extension groups".into());
+        }
+        let mut bits = Self { group: vec![0; vocab], widens: vec![0; vocab] };
+        let mut ids = Vec::with_capacity(groups.len());
+        for (g, group) in groups.into_iter().enumerate() {
+            let bit = 1u16 << g;
+            for id in group.triggers {
+                if let Some(widens) =
+                    usize::try_from(id).ok().and_then(|id| bits.widens.get_mut(id))
+                {
+                    *widens |= bit;
+                }
+            }
+            for &id in &group.ids {
+                match usize::try_from(id).ok().and_then(|id| bits.group.get_mut(id)) {
+                    Some(slot) if *slot == 0 => *slot = bit,
+                    _ => return Err("draft extension groups must be disjoint".into()),
+                }
+            }
+            ids.push(group.ids);
+        }
+        Ok((bits, ids))
+    }
+}
+
+impl DraftExtension for DraftExtensionBits {
+    fn group(&self, id: i32) -> u32 {
+        Self::at(&self.group, id)
+    }
+
+    fn widens(&self, id: i32) -> u32 {
+        Self::at(&self.widens, id)
+    }
 }
 
 /// Each token's shape (`TokenShape`): bit 0 when its text contains a line
@@ -321,6 +390,15 @@ pub struct Session {
     d2_cal_sampled: Calibration,
     d2_rate: Rate,
     d2_rate_sampled: Rate,
+    /// P(every DFlash2 draft survives | its calibrated estimate), observed
+    /// on cycles that verify grammar tokens after the drafts (Gufo #1780).
+    d2_chain_cal: Calibration,
+    d2_chain_cal_sampled: Calibration,
+    /// The same when the last draft is the drafter's own choice (ending a
+    /// string, picking a value): observed over estimated survivals, recent
+    /// cycles weighing most, since such guesses succeed or fail by context.
+    d2_free: ChainRatio,
+    d2_free_sampled: ChainRatio,
 }
 
 /// The first `</think>` the current request committed (Gufo #1814), found
@@ -463,6 +541,11 @@ struct PendingDecode {
     lookup: u32,
     lookup_start: usize,
     lookup_cap: usize,
+    /// Trailing chain tokens drafted from deterministic grammar prefixes,
+    /// and their row budget, identical in isolated and batched execution
+    /// (Gufo #1780).
+    grammar_draft: u32,
+    grammar_cap: usize,
     /// DFlash2 proposes this cycle's drafts ([`Model::d2_append`]); their
     /// positions' top-candidate probabilities feed the acceptance
     /// calibration.
@@ -470,8 +553,17 @@ struct PendingDecode {
     /// DFlash2 proposed drafts this cycle, verified or not: a cycle that
     /// verifies none still moves the long-run rate (Gufo #1836).
     d2_proposed: bool,
+    /// An MTP session's backoff step that verifies grammar forced tokens:
+    /// its kept tokens count as autoregressive tokens toward the length
+    /// controller's retry (Gufo #1855).
+    backoff: bool,
     d2_drafts: usize,
     d2_top: [f32; dflash2::MAX_DRAFT],
+    /// The calibrated estimate that every DFlash2 draft survives, when
+    /// grammar tokens follow them, and whether the last draft was the
+    /// drafter's own choice rather than a grammar literal.
+    d2_chain: f32,
+    d2_free_last: bool,
     /// The session's first row in a batched pass (`DecodeBatchImpl`).
     batch_offset: u32,
 }
@@ -502,10 +594,15 @@ impl Default for PendingDecode {
             lookup: 0,
             lookup_start: 0,
             lookup_cap: 0,
+            grammar_draft: 0,
+            grammar_cap: 0,
             d2: false,
             d2_proposed: false,
+            backoff: false,
             d2_drafts: 0,
             d2_top: [0.0; dflash2::MAX_DRAFT],
+            d2_chain: 1.0,
+            d2_free_last: false,
             batch_offset: 0,
         }
     }
@@ -657,6 +754,7 @@ impl Model {
         };
         let mut device = device;
         let mut draft_specials = None;
+        let mut draft_extension = DraftExtensionBits::default();
         let mut d2_specials = None;
         let dflash_path = options.dflash_model_path.clone();
         let draft_prefix = traits.draft_vocab_prefix();
@@ -675,8 +773,15 @@ impl Model {
                 // tables.
                 d2_specials = Some(specials);
             } else if specials.len() < DRAFT_VOCAB_EXTRA_ROWS as usize {
-                device.set_draft_vocab(&stream, draft_prefix, specials.clone())?;
+                // MTP: a request's table also takes each draft vocabulary
+                // extension group once the request commits one of the
+                // group's triggers (Gufo #1872).
+                let rows = device.output.rows;
+                let groups = traits.draft_extension(&tokenizer, draft_prefix, rows).groups;
+                let (bits, groups) = DraftExtensionBits::new(groups, rows as usize)?;
+                device.set_draft_vocab(&stream, draft_prefix, specials.clone(), groups)?;
                 draft_specials = Some(specials);
+                draft_extension = bits;
             }
         }
         drop(stream);
@@ -700,6 +805,16 @@ impl Model {
         } else {
             1
         };
+        let max_speculative = max_logit_rows;
+        // Without a drafter, sessions still verify grammar forced tokens.
+        // Their snapshots, cache identity and hidden rows keep
+        // `max_speculative` 1.
+        let (max_logit_rows, max_verify) = if max_logit_rows == 1 {
+            let rows = max_batch.min(GRAMMAR_VERIFY_ROWS);
+            (rows, rows)
+        } else {
+            (max_logit_rows, 0)
+        };
         let device = Arc::new(device);
         let executor = Executor::new(
             Arc::clone(&device),
@@ -709,7 +824,8 @@ impl Model {
                 max_batch,
                 narrow_batch: prefill_through_capacity(options.max_context),
                 max_logit_rows,
-                max_speculative: max_logit_rows,
+                max_speculative,
+                max_verify,
                 max_context: options.max_context,
                 dflash2_layers: spec.map_or([0; 5], |s| s.target_layers),
                 dflash2_mixed: spec.is_some_and(|s| s.feature == dflash2::Feature::MixedRead),
@@ -742,6 +858,7 @@ impl Model {
             batch_policy: BatchController::new(traits.mtp_costs()),
             vision,
             draft_specials,
+            draft_extension,
             dflash,
             d2_specials,
             expanded_q8_0,
@@ -942,13 +1059,11 @@ impl Model {
     }
 
     /// Worst-case private device state, the configured rollback cap
-    /// included.
+    /// included: rollback rows for the longest verification, drafts in a
+    /// speculative session, grammar forced tokens in an autoregressive one
+    /// (Gufo #1855).
     pub fn session_bytes(&self, mode: SessionMode, context: u32) -> usize {
-        let depth = if mode == SessionMode::Speculative {
-            self.executor.options().max_speculative - 1
-        } else {
-            0
-        };
+        let depth = self.executor.options().max_verify - 1;
         let drafter = match &self.dflash {
             Some(dflash) if mode == SessionMode::Speculative => dflash.state_bytes(),
             _ => 0,

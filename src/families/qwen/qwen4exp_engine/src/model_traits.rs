@@ -10,11 +10,32 @@
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
 
+use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_qwen::chat_template::Dialect;
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_PREFIX;
 
 use crate::config::{Config, Geometry};
 use crate::weights::{GgufFiles, ModelTensors, MtpTensors};
+
+/// A group of tokens above the draft prefix that a request's MTP draft
+/// table takes on demand, in whole (`DraftExtensionGroup`, Gufo #1872; see
+/// [`gufo_qwen::draft_vocab::DraftExtension`]): `ids` ascending above the
+/// prefix, and the `triggers`, anywhere in the vocabulary and ascending,
+/// whose first commit adds the group to the request's table. Groups are
+/// disjoint and at most [`gufo_qwen::draft_vocab::DRAFT_EXTENSION_GROUPS`].
+/// Only proposals change: the target verifies every drafted token over the
+/// full vocabulary, so greedy output does not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftExtensionGroup {
+    pub ids: Vec<i32>,
+    pub triggers: Vec<i32>,
+}
+
+/// A model's draft table extension groups (`DraftExtensionTokens`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DraftExtensionTokens {
+    pub groups: Vec<DraftExtensionGroup>,
+}
 
 /// Measured MTP cycle costs on gfx1151, in milliseconds per cohort
 /// (catch-up, recursive proposals and target verification; `MtpCostTable`):
@@ -144,6 +165,18 @@ pub trait ModelTraits: Debug + Send + Sync {
     /// (`DraftVocabPrefix`). Default: the Qwen draft-vocabulary prefix.
     fn draft_vocab_prefix(&self) -> u32 {
         DRAFT_VOCAB_PREFIX
+    }
+
+    /// The MTP draft table's on-demand extensions over output rows
+    /// `[prefix, vocab)` (`DraftExtension`, Gufo #1872). Default: none, so
+    /// every table keeps its fixed rows.
+    fn draft_extension(
+        &self,
+        _tokenizer: &QwenTokenizer,
+        _prefix: u32,
+        _vocab: u32,
+    ) -> DraftExtensionTokens {
+        DraftExtensionTokens::default()
     }
 
     /// A greedy request decoding alone does not verify the final proposal

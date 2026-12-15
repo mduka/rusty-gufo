@@ -65,14 +65,20 @@ impl Session {
         self.begin_d2_request();
     }
 
-    /// A request's own DFlash2 copy trust, sampled calibration and sampled
-    /// long-run rate (`ResetSampledDraftPolicy`): sampled widths learn
-    /// within the request only, so a seeded request replays the same
-    /// widths, and so the same text, whatever ran before it.
+    /// A request's own DFlash2 copy trust, sampled calibrations, sampled
+    /// long-run rate and value-end ratios (`ResetSampledDraftPolicy`):
+    /// sampled widths learn within the request only, so a seeded request
+    /// replays the same widths, and so the same text, whatever ran before
+    /// it.
     pub(super) fn begin_d2_request(&mut self) {
         self.copy_trust = 1.0;
         self.d2_cal_sampled = self.d2_costs.calibration(true);
         self.d2_rate_sampled = Rate::new(self.d2_costs);
+        self.d2_chain_cal_sampled = Calibration::with_prior(&CHAIN_PRIOR);
+        self.d2_free_sampled = ChainRatio::default();
+        // Whether the drafter guesses where a value ends depends on the
+        // request.
+        self.d2_free = ChainRatio::default();
     }
 
     /// Cancellation is checked at forward, layer and snapshot-copy
@@ -139,6 +145,10 @@ impl Model {
             d2_cal_sampled: d2_costs.calibration(true),
             d2_rate: Rate::new(d2_costs),
             d2_rate_sampled: Rate::new(d2_costs),
+            d2_chain_cal: Calibration::with_prior(&CHAIN_PRIOR),
+            d2_chain_cal_sampled: Calibration::with_prior(&CHAIN_PRIOR),
+            d2_free: ChainRatio::default(),
+            d2_free_sampled: ChainRatio::default(),
         })
     }
 
@@ -173,11 +183,28 @@ impl Model {
         }
         let tabled = s.draft_vocab.rare().len() as u32;
         let mut added = Vec::new();
-        s.draft_vocab.catch_up(&s.tokens, |t| self.in_draft_subset(t), Some(&mut added));
-        if added.is_empty() && !stale {
+        s.draft_vocab.catch_up_with(
+            &s.tokens,
+            |t| self.in_draft_subset(t),
+            &self.draft_extension,
+            Some(&mut added),
+        );
+        if !added.is_empty() || stale {
+            self.executor.write_draft_rows(&mut s.native, first + tabled, &added, stale)?;
+        }
+        let groups = s.draft_vocab.extended();
+        if groups == self.executor.draft_table_extension(&s.native) {
             return Ok(());
         }
-        self.executor.write_draft_rows(&mut s.native, first + tabled, &added, stale)
+        // Tokens the table took before a group's trigger may be that group's
+        // rows. Their slots are emptied: a sampled proposal must not see a
+        // token twice.
+        let covered: Vec<u32> = (first..)
+            .zip(s.draft_vocab.rare())
+            .filter(|&(_, &id)| self.draft_extension.group(id) & groups != 0)
+            .map(|(slot, _)| slot)
+            .collect();
+        self.executor.extend_draft_table(&mut s.native, groups, &covered)
     }
 
     /// Drops every token; the next sync starts at position 0.

@@ -169,6 +169,7 @@ fn executor_speed() {
             narrow_batch: 0,
             max_logit_rows: 8,
             max_speculative: 8,
+            max_verify: 0,
             max_context: 0,
             dflash2_layers: [0; 5],
             dflash2_mixed: false,

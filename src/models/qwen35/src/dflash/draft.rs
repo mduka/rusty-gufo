@@ -14,7 +14,7 @@
 //! once, as continuation snapshots and batched cycles expect.
 
 use gufo_core::prompt_lookup::LookupState;
-use gufo_core::sampling;
+use gufo_core::sampling::{self, SamplerState};
 use gufo_hip::{GgmlType, Stream};
 use gufo_qwen::draft_vocab::{DRAFT_VOCAB_EXTRA_ROWS, DraftVocab, draft_subset_allowed};
 
@@ -174,6 +174,11 @@ pub struct Draft {
     copy_streak: u32,
     /// This request's draft vocabulary; the session's table follows it.
     vocab: DraftVocabState,
+    /// The active proposal holds grammar tokens: drafted from the grammar's
+    /// forced prefix, or a greedy block the grammar cut or extended
+    /// (`grammar_proposal_`, Gufo #1780). Its outcome says nothing about
+    /// the drafter or a copy.
+    grammar_proposal: bool,
 }
 
 /// Draft state at a committed boundary (`QwenDFlashDraftSnapshot`).
@@ -207,6 +212,9 @@ pub struct ProposalRequest<'a> {
     pub sampling: Option<(f32, &'a mut u64)>,
     /// The request's numeric penalties, which guide q.
     pub penalties: Option<&'a DraftPenalties>,
+    /// The request's sampler (its working copy for a sampled request),
+    /// whose grammar supplies forced tokens and fits greedy blocks.
+    pub sampler: Option<&'a SamplerState>,
 }
 
 impl Draft {
@@ -229,6 +237,7 @@ impl Draft {
             copy_rows: 0,
             copy_streak: 0,
             vocab: DraftVocabState::new(),
+            grammar_proposal: false,
         })
     }
 
@@ -262,6 +271,7 @@ impl Draft {
         self.proposed.clear();
         self.primed = false;
         self.proposal_active = false;
+        self.grammar_proposal = false;
         self.vocab.mark_stale();
     }
 
@@ -432,6 +442,97 @@ impl Draft {
         Some(proposal)
     }
 
+    /// The grammar's forced tokens after the anchor, at least `minimum` and
+    /// at most `limit`, up to a message boundary, as the active proposal
+    /// when the length controller drafts nothing (`TryGrammarDraft`, Gufo
+    /// #1780). A sampled request's tokens are point-mass proposals, as a
+    /// copy's are. `sampler` has accepted the anchor.
+    fn try_grammar_draft(
+        &mut self,
+        model: &DFlashModel,
+        limit: u32,
+        sampled: bool,
+        sampler: Option<&SamplerState>,
+        minimum: usize,
+    ) -> Result<Option<Proposal>, String> {
+        self.grammar_proposal = false;
+        let Some(sampler) = sampler.filter(|s| s.has_constraint()) else {
+            return Ok(None);
+        };
+        if (limit as usize) < minimum {
+            return Ok(None);
+        }
+        let drafted = sampler.draft_grammar_tokens(limit as usize).map_err(|e| e.to_string())?;
+        if drafted.len() < minimum {
+            return Ok(None);
+        }
+        let vocab = model.config.vocab_size;
+        let tokens: Vec<u32> = drafted
+            .into_iter()
+            .take_while(|&token| token < vocab && !model.message_boundaries.contains(&token))
+            .collect();
+        if tokens.len() < minimum {
+            return Ok(None);
+        }
+        let mut proposal = Proposal { from_lookup: true, ..Proposal::default() };
+        if sampled {
+            proposal.candidate_ids = tokens.clone();
+            proposal.candidate_probabilities = vec![1.0; tokens.len()];
+        }
+        proposal.tokens = tokens;
+        self.proposed = proposal.tokens.clone();
+        self.grammar_proposal = true;
+        self.proposal_active = true;
+        Ok(Some(proposal))
+    }
+
+    /// Fits a greedy block to the request's grammar (`FitGreedyGrammarDraft`,
+    /// Gufo #1780): it ends before the first draft the grammar refuses (a
+    /// certain rejection), and the grammar's forced tokens extend it up to
+    /// `limit`, before a message boundary.
+    fn fit_greedy_grammar_draft(
+        &mut self,
+        model: &DFlashModel,
+        proposal: &mut Proposal,
+        limit: u32,
+        sampler: Option<&SamplerState>,
+    ) -> Result<(), String> {
+        self.grammar_proposal = false;
+        let Some(sampler) = sampler.filter(|s| s.has_constraint()) else {
+            return Ok(());
+        };
+        if limit == 0 {
+            return Ok(());
+        }
+        let mut walk = sampler.clone();
+        let vocab = model.config.vocab_size;
+        let mut valid = 0;
+        while valid < proposal.tokens.len() {
+            let token = proposal.tokens[valid];
+            if token >= vocab || !walk.allows_token(token).map_err(|e| e.to_string())? {
+                break;
+            }
+            walk.accept(token).map_err(|e| e.to_string())?;
+            valid += 1;
+        }
+        let truncated = valid < proposal.tokens.len();
+        proposal.tokens.truncate(valid);
+        if proposal.tokens.len() < limit as usize {
+            let tail = walk
+                .draft_grammar_tokens(limit as usize - proposal.tokens.len())
+                .map_err(|e| e.to_string())?;
+            proposal.tokens.extend(
+                tail.into_iter().take_while(|&token| {
+                    token < vocab && !model.message_boundaries.contains(&token)
+                }),
+            );
+        }
+        if truncated || proposal.tokens.len() != valid {
+            self.grammar_proposal = true;
+        }
+        Ok(())
+    }
+
     /// Proposals after the last token of `tokens` at `position`, at most
     /// `max_tokens`, drawn at a temperature when `sampling` is given, under
     /// the numeric `penalties` of the request's sampler: the proposal the
@@ -441,6 +542,7 @@ impl Draft {
     /// ordinary width, so its proposals and draws do not depend on whether
     /// it was scheduled alone. A complete history (`position + 1` tokens)
     /// may be copied from instead.
+    #[allow(clippy::too_many_arguments)]
     pub fn propose(
         &mut self,
         ctx: &mut DraftContext<'_>,
@@ -449,16 +551,21 @@ impl Draft {
         max_tokens: u32,
         sampling: Option<(f32, &mut u64)>,
         penalties: Option<&DraftPenalties>,
+        sampler: Option<&SamplerState>,
     ) -> Result<Proposal, String> {
         let wide = sampling.is_none() || penalties.is_some_and(DraftPenalties::unseeded);
-        self.propose_with_width(ctx, tokens, position, max_tokens, sampling, penalties, wide)
+        self.propose_with_width(
+            ctx, tokens, position, max_tokens, sampling, penalties, sampler, wide,
+        )
     }
 
     /// [`Self::propose`] with the copy width rule given: `wide` lets a copy
     /// verify at the current copy width instead of the ordinary block
     /// (`ProposeImpl`). `ProposeForRequest` passes it for greedy requests
     /// and sampled ones without a seed; proposals of a verification batch
-    /// never do (`ProposeEach`).
+    /// never do (`ProposeEach`). With a grammar in `sampler`, a block the
+    /// controller does not draft is the grammar's forced tokens, and a
+    /// greedy block is fitted to the grammar.
     #[allow(clippy::too_many_arguments)]
     pub fn propose_with_width(
         &mut self,
@@ -468,6 +575,7 @@ impl Draft {
         max_tokens: u32,
         sampling: Option<(f32, &mut u64)>,
         penalties: Option<&DraftPenalties>,
+        sampler: Option<&SamplerState>,
         wide: bool,
     ) -> Result<Proposal, String> {
         let Some(&anchor) = tokens.last() else {
@@ -507,8 +615,11 @@ impl Draft {
             return Ok(copy);
         }
         let count = self.controller.choose(max_tokens.min(budget), position, 1);
+        let grammar_limit = max_tokens.min(budget).min(self.config.max_draft_tokens);
         if count == 0 {
-            return Ok(Proposal::default());
+            let sampled = sampling.is_some();
+            let grammar = self.try_grammar_draft(ctx.model, grammar_limit, sampled, sampler, 1)?;
+            return Ok(grammar.unwrap_or_default());
         }
         self.proposed.clear();
         let (temperature, uniforms) = match sampling {
@@ -531,7 +642,7 @@ impl Draft {
             position,
             true,
         )?;
-        let proposal = executor::forward_block(
+        let mut proposal = executor::forward_block(
             ctx.stream,
             ctx.model,
             ctx.scratch,
@@ -543,6 +654,9 @@ impl Draft {
             penalties,
             draft_subset,
         )?;
+        if temperature <= 0.0 {
+            self.fit_greedy_grammar_draft(ctx.model, &mut proposal, grammar_limit, sampler)?;
+        }
         self.proposed = proposal.tokens.clone();
         self.proposal_active = !proposal.tokens.is_empty();
         Ok(proposal)
@@ -570,6 +684,7 @@ impl Draft {
                         request.max_tokens,
                         request.sampling.as_mut().map(|(t, rng)| (*t, &mut **rng)),
                         request.penalties,
+                        request.sampler,
                         false,
                     )
                 })
@@ -631,10 +746,20 @@ impl Draft {
                     greedy_batch_size,
                 ),
             };
+            let sampled = request.sampling.as_ref().is_some_and(|(t, _)| *t > 0.0);
             if count == 0 {
+                let limit = budgets[index].min(request.draft.config.max_draft_tokens);
+                if let Some(grammar) = request.draft.try_grammar_draft(
+                    ctx.model,
+                    limit,
+                    sampled,
+                    request.sampler,
+                    1,
+                )? {
+                    proposals[index] = grammar;
+                }
                 continue;
             }
-            let sampled = request.sampling.as_ref().is_some_and(|(t, _)| *t > 0.0);
             let copy_limit = request.draft.config.max_draft_tokens;
             if let Some(copy) = request.draft.try_lookup(
                 ctx.model,
@@ -698,8 +823,14 @@ impl Draft {
             executor::forward_block_batch(ctx.stream, ctx.model, ctx.scratch, &mut blocks)?;
         drop(blocks);
         drop(remaining);
-        for (&index, proposal) in indices.iter().zip(generated) {
-            let draft = &mut requests[index].draft;
+        for (&index, mut proposal) in indices.iter().zip(generated) {
+            let request = &mut requests[index];
+            let draft = &mut *request.draft;
+            let temperature = request.sampling.as_ref().map_or(0.0, |(t, _)| *t);
+            if temperature <= 0.0 {
+                let limit = budgets[index].min(draft.config.max_draft_tokens);
+                draft.fit_greedy_grammar_draft(ctx.model, &mut proposal, limit, request.sampler)?;
+            }
             draft.proposed = proposal.tokens.clone();
             draft.proposal_active = !proposal.tokens.is_empty();
             proposals[index] = proposal;
@@ -714,14 +845,18 @@ impl Draft {
         if !self.proposal_active || accepted > self.proposed.len() {
             return Err("DFlash GPU proposal feedback is invalid".into());
         }
-        // A copy's acceptance belongs to the lookup, not the neural estimate.
-        if self.lookup.observe(self.proposed.len(), accepted) {
+        // A copy's acceptance belongs to the lookup, not the neural estimate;
+        // grammar tokens reflect neither.
+        if self.grammar_proposal {
+            self.lookup.skip_observation();
+        } else if self.lookup.observe(self.proposed.len(), accepted) {
             if self.lookup_wide {
                 self.observe_copy_width(self.proposed.len() + 1, accepted + 1);
             }
         } else {
             self.controller.observe(accepted, self.proposed.len());
         }
+        self.grammar_proposal = false;
         self.lookup_wide = false;
         self.proposal_active = false;
         self.proposed.clear();
@@ -809,6 +944,7 @@ impl Draft {
         self.session.restore(ctx.stream, ctx.model, &snapshot.gpu)?;
         self.controller = controller;
         self.lookup.restore(snapshot.lookup);
+        self.grammar_proposal = false;
         self.reset_copy_width();
         self.pending = snapshot.pending.clone();
         self.proposed.clear();
@@ -941,6 +1077,7 @@ impl Draft {
         self.pending = pending;
         self.controller = controller;
         self.lookup.restore(header.lookup);
+        self.grammar_proposal = false;
         self.reset_copy_width();
         self.proposed.clear();
         self.primed = header.primed;

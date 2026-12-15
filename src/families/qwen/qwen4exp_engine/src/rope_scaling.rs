@@ -161,6 +161,36 @@ pub fn resolve_rope_scaling(
     Ok(rope_scaling_for_context(requested, native))
 }
 
+/// Dynamic YaRN level of a pass whose rows end before `end_position`
+/// (`DynamicYarnLevel`): the multiple of `original_context` it reaches, at
+/// most `max_factor`, and 1 within the original context or when
+/// `original_context` is 0.
+pub fn dynamic_yarn_level(end_position: usize, original_context: usize, max_factor: f32) -> f32 {
+    if original_context == 0 || end_position <= original_context {
+        return 1.0;
+    }
+    let level = end_position.div_ceil(original_context) as f32;
+    level.min(max_factor)
+}
+
+/// Consecutive rows, at most `cap`, whose levels `dynamic_yarn_level(end +
+/// i)` equal the first row's, `dynamic_yarn_level(end)`
+/// (`DynamicYarnLevelRows`): a pass of that many rows gives every row the
+/// level a pass of its own would.
+pub fn dynamic_yarn_level_rows(
+    end: usize,
+    cap: usize,
+    original_context: usize,
+    max_factor: f32,
+) -> usize {
+    let level = dynamic_yarn_level(end, original_context, max_factor);
+    let mut rows = cap.min(1);
+    while rows < cap && dynamic_yarn_level(end + rows, original_context, max_factor) == level {
+        rows += 1;
+    }
+    rows
+}
+
 /// The correction range and scale for a rotary dimension and base
 /// (`MakeYarnRope`, HF `find_correction_range`).
 pub fn make_yarn_rope(scaling: &RopeScaling, rotary_dim: u32, theta: f32) -> YarnRope {
@@ -266,6 +296,45 @@ mod tests {
             assert!(validate_rope_scaling(&invalid, NATIVE).is_err(), "{invalid:?}");
         }
         assert!(validate_rope_scaling(&RopeScaling::default(), NATIVE).is_ok());
+    }
+
+    /// Dynamic YaRN: a drafterless pass that verifies grammar forced tokens
+    /// stops at the level boundary, so each row keeps the level a pass of
+    /// its own would take (`CheckDynamicYarnLevelRows`, Gufo #1855).
+    #[test]
+    fn forced_spans_stop_at_the_level_boundary() {
+        const N: usize = 262_144;
+        const MAX: f32 = 4.0;
+        assert_eq!(dynamic_yarn_level(N, N, MAX), 1.0);
+        assert_eq!(dynamic_yarn_level(N + 1, N, MAX), 2.0);
+        assert_eq!(dynamic_yarn_level(2 * N, N, MAX), 2.0);
+        assert_eq!(dynamic_yarn_level(2 * N + 1, N, MAX), 3.0);
+        assert_eq!(dynamic_yarn_level(10 * N, N, MAX), MAX);
+        assert_eq!(dynamic_yarn_level(10 * N, 0, MAX), 1.0);
+        assert_eq!(dynamic_yarn_level_rows(N - 2, 8, N, MAX), 3);
+        assert_eq!(dynamic_yarn_level_rows(N, 8, N, MAX), 1);
+        assert_eq!(dynamic_yarn_level_rows(N + 1, 8, N, MAX), 8);
+        assert_eq!(dynamic_yarn_level_rows(2 * N - 4, 8, N, MAX), 5);
+        assert_eq!(dynamic_yarn_level_rows(4 * N - 1, 8, N, MAX), 8);
+        assert_eq!(dynamic_yarn_level_rows(N - 2, 0, N, MAX), 0);
+        assert_eq!(dynamic_yarn_level_rows(N - 2, 8, 0, MAX), 8);
+        for base in [0, N, 2 * N, 3 * N] {
+            for end in base + N - 10..base + N + 10 {
+                let level = dynamic_yarn_level(end, N, MAX);
+                let rows = dynamic_yarn_level_rows(end, 8, N, MAX);
+                for i in 0..rows {
+                    assert_eq!(
+                        dynamic_yarn_level(end + i, N, MAX),
+                        level,
+                        "every row keeps its own pass's level"
+                    );
+                }
+                assert!(
+                    rows == 8 || dynamic_yarn_level(end + rows, N, MAX) != level,
+                    "a span stops only at the boundary"
+                );
+            }
+        }
     }
 
     #[test]

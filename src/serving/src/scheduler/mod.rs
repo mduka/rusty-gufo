@@ -424,6 +424,16 @@ impl<R: TextModelRunner> Work<R> {
         self.runner_request.as_ref().is_some_and(|r| r.snapshot_pending())
     }
 
+    fn capture_held(&self) -> bool {
+        self.runner_request.as_ref().is_some_and(|r| r.capture_held())
+    }
+
+    /// The request's sampler has a constraint and draws no random numbers
+    /// (`constrained_multi_token_decode`).
+    fn greedy_constrained(&self) -> bool {
+        self.runner_request.as_ref().is_some_and(|r| r.greedy_constrained())
+    }
+
     fn prefill_complete(&self) -> bool {
         self.runner_request.as_ref().is_some_and(|r| r.prefill_complete())
     }

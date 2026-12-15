@@ -84,6 +84,12 @@ impl DraftLookup {
         copied
     }
 
+    /// Feedback on a proposal whose outcome the lookup does not learn from
+    /// (grammar tokens): no copy stays active.
+    pub fn skip_observation(&mut self) {
+        self.active = false;
+    }
+
     /// A copy of at most `limit` tokens after the anchor `tokens[position]`,
     /// when the committed `tokens[..position]` repeat a long enough passage.
     /// Callers that pass only the anchor never copy.

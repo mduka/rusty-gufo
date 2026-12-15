@@ -11,7 +11,9 @@
 //! draft residual and the length policy. Guards see borrowed rows intact
 //! before any write, reset or release replaces them; pending transfers block
 //! execution and invalidation; a missing piece and a failed submission latch.
-//! A DFlash2 snapshot captured beside another session's decode holds the live
+//! Under dynamic YaRN a drafterless session's grammar-forced spans stop at
+//! the level boundary: the same tokens and log probabilities as one-token
+//! steps (Gufo #1855). A DFlash2 snapshot captured beside another session's decode holds the live
 //! drafter window and continues exactly (Gufo #1607; the drafter is
 //! `GUFO_FLASH_NEXT_DFLASH_MODEL`, else the pinned one in the Hugging Face
 //! cache).
@@ -30,6 +32,7 @@ use gufo_cache::{
     ExecutionHistory, IdleSpillConfig, InputIdentity, LeasedSlot, MutationGuard, Region,
     ResourceCategory, ResourceLedger, ResourceLimits, Rows, SlotId, SlotLease, StopToken,
 };
+use gufo_core::json_constraint::{JsonConstraint, TokenConstraint};
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs};
 use gufo_core::text::{
     Error, TextModelRunner, TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextRunnerState,
@@ -43,6 +46,7 @@ use gufo_hip::cache_backing::{
 use gufo_hip::copy_engine::device_copy_engine;
 use gufo_qwen38_flash_next::dflash2::{WindowHeader, window_bytes};
 use gufo_qwen38_flash_next::engine::{Model, ModelOptions, Session};
+use gufo_qwen38_flash_next::executor::SessionMode;
 use gufo_qwen38_flash_next::llm_engine::{self, Qwen4expEngine};
 use gufo_qwen38_flash_next::rope_scaling::RopeScaling;
 use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
@@ -1016,6 +1020,100 @@ fn check_dynamic_yarn(mtp: bool) {
     assert!(worst < YARN_LOGIT_BOUND, "{name}: the restored session left its factor");
 }
 
+/// Rows a drafterless pass verifies (`kGrammarVerifyRows`).
+const GRAMMAR_SPAN: usize = 8;
+
+/// `CheckDynamicYarnForcedSpan` (Gufo #1855): a drafterless session
+/// verifies grammar forced tokens in one pass (`append_forced_span`). Near a
+/// dynamic YaRN level boundary the pass must stop there, so every row keeps
+/// the factor one-token decode gives it: the same tokens and the same log
+/// probabilities as one-token steps.
+fn check_dynamic_yarn_forced_span() {
+    // Served without a drafter, as autoregressive serving loads it.
+    let mut model = Model::load(
+        &trunk_path(),
+        ModelOptions {
+            max_context: YARN_CONTEXT,
+            rope_scaling: Some(RopeScaling {
+                factor: 2.5,
+                original_context: 2048,
+                ..RopeScaling::default()
+            }),
+            ..gufo_qwen38_flash_next::model_options()
+        },
+    )
+    .unwrap();
+    let pattern = model.tokenize(
+        "The quick brown fox jumps over the lazy dog. Strix Halo executes this \
+         deterministic benchmark sequence. ",
+    );
+    let schema = gufo_core::json::parse_str(concat!(
+        r#"{"type":"object","required":["s"],"additionalProperties":false,"#,
+        r#""properties":{"s":{"enum":["the quick brown fox jumps over "#,
+        r#"the lazy dog and runs back home"]}}}"#,
+    ))
+    .unwrap();
+    let constraint = TokenConstraint::new(
+        JsonConstraint::compile(&schema, true).unwrap(),
+        Arc::new(model.tokenizer().constraint_vocabulary().unwrap()),
+    );
+    let config = SamplingConfig {
+        temperature: 0.0,
+        logprobs: Some(0),
+        constraint: Some(Arc::new(constraint)),
+        ..SamplingConfig::default()
+    };
+    // One-token decode of the row at position p takes the level of p + 2,
+    // which reaches level 2 (original context 2048) at p = 2047. Prompts
+    // ending shortly before it put the reply's forced spans across it.
+    let mut clamped = 0;
+    for length in (2016..2048).step_by(2) {
+        let prompt: Vec<i32> = (0..length).map(|i| pattern[i % pattern.len()]).collect();
+        let history: Vec<Token> = prompt.iter().map(|&t| t as Token).collect();
+        let mut decode = |budget: usize, widest: &mut usize| -> Vec<TokenLogprobs> {
+            let mut session =
+                model.create_session(SessionMode::Autoregressive, YARN_CONTEXT).unwrap();
+            model.sync(&mut session, &prompt).unwrap();
+            let mut sampler = SamplerState::new(config.clone(), &history).unwrap();
+            let mut rows = Vec::new();
+            for _ in 0..512 {
+                let anchor = prompt.len() + rows.len();
+                let step = model.decode_step(&mut session, budget, &mut sampler, true, 1).unwrap();
+                *widest = (*widest).max(step.tokens.len());
+                // A multi-token step within a full span of the boundary was
+                // clamped.
+                clamped += usize::from(
+                    step.tokens.len() > 1 && anchor + 1 < 2047 && anchor + GRAMMAR_SPAN > 2047,
+                );
+                assert_eq!(step.logprobs.len(), step.tokens.len(), "forced span logprobs");
+                rows.extend(step.logprobs);
+                if step.stop {
+                    return rows;
+                }
+            }
+            panic!("forced span fixture did not stop");
+        };
+        let (mut span_width, mut step_width) = (0, 0);
+        let spanned = decode(32, &mut span_width);
+        let stepped = decode(1, &mut step_width);
+        assert!(
+            span_width > 1 && step_width == 1,
+            "fixture did not verify forced tokens in one pass"
+        );
+        assert_eq!(spanned.len(), stepped.len(), "forced span changed the reply length");
+        for (i, (a, b)) in spanned.iter().zip(&stepped).enumerate() {
+            assert!(
+                a.selected.token == b.selected.token
+                    && a.selected.logprob.to_bits() == b.selected.logprob.to_bits(),
+                "prompt {length} row {i}: a forced span took another YaRN factor than \
+                 one-token decode"
+            );
+        }
+    }
+    assert!(clamped > 0, "no forced span reached the YaRN level boundary");
+    println!("dynamic YaRN forced spans: {clamped} steps at the level boundary");
+}
+
 /// A prompt of one 2x2 image (red or blue pixels) and a text token.
 fn image_prompt(blue: bool) -> gufo_qwen::vision::Prompt {
     use gufo_qwen::vision::{IMAGE_TOKEN, ImageGrid, PreparedImage, Prompt};
@@ -1506,6 +1604,12 @@ fn dynamic_yarn_keys_restore_in_the_native_rotation() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     check_dynamic_yarn(false);
     check_dynamic_yarn(true);
+}
+
+#[test]
+fn dynamic_yarn_forced_spans_keep_the_one_token_factor() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    check_dynamic_yarn_forced_span();
 }
 
 #[test]

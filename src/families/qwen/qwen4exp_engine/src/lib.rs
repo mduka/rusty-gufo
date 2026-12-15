@@ -32,6 +32,7 @@ mod reencode;
 pub mod rope_scaling;
 mod routes;
 pub mod runner;
+pub mod script_extension;
 pub mod snapshot;
 pub mod state;
 pub mod weights;

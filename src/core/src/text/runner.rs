@@ -219,6 +219,13 @@ pub struct TextRunnerCapabilities {
     pub prefill_alignment: usize,
     /// Boundaries one in-pass prefill step may capture (Gufo #963).
     pub max_in_pass_checkpoints: usize,
+    /// Without `multi_token_decode`, the host still decodes a request
+    /// through [`TextModelRunner::decode_step`] when its sampler has a
+    /// constraint and draws no random numbers (greedy), unless other
+    /// requests decode beside it: the runner may then return several tokens
+    /// per step, for example grammar-forced tokens verified in one pass. Its
+    /// other requests keep one-token steps (Gufo #1855).
+    pub constrained_multi_token_decode: bool,
 }
 
 impl Default for TextRunnerCapabilities {
@@ -236,6 +243,7 @@ impl Default for TextRunnerCapabilities {
             prefill_rollback: false,
             prefill_alignment: 1,
             max_in_pass_checkpoints: 1,
+            constrained_multi_token_decode: false,
         }
     }
 }
@@ -545,6 +553,12 @@ impl TextRunnerState for gufo_cache::testing::FakeSlot {
 /// first-token preview.
 pub trait Sampler: Clone + Send + 'static {
     fn accept(&mut self, token: Token);
+
+    /// The sampler has a constraint and draws no random numbers
+    /// ([`TextRunnerCapabilities::constrained_multi_token_decode`]).
+    fn greedy_constrained(&self) -> bool {
+        false
+    }
 }
 
 pub struct TextRunnerDecode<'a, S, P> {

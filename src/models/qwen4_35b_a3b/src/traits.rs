@@ -1,12 +1,14 @@
 //! Qwen4-35B-A3B's [`ModelTraits`] (`traits.cpp`, Gufo #1628): what this
 //! model changes from the `qwen4exp` engine's defaults.
 
+use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_qwen::chat_template::{Dialect, OFFICIAL_QWEN4_TEMPLATE_SHA256};
 use gufo_qwen4exp::config::{Geometry, QWEN4_35B_A3B_GEOMETRY};
 use gufo_qwen4exp::model_traits::{
-    ContinuationTags, Dflash2PolicyTable, ModelTraits, MtpCostTable,
+    ContinuationTags, Dflash2PolicyTable, DraftExtensionTokens, ModelTraits, MtpCostTable,
 };
 use gufo_qwen4exp::policy::FLASH_NEXT_MTP_COSTS;
+use gufo_qwen4exp::script_extension::script_draft_extension;
 
 /// Qwen4's one-row step over Flash-Next's (17.52 / 31.6 ms), which scales
 /// Flash-Next's batched DFlash2 costs to Qwen4 (`kFromFlashNext`).
@@ -102,6 +104,21 @@ impl ModelTraits for Qwen4Traits {
     /// spell the table out; its values are Flash-Next's.
     fn mtp_costs(&self) -> &'static MtpCostTable {
         &FLASH_NEXT_MTP_COSTS
+    }
+
+    /// A request's MTP draft table takes the tokens of each script it
+    /// writes (Gufo #1872: greedy non-English decode +8.2 %, seeded
+    /// sampling +3.3 %, English and code unchanged). The 148,649 rows are
+    /// held once on the device in Q4_K, about 163 MiB: the Q6_K head is
+    /// re-encoded to Q8_0 at load, whose draft rows are requantized as the
+    /// prefix's are.
+    fn draft_extension(
+        &self,
+        tokenizer: &QwenTokenizer,
+        prefix: u32,
+        vocab: u32,
+    ) -> DraftExtensionTokens {
+        script_draft_extension(tokenizer, prefix, vocab)
     }
 
     /// Such a final proposal was accepted too rarely to pay for its

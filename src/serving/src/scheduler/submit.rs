@@ -48,6 +48,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                 && !capabilities.prefix_reuse,
             incremental_text_is_exact: capabilities.incremental_text_is_exact,
             multi_token_decode: capabilities.multi_token_decode,
+            constrained_multi_token_decode: capabilities.constrained_multi_token_decode,
             batched_multi_token_decode: capabilities.batched_multi_token_decode,
             batched_multi_token_decode_max_width: capabilities.batched_multi_token_decode_max_width,
             log_progress: policy.log_progress,

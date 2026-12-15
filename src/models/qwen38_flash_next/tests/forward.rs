@@ -99,6 +99,7 @@ fn load(max_batch: u32) -> Loaded {
             narrow_batch: 0,
             max_logit_rows: 1,
             max_speculative: 1,
+            max_verify: 0,
             max_context: 0,
             dflash2_layers: [0; 5],
             dflash2_mixed: false,

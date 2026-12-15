@@ -451,28 +451,109 @@ impl Model {
         }
         for (g, &i) in who.iter().enumerate() {
             let r = &requests[i];
-            self.d2_append(r.session, &mut pending[i], &rq[g], widths[g], r.stop_at_eos)?;
+            let p = &mut pending[i];
+            self.d2_append(r.session, p, &rq[g], widths[g], r.stop_at_eos)?;
+            if p.lookup == 0 && r.sampler.has_constraint() {
+                self.append_grammar_draft(r.session, p, r.sampler, r.stop_at_eos, 1)?;
+            }
         }
         Ok(())
     }
 
+    /// The grammar tokens (0 ..= `available`) worth verifying after a
+    /// cycle's DFlash2 drafts (`D2GrammarRows`, Gufo #1780). They survive
+    /// only with every draft before them, and each adds a verification row:
+    /// they are verified as the width policy would a draft of that
+    /// survival, learned from the cycles that verified grammar tokens. A
+    /// last draft of the drafter's own choice (ending a string or picking a
+    /// value) succeeds by request: code strings rarely end where guessed,
+    /// enum values usually do. Its estimate follows recent outcomes.
+    pub(super) fn d2_grammar_rows(
+        s: &Session,
+        pending: &mut PendingDecode,
+        sampler: &SamplerState,
+        available: usize,
+    ) -> Result<usize, String> {
+        {
+            let mut walk = sampler.clone();
+            for &token in &pending.chain[..pending.d2_drafts] {
+                walk.accept(token as TokenId).map_err(|e| e.to_string())?;
+            }
+            let forced = walk.draft_grammar_tokens(1).map_err(|e| e.to_string())?;
+            pending.d2_free_last =
+                forced.first().is_none_or(|&f| f as i32 != pending.chain[pending.d2_drafts]);
+        }
+        let cal = if pending.sampled { &s.d2_cal_sampled } else { &s.d2_cal };
+        let (mut estimate, mut expect) = (1.0f64, 1.0f64);
+        for &top in &pending.d2_top[..pending.d2_drafts] {
+            estimate *= cal.estimate(top);
+            expect += estimate;
+        }
+        pending.d2_chain = estimate as f32;
+        let chain = if pending.sampled { &s.d2_chain_cal_sampled } else { &s.d2_chain_cal };
+        let mut survive = chain.estimate(pending.d2_chain);
+        if pending.d2_free_last {
+            survive *= if pending.sampled { &s.d2_free_sampled } else { &s.d2_free }.ratio();
+        }
+        let costs = &s.d2_costs;
+        let rows = pending.chain.len();
+        let context = pending.base;
+        let verify = costs.verify(rows, context, 1);
+        let mut best = 0;
+        if costs.long_run_rate() {
+            let rate = if pending.sampled { &s.d2_rate_sampled } else { &s.d2_rate }.rate();
+            let mut best_gain = 0.0;
+            for k in 1..=available {
+                let gain =
+                    k as f64 * survive - rate * (costs.verify(rows + k, context, 1) - verify);
+                if gain > best_gain {
+                    best_gain = gain;
+                    best = k;
+                }
+            }
+        } else {
+            let draft = costs.draft(1);
+            let mut best_rate = expect / (draft + verify);
+            for k in 1..=available {
+                let rate =
+                    (expect + k as f64 * survive) / (draft + costs.verify(rows + k, context, 1));
+                if rate > best_rate {
+                    best_rate = rate;
+                    best = k;
+                }
+            }
+        }
+        Ok(best)
+    }
+
     /// Calibrates on a cycle's observed drafts (those kept and the first
-    /// rejected) and moves the long-run rate by the cycle's emitted tokens
-    /// over its verified drafts' price (`FinishDecode`).
+    /// rejected), on whether its drafts all survived when grammar tokens
+    /// followed them, and moves the long-run rate by the cycle's emitted
+    /// drafts over their price (`FinishDecode`): grammar tokens after the
+    /// drafts do not count as the drafter's.
     pub(super) fn d2_observe(s: &mut Session, pending: &PendingDecode, keep: u32, stop: bool) {
         if !pending.d2 {
             return;
         }
-        let (cal, rate) = if pending.sampled {
-            (&mut s.d2_cal_sampled, &mut s.d2_rate_sampled)
-        } else {
-            (&mut s.d2_cal, &mut s.d2_rate)
-        };
+        let sampled = pending.sampled;
+        let cal = if sampled { &mut s.d2_cal_sampled } else { &mut s.d2_cal };
         let seen = pending.d2_drafts.min((keep - 1 + u32::from(!stop)) as usize);
         for j in 0..seen {
             cal.observe(pending.d2_top[j], j + 1 < keep as usize);
         }
-        rate.observe(keep, pending.d2_drafts as u32, pending.base);
+        if pending.grammar_draft != 0 && pending.d2_drafts != 0 {
+            let survived = keep as usize > pending.d2_drafts;
+            if pending.d2_free_last {
+                let free = if sampled { &mut s.d2_free_sampled } else { &mut s.d2_free };
+                free.observe(f64::from(pending.d2_chain), survived);
+            } else {
+                let chain = if sampled { &mut s.d2_chain_cal_sampled } else { &mut s.d2_chain_cal };
+                chain.observe(pending.d2_chain, survived);
+            }
+        }
+        let drafts = pending.d2_drafts as u32;
+        let rate = if sampled { &mut s.d2_rate_sampled } else { &mut s.d2_rate };
+        rate.observe(keep.min(1 + drafts), drafts, pending.base);
     }
 
     /// The cached window of a capture (`CapturePrivatePiece`): at an

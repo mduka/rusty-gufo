@@ -32,6 +32,24 @@ impl PendingDecode {
     }
 }
 
+/// Whether the grammar admits every chain token and then refuses `draft`
+/// (the MTP loops' check before a greedy draft, Gufo #1780): such a draft is
+/// a certain rejection, which grammar tokens replace.
+pub(super) fn grammar_refuses_draft(
+    sampler: &SamplerState,
+    chain: &[i32],
+    draft: i32,
+) -> Result<bool, String> {
+    let mut tentative = sampler.clone();
+    for &token in chain {
+        if token < 0 || !tentative.allows_token(token as TokenId).map_err(|e| e.to_string())? {
+            return Ok(false);
+        }
+        tentative.accept(token as TokenId).map_err(|e| e.to_string())?;
+    }
+    Ok(draft < 0 || !tentative.allows_token(draft as TokenId).map_err(|e| e.to_string())?)
+}
+
 impl Model {
     /// Samples the anchor and prepares the draft chain (`PrepareDecode`).
     /// `defer_head` leaves catch-up and proposals to a batched caller;
@@ -121,6 +139,20 @@ impl Model {
             }
             pending.chain = vec![anchor];
             pending.base = s.tokens.len() as u32;
+            // A jointly planned batch (`batch_drafts`) keeps one-row steps
+            // where it chose no drafts. A request without a plan, alone or
+            // beside a sampled peer, may still verify forced tokens, within
+            // `max_speculative` with MTP.
+            if batch_drafts.is_none() {
+                let max_verify = self.executor.options().max_verify as usize;
+                self.append_forced_span(
+                    s,
+                    pending,
+                    sampler,
+                    stop_at_eos,
+                    max_tokens.min(room).min(max_verify),
+                )?;
+            }
             return Ok(());
         }
         let base = s.tokens.len() as u32;
@@ -161,6 +193,7 @@ impl Model {
         pending.alone = policy::decoding_alone(sampled, batch_drafts.is_some(), occupancy);
         pending.gate = policy::greedy_gate(sampled, batch_drafts.is_some(), occupancy);
         pending.base = base;
+        pending.grammar_cap = cap;
         pending.speculative = true;
         pending.sampled = sampled;
         pending.gpu_greedy = gpu_greedy;
@@ -216,14 +249,18 @@ impl Model {
             if defer_head {
                 return Ok(());
             }
-            return self.d2_propose(s, pending, sampler, anchor, stop_at_eos);
+            self.d2_propose(s, pending, sampler, anchor, stop_at_eos)?;
+            if pending.lookup == 0 && sampler.has_constraint() {
+                self.append_grammar_draft(s, pending, sampler, stop_at_eos, 1)?;
+            }
+            return Ok(());
         }
         if allow_subset {
             self.sync_draft_vocab(s)?;
         }
         pending.draft_subset = allow_subset
             && self.draft_specials.is_some()
-            && s.draft_vocab.fits(anchor, |t| self.in_draft_subset(t));
+            && s.draft_vocab.fits_with(anchor, |t| self.in_draft_subset(t), &self.draft_extension);
         // Wider verification slowed short resumed replies, so cycles within
         // two blocks of the remaining budget keep the established costs, as
         // do full target rows (a forced token or a wide top-k): the small-head
@@ -242,6 +279,18 @@ impl Model {
         pending.draft_confidence = s.draft_confidence;
         if !defer_head {
             while pending.chain.len() < pending.width {
+                // A greedy draft the grammar refuses is a certain rejection:
+                // the grammar's forced tokens replace it, or the chain ends.
+                if !sampled
+                    && sampler.has_constraint()
+                    && grammar_refuses_draft(sampler, &pending.chain, pending.draft)?
+                {
+                    if !self.append_grammar_draft(s, pending, sampler, stop_at_eos, 1)? {
+                        pending.width = pending.chain.len();
+                        pending.speculative = pending.chain.len() > 1;
+                    }
+                    break;
+                }
                 pending.append_draft()?;
                 // Drafting stops at a drafted end of generation.
                 if stop_at_eos && pending.chain.last().is_some_and(|&t| self.is_stop_token(t)) {
@@ -259,6 +308,9 @@ impl Model {
                         && pending.draft_confidence < self.traits.mtp_alone_drop_probability()
                     {
                         pending.chain.pop();
+                    }
+                    if sampler.has_constraint() {
+                        self.append_grammar_draft(s, pending, sampler, stop_at_eos, 1)?;
                     }
                     pending.width = pending.chain.len();
                     break;
@@ -394,6 +446,121 @@ impl Model {
         count != 0
     }
 
+    /// A greedy step without drafts (an autoregressive session, or MTP
+    /// backing off) still verifies the grammar's forced tokens after the
+    /// anchor in the same pass, at most `cap` rows in all
+    /// (`AppendForcedSpan`, Gufo #1855). Greedy verification takes the
+    /// target's own choice at every row, so the kept tokens are those
+    /// one-token steps would select; a sampled request keeps its one-token
+    /// steps and their draws.
+    fn append_forced_span(
+        &self,
+        s: &mut Session,
+        pending: &mut PendingDecode,
+        sampler: &SamplerState,
+        stop_at_eos: bool,
+        mut cap: usize,
+    ) -> Result<(), String> {
+        // `prepare_decode` set the level for one row past a one-row pass
+        // (cap 1): the forced rows stop where one-token decode would take
+        // another level.
+        if !s.mtp_enabled() && s.d2.is_none() {
+            cap = self.executor.yarn_level_rows(pending.base as usize + 2, cap);
+        }
+        if cap < 2 || !sampler.has_constraint() || sampler.config().uses_random_sampling() {
+            return Ok(());
+        }
+        pending.grammar_cap = cap;
+        if !self.append_grammar_draft(s, pending, sampler, stop_at_eos, 1)? {
+            return Ok(());
+        }
+        // Rows are checked on the host with the sampler's own selection.
+        pending.gpu_greedy = false;
+        pending.gpu_verification = false;
+        pending.backoff = s.mtp_enabled();
+        let rows = pending.chain.len() * self.vocab_size() as usize;
+        if s.verify_logits.len() < rows {
+            s.verify_logits.resize(rows, 0.0);
+        }
+        Ok(())
+    }
+
+    /// Appends the lossless tokens the grammar implies after the chain
+    /// within `grammar_cap` (`AppendGrammarDraft`, Gufo #1780); true when it
+    /// appended any. After DFlash2 drafts their number follows the width
+    /// policy ([`Model::d2_grammar_rows`]). A sampled grammar token is a
+    /// point-mass proposal, as a copy is.
+    pub(super) fn append_grammar_draft(
+        &self,
+        s: &Session,
+        pending: &mut PendingDecode,
+        sampler: &SamplerState,
+        stop_at_eos: bool,
+        minimum: usize,
+    ) -> Result<bool, String> {
+        let Some(&last) = pending.chain.last() else {
+            return Ok(false);
+        };
+        if !sampler.has_constraint() || pending.chain.len() >= pending.grammar_cap {
+            return Ok(false);
+        }
+        if stop_at_eos && self.is_stop_token(last) {
+            return Ok(false);
+        }
+        let room = pending.grammar_cap - pending.chain.len();
+        if room < minimum {
+            return Ok(false);
+        }
+        let mut tentative = sampler.clone();
+        for &token in &pending.chain {
+            if token < 0 || !tentative.allows_token(token as TokenId).map_err(|e| e.to_string())? {
+                return Ok(false);
+            }
+            tentative.accept(token as TokenId).map_err(|e| e.to_string())?;
+        }
+        let mut drafted = tentative.draft_grammar_tokens(room).map_err(|e| e.to_string())?;
+        if pending.d2 && pending.d2_drafts != 0 && !drafted.is_empty() {
+            let rows = Self::d2_grammar_rows(s, pending, sampler, drafted.len())?;
+            drafted.truncate(rows);
+        }
+        if drafted.len() < minimum {
+            return Ok(false);
+        }
+        let mut count = 0;
+        for token in drafted {
+            if token >= self.vocab_size() {
+                break;
+            }
+            pending.chain.push(token as i32);
+            if pending.sampled {
+                let mut proposal = Proposal {
+                    ids: [0; MTP_CANDIDATES],
+                    probabilities: [0.0; MTP_CANDIDATES],
+                    size: 1,
+                    token,
+                    probability: 1.0,
+                };
+                proposal.ids[0] = token;
+                proposal.probabilities[0] = 1.0;
+                pending.proposals.push(proposal);
+                let draft_sampler =
+                    pending.draft_sampler.as_mut().ok_or("missing draft sampler")?;
+                draft_sampler.accept(token).map_err(|e| e.to_string())?;
+            }
+            count += 1;
+            if stop_at_eos && self.is_stop_token(token as i32) {
+                break;
+            }
+        }
+        if count == 0 {
+            return Ok(false);
+        }
+        pending.grammar_draft += count;
+        pending.width = pending.chain.len();
+        pending.speculative = pending.chain.len() > 1;
+        Ok(true)
+    }
+
     /// Verifies the chain against the target rows, rolls back to the kept
     /// prefix and commits it (`FinishDecode`).
     pub(super) fn finish_decode(
@@ -447,8 +614,10 @@ impl Model {
         let mut correction = None;
         let mut stop_token = None;
         let mut cpu_rows = false;
-        // Downloads rows `first..k` once, for exact selection on the host.
-        let max_rows = self.executor.options().max_speculative as usize * vocab;
+        // Downloads rows `first..k` once, for exact selection on the host;
+        // an autoregressive session's forced span may take more rows than
+        // `max_speculative`.
+        let max_rows = (self.executor.options().max_speculative as usize).max(k as usize) * vocab;
         let download_remaining =
             |executor: &Executor, s: &mut Session, first: usize| -> Result<(), String> {
                 if s.verify_logits.len() < max_rows {
@@ -596,7 +765,10 @@ impl Model {
             let at = (keep - 1) as usize * vocab;
             s.logits.copy_from_slice(&s.verify_logits[at..at + vocab]);
         }
-        s.hidden_base = pending.base;
+        // A drafterless session's base follows its last row, as one-token
+        // steps leave it.
+        s.hidden_base =
+            if s.mtp_enabled() || s.d2.is_some() { pending.base } else { pending.base + keep - 1 };
         s.tokens.extend_from_slice(&chain[..keep as usize]);
         result.tokens = chain[..keep as usize].to_vec();
         s.stats.cycles += 1;
@@ -608,10 +780,12 @@ impl Model {
         // accepted drafts: a copy that ended drafting early would otherwise
         // make a perfect chain look short. A rejected copy says nothing about
         // the MTP head, so it is not a failure.
-        let mtp_drafts = k - 1 - pending.lookup;
+        let mtp_drafts = k - 1 - pending.lookup - pending.grammar_draft;
         let mtp_accepted = (keep - 1).min(mtp_drafts);
         s.stats.lookup += u64::from(pending.lookup);
-        s.stats.lookup_accepted += u64::from(keep - 1 - mtp_accepted);
+        if pending.lookup != 0 {
+            s.stats.lookup_accepted += u64::from(keep - 1 - mtp_accepted);
+        }
         if pending.lookup != 0 {
             s.lookup.observe(
                 pending.lookup_start,
@@ -624,19 +798,26 @@ impl Model {
                     + 0.3 * (keep - 1 - mtp_accepted) as f32 / pending.lookup as f32;
             }
         }
+        if pending.backoff {
+            for _ in 0..keep {
+                s.draft_length.observe_ar_token();
+            }
+        }
         let mtp_all = mtp_accepted == mtp_drafts;
         let observed = if mtp_all { keep - 1 } else { mtp_accepted };
         // A target stop ends the request without failing the remaining
-        // proposals.
+        // proposals. Grammar tokens alone say nothing about the MTP head.
         let drafted = if result.stop || mtp_all { observed } else { mtp_drafts };
-        s.draft_length.observe(
-            observed as usize,
-            drafted as usize,
-            pending.base,
-            pending.policy_concurrency,
-            pending.sampled_subset_cost,
-            pending.planned_greedy,
-        );
+        if pending.grammar_draft == 0 || mtp_drafts != 0 {
+            s.draft_length.observe(
+                observed as usize,
+                drafted as usize,
+                pending.base,
+                pending.policy_concurrency,
+                pending.sampled_subset_cost,
+                pending.planned_greedy,
+            );
+        }
         // The next call knows the next anchor: catch-up waits until then.
         if s.mtp_enabled() {
             self.executor.mtp_rewind(&mut s.native, pending.base);
@@ -696,7 +877,7 @@ impl Model {
             s.valid = true;
             return Ok(result);
         }
-        if pending.lookup != 0 {
+        if pending.lookup != 0 || pending.grammar_draft != 0 {
             self.batch_policy.skip_cycle();
         }
         let (mode, rows) = if pending.speculative {

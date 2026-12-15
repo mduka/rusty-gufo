@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 use crate::error::{ErrorKind, HipError, LaunchError, check};
 use crate::memory::{
     Allocation, DeviceBuffer, DeviceCopy, DeviceIndexPair, DeviceIndices, DeviceSlice,
-    DeviceSliceMut, IndexSpec, PinnedBuffer,
+    DeviceSliceMut, IndexSlice, IndexSpec, PinnedBuffer,
 };
 use crate::record::{Arg, Recorder};
 use crate::sys;
@@ -1469,6 +1469,27 @@ impl Stream {
         }
         let buffer = indices.upload_target();
         self.upload_async_front(host, len, buffer.slice_mut(0..len))
+    }
+
+    /// Copies `source` into `destination` (of this stream) from element
+    /// `offset` on, without waiting. Refused unless `destination`'s spec
+    /// admits every value `source`'s spec does ([`IndexSpec::covers`]), so
+    /// the copied values keep the destination's promise.
+    pub fn copy_indices(
+        &self,
+        source: IndexSlice<'_>,
+        destination: &mut DeviceIndices,
+        offset: usize,
+    ) -> Result<(), HipError> {
+        if !destination.spec().covers(&source.spec()) {
+            return Err(HipError::refused("index copy into a buffer of a narrower spec"));
+        }
+        let len = source.len();
+        if offset > destination.len() || len > destination.len() - offset {
+            return Err(HipError::refused("index copy past the end of its buffer"));
+        }
+        let buffer = destination.upload_target();
+        self.copy(source.values(), buffer.slice_mut(offset..offset + len))
     }
 
     /// Turns `buffer` (of this stream) into a zeroed [`DeviceIndexPair`]

@@ -83,10 +83,15 @@ pub struct Config {
     pub final_token_advance_required: bool,
     pub incremental_text_is_exact: bool,
     pub multi_token_decode: bool,
+    /// Greedy constrained requests take multi-token steps
+    /// (`constrained_multi_token_decode`); others are refused there.
+    pub constrained_multi_token_decode: bool,
     pub batched_multi_token_decode: bool,
     pub actual_batch_width: usize,
     pub prefix_reuse: bool,
     pub preview_first_token: bool,
+    /// Counts the first-token previews the runner returned.
+    pub previews: Arc<AtomicUsize>,
     /// The pieces of each request's generated tokens in order, with a stop
     /// after the last; empty means the token numbers.
     pub output_pieces: Vec<&'static str>,
@@ -152,10 +157,12 @@ impl Default for Config {
             final_token_advance_required: true,
             incremental_text_is_exact: false,
             multi_token_decode: false,
+            constrained_multi_token_decode: false,
             batched_multi_token_decode: false,
             actual_batch_width: 4,
             prefix_reuse: true,
             preview_first_token: false,
+            previews: Arc::default(),
             output_pieces: Vec::new(),
             held_text: "",
             throw_held_text_label: None,
@@ -480,10 +487,16 @@ impl Observer for ControlObserver {
 pub struct FakeSampler {
     /// The request's `logprobs`: selections then carry a fixed record.
     logprobs: Option<u32>,
+    /// The request has a constraint and draws no random numbers.
+    greedy_constrained: bool,
 }
 
 impl Sampler for FakeSampler {
     fn accept(&mut self, _token: Token) {}
+
+    fn greedy_constrained(&self) -> bool {
+        self.greedy_constrained
+    }
 }
 
 pub struct FakeRunner {
@@ -613,6 +626,7 @@ impl TextModelRunner for FakeRunner {
                 batched_multi_token_decode_max_width: 4,
                 prefix_reuse: c.prefix_reuse && c.retains(),
                 in_pass_checkpoint: false,
+                constrained_multi_token_decode: c.constrained_multi_token_decode,
                 ..TextRunnerCapabilities::default()
             },
         }
@@ -698,7 +712,10 @@ impl TextModelRunner for FakeRunner {
     }
 
     fn create_sampler(&self, config: &SamplingConfig, _prompt: &[Token]) -> Result<FakeSampler> {
-        Ok(FakeSampler { logprobs: config.logprobs })
+        Ok(FakeSampler {
+            logprobs: config.logprobs,
+            greedy_constrained: config.constraint.is_some() && !config.uses_random_sampling(),
+        })
     }
 
     fn prepare_batch_execution(&self, _state: &mut FakeState) -> Result<()> {
@@ -847,6 +864,7 @@ impl TextModelRunner for FakeRunner {
         if !self.control.config.preview_first_token {
             return Ok(None);
         }
+        self.control.config.previews.fetch_add(1, Ordering::Relaxed);
         self.select_next(state, sampler).map(Some)
     }
 
@@ -936,11 +954,15 @@ impl TextModelRunner for FakeRunner {
         max_tokens: usize,
         sampler: &mut FakeSampler,
     ) -> Result<TextDecodeStep> {
-        if !self.control.config.multi_token_decode {
+        let config = &self.control.config;
+        if !config.multi_token_decode && !config.constrained_multi_token_decode {
             return default_decode_step(self, state, max_tokens, sampler);
         }
         if state.fields.frontier.frontier.is_none() {
             return Err(Error::logic("scheduler fake has no multi-token frontier"));
+        }
+        if !config.multi_token_decode && !sampler.greedy_constrained {
+            return Err(Error::logic("host sent an unconstrained request to DecodeStep"));
         }
         let count = max_tokens.min(3);
         let mut step = TextDecodeStep::default();

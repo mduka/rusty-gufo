@@ -3,10 +3,14 @@
 
 use super::*;
 
-/// The logits of a session's draft table rows for the quantized row `q`,
-/// empty slots at -infinity (the table half of `DraftLogits`).
+/// The logits of a session's draft table for the quantized row `q`
+/// (`DraftTableLogits`): its own rows with empty slots at -infinity, then
+/// the rows of the shared extension groups it holds, in group order
+/// ([`crate::device::DraftExtensionRows`], Gufo #1872); `table_rows`
+/// values in all.
 pub(crate) fn draft_table_logits(
     ctx: &mut Ctx<'_>,
+    head: &DraftHead,
     table: &DraftTable,
     q: &Q8Input<'_>,
     vocab: u32,
@@ -14,20 +18,42 @@ pub(crate) fn draft_table_logits(
 ) -> Result<()> {
     let slot = q.slot.ok_or("draft head without Q8_1 rows")?;
     let bytes = k::q8_1_bytes(1, q.k as usize);
+    let own = head.table_rows();
     launched(
         k::mmq_q8_dense_vec(
             ctx.stream,
             QuantSlice::new(table.rows.as_slice(), GgmlType::Q8_0),
             ctx.stage.x_q8[slot].slice(0..bytes),
-            out.reborrow(),
-            DRAFT_VOCAB_EXTRA_ROWS,
+            out.reborrow().range(0..own as usize),
+            own,
             1,
             q.k,
         ),
         "draft table GEMV failed",
     )?;
-    k::mask_draft_logits(ctx.stream, out, table.ids.view(), DRAFT_VOCAB_EXTRA_ROWS, vocab)
-        .map_err(launch_error("draft table mask"))
+    k::mask_draft_logits(
+        ctx.stream,
+        out.reborrow().range(0..own as usize),
+        table.ids.slice(0..own as usize),
+        own,
+        vocab,
+    )
+    .map_err(launch_error("draft table mask"))?;
+    let Some(extension) = head.extension.as_ref().filter(|_| table.extension != 0) else {
+        return Ok(());
+    };
+    let mut at = own as usize;
+    extension.for_each_run(table.extension, |first, count| {
+        let rows = extension.run(first, count).ok_or("draft extension rows")?;
+        let out = out.reborrow().range(at..at + count as usize);
+        if rows.format() == GgmlType::Q4K {
+            ctx.dense(&rows, q.x, out, 1)?;
+        } else {
+            ctx.dense_q(&rows, q, out)?;
+        }
+        at += count as usize;
+        Ok(())
+    })
 }
 
 /// A mixer's F32 inject weights, which its combine can apply
@@ -182,7 +208,8 @@ impl Pass<'_> {
         let vocab = self.c().vocab_size;
         let cols = draft.prefix.cols;
         let prefix = draft.prefix.rows as usize;
-        let at_row = row * (prefix + DRAFT_VOCAB_EXTRA_ROWS as usize);
+        let small = prefix + table.table_rows as usize;
+        let at_row = row * small;
         let x = at(&self.s.mixed, row * cols as usize);
         if let Some(s) = draft.sketch.as_ref().filter(|_| sketch && draft.requantized()) {
             let q = self.ctx.quantize(x, 1, cols)?;
@@ -204,13 +231,13 @@ impl Pass<'_> {
                 ),
                 "Q4_K draft head sketch failed",
             )?;
-            let end = at_row + prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
             return draft_table_logits(
                 &mut self.ctx,
+                draft,
                 table,
                 &q,
                 vocab,
-                self.s.logits.slice_mut(at_row + prefix..end),
+                self.s.logits.slice_mut(at_row + prefix..at_row + small),
             );
         }
         if draft.requantized() {
@@ -229,13 +256,13 @@ impl Pass<'_> {
                 self.s.logits.slice_mut(at_row..at_row + prefix),
             )?;
         }
-        let end = at_row + prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
         draft_table_logits(
             &mut self.ctx,
+            draft,
             table,
             &q,
             vocab,
-            self.s.logits.slice_mut(at_row + prefix..end),
+            self.s.logits.slice_mut(at_row + prefix..at_row + small),
         )
     }
 

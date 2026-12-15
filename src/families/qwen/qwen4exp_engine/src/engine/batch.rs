@@ -336,6 +336,18 @@ impl Model {
                 if r.session.native.cancelled() || !p.speculative || p.chain.len() >= p.width {
                     continue;
                 }
+                // A greedy draft the grammar refuses: its forced tokens
+                // replace it, or the chain ends.
+                if !p.sampled
+                    && r.sampler.has_constraint()
+                    && super::decode::grammar_refuses_draft(r.sampler, &p.chain, p.draft)?
+                {
+                    if !self.append_grammar_draft(r.session, p, r.sampler, r.stop_at_eos, 1)? {
+                        p.width = p.chain.len();
+                        p.speculative = p.chain.len() > 1;
+                    }
+                    continue;
+                }
                 p.append_draft()?;
                 if r.stop_at_eos && p.chain.last().is_some_and(|&t| self.is_stop_token(t)) {
                     p.width = p.chain.len();
@@ -354,6 +366,9 @@ impl Model {
                         // predictor row.
                         p.chain.pop();
                         p.speculative = p.chain.len() > 1;
+                    }
+                    if r.sampler.has_constraint() {
+                        self.append_grammar_draft(r.session, p, r.sampler, r.stop_at_eos, 1)?;
                     }
                     p.width = p.chain.len();
                     continue;

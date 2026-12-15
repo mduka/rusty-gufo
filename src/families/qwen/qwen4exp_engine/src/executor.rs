@@ -198,8 +198,14 @@ pub struct Options {
     pub narrow_batch: u32,
     /// Rows of logits a forward may return.
     pub max_logit_rows: u32,
-    /// Longest speculative batch; bounds the rollback storage.
+    /// Longest speculative batch; bounds the recurrent snapshot storage.
     pub max_speculative: u32,
+    /// Longest verification pass, at least `max_speculative` and at most
+    /// `max_logit_rows`; zero means `max_speculative` (`max_verify`, Gufo
+    /// #1855). An autoregressive session verifies grammar forced tokens in
+    /// passes of up to this many rows; its snapshots keep no hidden rows
+    /// for them.
+    pub max_verify: u32,
     /// The longest session; 0 selects the native context, longer ones need
     /// YaRN (`Config::max_context_length`).
     pub max_context: u32,
@@ -917,6 +923,12 @@ impl Executor {
             narrow_batch: narrow,
             max_logit_rows,
             max_speculative: options.max_speculative.clamp(1, max_logit_rows),
+            max_verify: if options.max_verify == 0 {
+                options.max_speculative
+            } else {
+                options.max_verify
+            }
+            .clamp(options.max_speculative.clamp(1, max_logit_rows), max_logit_rows),
             max_context: options.max_context,
             dflash2_layers: options.dflash2_layers,
             dflash2_mixed: options.dflash2_mixed,
@@ -1371,7 +1383,7 @@ impl Executor {
             self.core.options.max_batch,
             self.core.options.max_speculative,
             speculative,
-            draft.map(|d| d.row_bytes),
+            draft.map(draft_table_shape),
         )
         .map_err(|e| format!("session allocation: {e}"))?;
         // The table starts with the special tokens; every other slot is
@@ -1384,9 +1396,9 @@ impl Executor {
     }
 
     /// Copies output rows `ids` into the session's draft table from slot
-    /// `first` on and, with `clear`, empties every later slot
-    /// (`AppendDraftRows`, `ClearDraftRows`). Enqueued on the stream, never
-    /// during graph capture.
+    /// `first` on and, with `clear`, empties every later slot and drops its
+    /// extension (`AppendDraftRows`, `ClearDraftRows`). Enqueued on the
+    /// stream, never during graph capture.
     pub fn write_draft_rows(
         &self,
         session: &mut Session,
@@ -1429,10 +1441,73 @@ impl Executor {
         if clear {
             // Stale rows stay; padding masks the slot.
             host[first + ids.len()..].fill(u32::MAX);
+            table.table_rows = head.table_rows();
+            table.extension = 0;
         }
         self.stream
             .upload_indices_async(&mut table.host, slots, &mut table.ids)
             .map_err(|e| format!("draft table ids: {e}"))
+    }
+
+    /// The extension groups the session's draft table holds, one bit each
+    /// (`DraftTableExtension`).
+    pub fn draft_table_extension(&self, session: &Session) -> u32 {
+        session.mtp.as_ref().and_then(|m| m.draft.as_ref()).map_or(0, |table| table.extension)
+    }
+
+    /// Sets the session's draft table extension to the shared extension
+    /// groups whose bits are in `groups` (`ExtendDraftTable`, Gufo #1872); a
+    /// no-op when it holds them already. The table slots in `covered` hold
+    /// tokens of those groups; they are emptied, so no token is proposed
+    /// from two rows (a sampled proposal's candidates must be distinct).
+    /// Enqueued on the stream, never during graph capture.
+    pub fn extend_draft_table(
+        &self,
+        session: &mut Session,
+        groups: u32,
+        covered: &[u32],
+    ) -> Result<(), String> {
+        let head =
+            self.core.model.draft.as_ref().ok_or("the model drafts over its full vocabulary")?;
+        let table = session
+            .mtp
+            .as_mut()
+            .and_then(|m| m.draft.as_mut())
+            .filter(|_| session.owner == self.id)
+            .ok_or("invalid draft table extension")?;
+        if groups == table.extension {
+            return Ok(());
+        }
+        let slots = head.table_rows() as usize;
+        if !covered.is_empty() {
+            let host = table.host.host_mut().map_err(|e| e.to_string())?;
+            for &slot in covered {
+                // Padding masks the slot (`MaskDraftLogits`).
+                *host.get_mut(slot as usize).ok_or("invalid draft table slot")? = u32::MAX;
+            }
+            self.stream
+                .upload_indices_async(&mut table.host, slots, &mut table.ids)
+                .map_err(|e| format!("draft table ids: {e}"))?;
+        }
+        // The rows stay shared (`draft_table_logits`); the IDs remap the
+        // argmax.
+        let mut rows = head.table_rows();
+        if let Some(extension) = &head.extension {
+            extension.for_each_run(groups, |first, count| {
+                self.stream
+                    .copy_indices(
+                        extension.ids.slice(first as usize..(first + count) as usize),
+                        &mut table.ids,
+                        rows as usize,
+                    )
+                    .map_err(|e| format!("draft table extension ids: {e}"))?;
+                rows += count;
+                Ok::<(), String>(())
+            })?;
+        }
+        table.table_rows = rows;
+        table.extension = groups;
+        Ok(())
     }
 
     /// The state a session of `mode` at `max_context` declares
@@ -1451,7 +1526,7 @@ impl Executor {
             self.core.options.max_batch,
             self.core.options.max_speculative,
             speculative,
-            self.core.model.draft.as_ref().filter(|_| speculative).map(|d| d.row_bytes),
+            self.core.model.draft.as_ref().filter(|_| speculative).map(draft_table_shape),
         )
     }
 
@@ -1605,12 +1680,31 @@ impl Executor {
     /// 1 within the native context, else the smallest whole factor covering
     /// it, at most the configured one.
     pub fn yarn_level_for(&self, end_position: usize) -> f32 {
-        let native = self.core.yarn_max.original_context as usize;
-        if !self.core.dynamic_yarn || native == 0 || end_position <= native {
+        if !self.core.dynamic_yarn {
             return 1.0;
         }
-        let level = end_position.div_ceil(native) as f32;
-        level.min(self.core.yarn_max.factor)
+        let max = &self.core.yarn_max;
+        crate::rope_scaling::dynamic_yarn_level(
+            end_position,
+            max.original_context as usize,
+            max.factor,
+        )
+    }
+
+    /// Rows, at most `cap`, from `yarn_level_for(end)` on that keep its
+    /// level ([`crate::rope_scaling::dynamic_yarn_level_rows`]); `cap`
+    /// without dynamic YaRN (`YarnLevelRows`).
+    pub fn yarn_level_rows(&self, end: usize, cap: usize) -> usize {
+        if !self.core.dynamic_yarn {
+            return cap;
+        }
+        let max = &self.core.yarn_max;
+        crate::rope_scaling::dynamic_yarn_level_rows(
+            end,
+            cap,
+            max.original_context as usize,
+            max.factor,
+        )
     }
 
     /// The factor a session's cached keys are rotated with (`YarnFactor`).
@@ -1977,8 +2071,7 @@ impl Executor {
         self.core.selected = None;
         let c = self.config().clone();
         let n = tokens.len() as u32;
-        if n == 0 || n > self.pass_rows() || (speculative && n > self.core.options.max_speculative)
-        {
+        if n == 0 || n > self.pass_rows() || (speculative && n > self.core.options.max_verify) {
             return Err("token batch is empty or exceeds the batch limit".into());
         }
         if n_logits > n || n_logits > self.core.options.max_logit_rows {
@@ -2025,7 +2118,7 @@ impl Executor {
             return Err("MTP must consume the preceding frontier before prefill".into());
         }
         if speculative {
-            session.ensure_rollback(&self.stream, &c, n - 1, self.core.options.max_speculative)?;
+            session.ensure_rollback(&self.stream, &c, n - 1, self.core.options.max_verify)?;
         }
         // Snapshots borrowing rows this pass writes copy them out first.
         let mtp_position = session.mtp.as_ref().map_or(0, |m| m.position);
@@ -2637,7 +2730,7 @@ impl Executor {
 
     /// Allocates rollback rows for batches of up to `depth + 1` tokens.
     pub fn ensure_rollback(&self, session: &mut Session, depth: u32) -> Result<(), String> {
-        let limit = self.core.options.max_speculative.min(ROLLBACK_ROWS + 1);
+        let limit = self.core.options.max_verify.min(ROLLBACK_ROWS + 1);
         session.ensure_rollback(&self.stream, self.config(), depth, limit)
     }
 }
@@ -3508,9 +3601,11 @@ pub(crate) fn download_logits(
     Ok(())
 }
 
-/// Device bytes of the batched decode's logit rows.
+/// Device bytes of the batched decode's logit rows: batched passes verify
+/// at most `max_speculative` rows per session; an autoregressive session's
+/// grammar rows (`max_verify`) run alone.
 fn batch_logit_bytes(c: &Config, options: Options) -> usize {
-    8 * options.max_logit_rows.min(8) as usize * c.vocab_size as usize * 4
+    8 * options.max_speculative.min(8) as usize * c.vocab_size as usize * 4
 }
 
 /// Device scratch a fresh executor may still allocate: what
@@ -3528,6 +3623,11 @@ fn lazy_scratch_bytes(c: &Config, options: Options, has_mtp: bool) -> usize {
 
 /// Whether the process maps a library of this file name (`ModuleLoaded`:
 /// one a profiler preloaded, for example). Loads nothing.
+/// The shape of a session's draft table under `head`.
+fn draft_table_shape(head: &crate::device::DraftHead) -> crate::state::DraftTableShape {
+    crate::state::DraftTableShape { row_bytes: head.row_bytes, capacity: head.table_capacity() }
+}
+
 fn module_loaded(file_name: &str) -> bool {
     std::fs::read_to_string("/proc/self/maps").is_ok_and(|maps| {
         maps.lines().any(|line| {
@@ -3600,6 +3700,7 @@ mod invalid_routing {
             narrow_batch: 0,
             max_logit_rows: 8,
             max_speculative: 8,
+            max_verify: 0,
             max_context: 0,
             dflash2_layers: [0; 5],
             dflash2_mixed: false,

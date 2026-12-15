@@ -27,6 +27,37 @@ pub const DRAFT_VOCAB_EXTRA_ROWS: u32 = 1024;
 /// Committed tokens the head choice looks back over (`kDraftVocabWindow`).
 pub const DRAFT_VOCAB_WINDOW: usize = 32;
 
+/// The most on-demand extension groups a model gives the table
+/// (`kDraftExtensionGroups`, Gufo #1872; see [`DraftExtension`]).
+pub const DRAFT_EXTENSION_GROUPS: u32 = 16;
+
+/// A model's on-demand extensions of the table (the `Extension` of
+/// `DraftVocab::CatchUp`): up to [`DRAFT_EXTENSION_GROUPS`] disjoint token
+/// groups, each of which the table takes in whole once the request commits
+/// one of that group's trigger tokens. From its trigger on a group counts as
+/// common and its bit is set in [`DraftVocab::extended`]; requests that
+/// never commit a trigger keep the table they had without it.
+pub trait DraftExtension {
+    /// The bit of the group holding `id`, 0 for none.
+    fn group(&self, id: i32) -> u32;
+    /// The bits of the groups `id` triggers.
+    fn widens(&self, id: i32) -> u32;
+}
+
+/// No extension (`NoDraftExtension`): every table keeps its fixed rows.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoDraftExtension;
+
+impl DraftExtension for NoDraftExtension {
+    fn group(&self, _: i32) -> u32 {
+        0
+    }
+
+    fn widens(&self, _: i32) -> u32 {
+        0
+    }
+}
+
 /// Whether a request's cycle may draft through the small head; the table
 /// then decides per cycle ([`DraftVocab::fits`]). Penalties and constraints
 /// never matter: drafts ignore both, and verification applies them over the
@@ -85,6 +116,8 @@ pub struct DraftVocab {
     last_miss: Option<usize>,
     /// The miss before `last_miss`.
     prior_miss: Option<usize>,
+    /// The extension groups the scanned tokens triggered, one bit each.
+    extended: u32,
 }
 
 impl DraftVocab {
@@ -99,6 +132,7 @@ impl DraftVocab {
         self.scanned = 0;
         self.last_miss = None;
         self.prior_miss = None;
+        self.extended = 0;
     }
 
     /// Takes in `committed[scanned()..]` and appends the newly tabled tokens
@@ -108,11 +142,24 @@ impl DraftVocab {
         &mut self,
         committed: &[T],
         common: impl Fn(i32) -> bool,
+        added: Option<&mut Vec<i32>>,
+    ) {
+        self.catch_up_with(committed, common, &NoDraftExtension, added);
+    }
+
+    /// [`catch_up`](Self::catch_up) with on-demand extensions (see
+    /// [`DraftExtension`]).
+    pub fn catch_up_with<T: DraftToken>(
+        &mut self,
+        committed: &[T],
+        common: impl Fn(i32) -> bool,
+        extension: &impl DraftExtension,
         mut added: Option<&mut Vec<i32>>,
     ) {
         while self.scanned < committed.len() {
             let id = committed[self.scanned].draft_id();
-            if !common(id) && !self.knows(id) {
+            self.extended |= extension.widens(id);
+            if !common(id) && extension.group(id) & self.extended == 0 && !self.knows(id) {
                 self.prior_miss = self.last_miss;
                 self.last_miss = Some(self.scanned);
                 if id >= 0 && self.rare.len() < self.capacity {
@@ -134,7 +181,19 @@ impl DraftVocab {
     /// Whether a cycle anchored on `anchor`, after the scanned tokens, drafts
     /// through the small head (`Fits`).
     pub fn fits(&self, anchor: i32, common: impl Fn(i32) -> bool) -> bool {
-        (common(anchor) || self.knows(anchor)) && self.quiet()
+        self.fits_with(anchor, common, &NoDraftExtension)
+    }
+
+    /// [`fits`](Self::fits) with on-demand extensions (see
+    /// [`DraftExtension`]).
+    pub fn fits_with(
+        &self,
+        anchor: i32,
+        common: impl Fn(i32) -> bool,
+        extension: &impl DraftExtension,
+    ) -> bool {
+        (common(anchor) || extension.group(anchor) & self.extended != 0 || self.knows(anchor))
+            && self.quiet()
     }
 
     /// Whether the window allows the small head; [`fits`](Self::fits) also
@@ -145,6 +204,11 @@ impl DraftVocab {
 
     pub fn scanned(&self) -> usize {
         self.scanned
+    }
+
+    /// The extension groups the scanned tokens triggered, one bit each.
+    pub fn extended(&self) -> u32 {
+        self.extended
     }
 
     /// Tabled rare tokens, in table order.
@@ -259,6 +323,78 @@ mod tests {
             "reset kept state"
         );
         assert!(!vocab.fits(500, common), "reset kept a tabled token");
+    }
+
+    /// Two extension groups: A (IDs 1000-1999, triggered by 1000-1499 and by
+    /// the prefix token 7) and B (IDs 3000-3999, triggered by 3000-3099). A
+    /// group counts as common only from its first committed trigger on: its
+    /// tokens are misses before that, the other group's stay misses, and
+    /// tokens outside both stay rare. Reset drops both (`CheckExtension`).
+    #[test]
+    fn extension_groups_join_at_their_triggers() {
+        struct Extension;
+        impl DraftExtension for Extension {
+            fn group(&self, id: i32) -> u32 {
+                match id {
+                    1000..2000 => 1,
+                    3000..4000 => 2,
+                    _ => 0,
+                }
+            }
+            fn widens(&self, id: i32) -> u32 {
+                match id {
+                    1000..1500 | 7 => 1,
+                    3000..3100 => 2,
+                    _ => 0,
+                }
+            }
+        }
+        let extension = Extension;
+        let mut vocab = DraftVocab::new(8);
+        let mut tokens = vec![1i32, 1600, 1];
+        let mut added = Vec::new();
+        vocab.catch_up_with(&tokens, common, &extension, Some(&mut added));
+        assert!(
+            vocab.extended() == 0 && added == [1600],
+            "a non-trigger extension token extended the table"
+        );
+        tokens.resize(2 + DRAFT_VOCAB_WINDOW, 1);
+        tokens.push(7);
+        added.clear();
+        vocab.catch_up_with(&tokens, common, &extension, Some(&mut added));
+        assert!(vocab.extended() == 1 && added.is_empty(), "a common trigger did not extend");
+        tokens.extend([1700, 1800, 1]);
+        vocab.catch_up_with(&tokens, common, &extension, Some(&mut added));
+        assert!(
+            added.is_empty() && vocab.fits_with(1800, common, &extension),
+            "extension tokens are misses after the trigger"
+        );
+        assert!(
+            !vocab.fits(1900, common) && vocab.fits_with(1900, common, &extension),
+            "the extension leaked into extension-free calls"
+        );
+        tokens.push(3500);
+        vocab.catch_up_with(&tokens, common, &extension, Some(&mut added));
+        assert_eq!(added, [3500], "an untriggered group counted as common");
+        tokens.resize(tokens.len() + DRAFT_VOCAB_WINDOW, 1);
+        tokens.push(3050);
+        added.clear();
+        vocab.catch_up_with(&tokens, common, &extension, Some(&mut added));
+        assert!(
+            vocab.extended() == 3
+                && added.is_empty()
+                && vocab.fits_with(3600, common, &extension)
+                && vocab.fits_with(1800, common, &extension),
+            "a second group did not join the first"
+        );
+        tokens.push(500);
+        vocab.catch_up_with(&tokens, common, &extension, Some(&mut added));
+        assert_eq!(added, [500], "rare token not tabled");
+        vocab.reset();
+        assert!(
+            vocab.extended() == 0 && !vocab.fits_with(1800, common, &extension),
+            "reset kept the extension"
+        );
     }
 
     /// Unsigned histories read as C++'s `int32` view of the same IDs.

@@ -1091,6 +1091,10 @@ impl crate::text::Sampler for SamplerState {
         // count then stays saturated as in C++.
         let _ = SamplerState::accept(self, token);
     }
+
+    fn greedy_constrained(&self) -> bool {
+        self.has_constraint() && !self.config.uses_random_sampling()
+    }
 }
 
 /// Rows at least twice this long spread their exps over a few threads.

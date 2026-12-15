@@ -1,11 +1,12 @@
 //! MTP drafts over the request vocabulary: greedy
 //! speculative decoding through the small head gives the autoregressive
-//! tokens, English text stays on the small head while text that keeps
-//! bringing new tokens above the prefix falls back to the full one, sampled
-//! default-preset continuations replay exactly after a snapshot (in RAM and
-//! serialized; the table rebuilds from the restored tokens), and a batch
-//! that mixes both heads decodes what its sessions decode alone, and a
-//! greedy request decoding alone on two sessions uses the small head:
+//! tokens, English text stays on the small head while Thai text takes its
+//! script's extension rows (Gufo #1872), sampled default-preset
+//! continuations replay exactly after a snapshot (in RAM and serialized; the
+//! table and its extension rebuild from the restored tokens), a batch that
+//! mixes both heads decodes what its sessions decode alone, greedy and
+//! seeded sampled, and a greedy request decoding alone on two sessions uses
+//! the small head:
 //! cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test draft_vocab
 
 #![cfg(feature = "gpu")]
@@ -104,6 +105,10 @@ fn greedy_output_is_unchanged(model: &mut Model, english: &[i32], thai: &[i32]) 
         );
         if name == "english" {
             assert!(drafted.small_head_cycles * 2 > cycles, "english text left the small head");
+        } else {
+            // Thai takes its script's extension rows once it writes a Thai
+            // letter (Gufo #1872).
+            assert!(drafted.small_head_cycles > 0, "thai text never reached the small head");
         }
     }
 }
@@ -213,6 +218,66 @@ fn mixed_batches_decode_alone(english: &[i32], thai: &[i32]) {
     println!("mixed batch: small-head cycles per session {small:?}, tokens as alone");
 }
 
+/// Seeded sampled requests whose draft tables differ (English on its own
+/// rows, Thai with its script's extension rows) decode in a batch what each
+/// decodes alone on the same model, step for step: each keeps its head and
+/// its table's width whatever shares the batch (Gufo #1872).
+fn sampled_batches_decode_alone(english: &[i32], thai: &[i32]) {
+    const STEP: usize = 8;
+    const TOKENS: usize = 48;
+    let prompts = [english, thai, english, thai];
+    let mut model = load(prompts.len() as u32);
+    let sampler = |i: usize, prompt: &[i32]| {
+        let history: Vec<u32> = prompt.iter().map(|&t| t as u32).collect();
+        let config = SamplingConfig {
+            temperature: 0.7,
+            top_k: 20,
+            top_p: 0.8,
+            seed: 11 + i as i64,
+            ..SamplingConfig::default()
+        };
+        SamplerState::new(config, &history).unwrap()
+    };
+    let mut alone = Vec::new();
+    for (i, prompt) in prompts.iter().enumerate() {
+        let mut session = synced(&mut model, SessionMode::Speculative, prompt);
+        let mut sampler = sampler(i, prompt);
+        let mut tokens = Vec::new();
+        while tokens.len() < TOKENS {
+            let step = model.decode_step(&mut session, STEP, &mut sampler, false, 1).unwrap();
+            tokens.extend_from_slice(&step.tokens);
+        }
+        alone.push(tokens);
+    }
+    let mut sessions: Vec<Session> =
+        prompts.iter().map(|p| synced(&mut model, SessionMode::Speculative, p)).collect();
+    let mut samplers: Vec<SamplerState> =
+        prompts.iter().enumerate().map(|(i, p)| sampler(i, p)).collect();
+    let mut tokens = vec![Vec::new(); prompts.len()];
+    while tokens.iter().any(|t| t.len() < TOKENS) {
+        let mut requests: Vec<DecodeRequest<'_>> = sessions
+            .iter_mut()
+            .zip(samplers.iter_mut())
+            .map(|(session, sampler)| DecodeRequest {
+                session,
+                max_tokens: STEP,
+                sampler,
+                stop_at_eos: false,
+            })
+            .collect();
+        for (i, result) in model.decode_batch(&mut requests).into_iter().enumerate() {
+            tokens[i].extend_from_slice(&result.unwrap().tokens);
+        }
+    }
+    for (i, (batched, alone)) in tokens.iter().zip(&alone).enumerate() {
+        let n = batched.len().min(alone.len());
+        assert_eq!(&batched[..n], &alone[..n], "session {i}: sampled batched tokens differ");
+    }
+    let small: Vec<u64> = sessions.iter().map(|s| s.statistics().small_head_cycles).collect();
+    assert!(small.iter().all(|&cycles| cycles > 0), "a sampled session left the small head");
+    println!("sampled mixed batch: small-head cycles per session {small:?}, tokens as alone");
+}
+
 /// On two sessions a greedy request decoding alone drafts through the small
 /// head as on one; beside a sampled peer, in an unplanned batch, it keeps the
 /// full head, and its text is the same either way.
@@ -292,5 +357,6 @@ fn drafts_over_the_request_vocabulary() {
         (english, thai)
     };
     mixed_batches_decode_alone(&english, &thai);
+    sampled_batches_decode_alone(&english, &thai);
     lone_greedy_uses_the_small_head(&english);
 }

@@ -110,7 +110,7 @@ pub(crate) fn declare_session_state(
     max_batch: u32,
     max_speculative: u32,
     mtp_enabled: bool,
-    draft_row_bytes: Option<usize>,
+    draft: Option<DraftTableShape>,
 ) -> Result<SessionStateLayout, String> {
     let error = |e: gufo_mem::ShapeError| format!("session state: {e}");
     let mut state = StateDeclaration::new(KV_TILE_ROWS);
@@ -150,9 +150,9 @@ pub(crate) fn declare_session_state(
         let target_hidden = state.fixed(max_speculative as usize * hc);
         let attention = attention(&mut state)?;
         let h = state.fixed(hc);
-        let draft = draft_row_bytes.map(|row_bytes| {
+        let draft = draft.map(|shape| {
             let rows = DRAFT_VOCAB_EXTRA_ROWS as usize;
-            (state.fixed(rows * row_bytes + TAIL), state.fixed(rows * 4))
+            (state.fixed(rows * shape.row_bytes + TAIL), state.fixed(shape.capacity as usize * 4))
         });
         Some(MtpIds { attention, target_hidden, h, draft })
     } else {
@@ -1034,15 +1034,30 @@ pub(crate) struct MtpState {
     pub draft: Option<DraftTable>,
 }
 
-/// A session's MTP draft table: [`DRAFT_VOCAB_EXTRA_ROWS`]
-/// output rows and their token IDs, padding for an empty slot. Not part of
-/// snapshots: it rebuilds from the committed tokens.
+/// The shape of a session's MTP draft table: bytes of one output row, and
+/// the token IDs of the table with every extension group
+/// ([`crate::device::DraftHead::table_capacity`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DraftTableShape {
+    pub row_bytes: usize,
+    pub capacity: u32,
+}
+
+/// A session's MTP draft table: [`DRAFT_VOCAB_EXTRA_ROWS`] output rows of
+/// its own and the token IDs of those and of the shared extension rows
+/// ([`crate::device::DraftExtensionRows`], Gufo #1872), padding for an empty
+/// slot. Drafts score `table_rows`: the own rows, plus the rows of the
+/// extension groups it holds. Not part of snapshots: it rebuilds from the
+/// committed tokens.
 pub(crate) struct DraftTable {
     /// The rows, then the GEMV tail.
     pub rows: DeviceBuffer<u8>,
     pub ids: DeviceIndices,
-    /// The IDs as uploaded; a change uploads them whole.
+    /// The IDs of the own rows as uploaded; a change uploads them whole.
     pub host: PinnedBuffer<u32>,
+    pub table_rows: u32,
+    /// The extension groups the table holds, one bit each.
+    pub extension: u32,
 }
 
 /// `N` device control values and the pinned host words they are uploaded
@@ -1286,17 +1301,11 @@ impl Session {
         max_batch: u32,
         max_speculative: u32,
         mtp_enabled: bool,
-        draft_row_bytes: Option<usize>,
+        draft: Option<DraftTableShape>,
     ) -> Result<Self, String> {
         let index_capacity = indexer_capacity(c, max_batch, max_context);
-        let layout = declare_session_state(
-            c,
-            max_context,
-            max_batch,
-            max_speculative,
-            mtp_enabled,
-            draft_row_bytes,
-        )?;
+        let layout =
+            declare_session_state(c, max_context, max_batch, max_speculative, mtp_enabled, draft)?;
         let mut state =
             SessionState::create(stream, &layout.declaration, true).map_err(|e| e.to_string())?;
         let bytes = state.allocated_bytes() + CONTROL_BYTES;
@@ -1346,6 +1355,8 @@ impl Session {
                             .map_err(|e| e.to_string())?,
                         host: PinnedBuffer::zeroed(DRAFT_VOCAB_EXTRA_ROWS as usize)
                             .map_err(|e| e.to_string())?,
+                        table_rows: DRAFT_VOCAB_EXTRA_ROWS,
+                        extension: 0,
                     }),
                     None => None,
                 };
@@ -1635,12 +1646,12 @@ impl Session {
         stream: &Stream,
         c: &Config,
         depth: u32,
-        max_speculative: u32,
+        max_verify: u32,
     ) -> Result<(), String> {
         if depth as usize <= self.rollback.len() {
             return Ok(());
         }
-        if depth >= max_speculative || depth > ROLLBACK_ROWS || self.spec_tokens != 0 {
+        if depth >= max_verify || depth > ROLLBACK_ROWS || self.spec_tokens != 0 {
             return Err("invalid rollback allocation depth".into());
         }
         let conv = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
@@ -1835,7 +1846,8 @@ mod tests {
         let hc = c.hc_dim() as usize;
         for context in [1u32, 1000, 4096, 65_537, 262_144] {
             let batch = 4224.min(context);
-            for (mtp, draft) in [(false, None), (true, None), (true, Some(5120))] {
+            let table = DraftTableShape { row_bytes: 5120, capacity: 3000 };
+            for (mtp, draft) in [(false, None), (true, None), (true, Some(table))] {
                 let speculative = if mtp { 8 } else { 1 };
                 let layout =
                     declare_session_state(&c, context, batch, speculative, mtp, draft).unwrap();
@@ -1845,8 +1857,11 @@ mod tests {
                     * c.indexer_head_dim as usize
                     * 4
                     + (context / c.compress_ratio + 1) as usize * c.indexer_head_dim as usize * 2;
-                let draft_bytes = draft
-                    .map_or(0, |row: usize| DRAFT_VOCAB_EXTRA_ROWS as usize * (row + 4) + TAIL);
+                let draft_bytes = draft.map_or(0, |shape: DraftTableShape| {
+                    DRAFT_VOCAB_EXTRA_ROWS as usize * shape.row_bytes
+                        + TAIL
+                        + shape.capacity as usize * 4
+                });
                 let extra = if mtp {
                     kv + index + (speculative as usize + 1) * hc * 4 + draft_bytes
                 } else {

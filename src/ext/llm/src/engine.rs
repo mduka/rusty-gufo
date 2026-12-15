@@ -437,6 +437,17 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// Rounds of an engine without a drafter ([`speculation`](Self::speculation)
+    /// `None`) for a request whose sampler has a constraint and draws no
+    /// random numbers: each selects its token and verifies the grammar's
+    /// forced tokens after it in the same pass, emitting the tokens one-token
+    /// steps would select (`constrained_multi_token_decode`, Gufo #1855). The
+    /// host runs them for such a request decoding alone with a budget above
+    /// one token; every other decode stays a one-token step.
+    fn constrained_speculation(&self) -> Option<&dyn Speculation<Self::State>> {
+        None
+    }
+
     /// The image input, when this engine was loaded with one.
     fn images(&self) -> Option<&Self::Images> {
         None

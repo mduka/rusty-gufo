@@ -508,6 +508,13 @@ impl Verifier {
         let drafting: Vec<usize> =
             (0..prepared.len()).filter(|&index| prepared[index].max_draft_tokens > 0).collect();
         if !drafting.is_empty() {
+            // The draws advance a copy of each sampled request's RNG, which
+            // goes back to its working sampler; the sampler's grammar
+            // supplies forced tokens meanwhile.
+            let mut rngs: Vec<u64> = drafting
+                .iter()
+                .map(|&index| prepared[index].working.as_ref().map_or(0, SamplerState::rng_state))
+                .collect();
             let proposals = {
                 let mut batch = Vec::with_capacity(drafting.len());
                 let penalties: Vec<DraftPenalties> = requests
@@ -517,18 +524,16 @@ impl Verifier {
                     .map(|(request, step)| draft_penalties(step, request))
                     .collect();
                 let mut penalties = penalties.iter();
-                for (request, step) in requests.iter_mut().zip(prepared.iter_mut()) {
+                let mut rngs = rngs.iter_mut();
+                for (request, step) in requests.iter_mut().zip(prepared.iter()) {
                     if step.max_draft_tokens == 0 {
                         continue;
                     }
+                    let rng = rngs.next().ok_or("draft batch lost a request")?;
                     let temperature = request.sampler.config().temperature;
-                    let sampling = if step.random {
-                        step.working
-                            .as_mut()
-                            .map(|working| (temperature, working.mutable_rng_state()))
-                    } else {
-                        None
-                    };
+                    let sampling =
+                        (step.random && step.working.is_some()).then_some((temperature, rng));
+                    let sampler: &SamplerState = step.working.as_ref().unwrap_or(request.sampler);
                     batch.push(ProposalRequest {
                         draft: &mut request.verifier.draft,
                         tokens: request.sequence,
@@ -536,10 +541,19 @@ impl Verifier {
                         max_tokens: step.max_draft_tokens,
                         sampling,
                         penalties: penalties.next(),
+                        sampler: Some(sampler),
                     });
                 }
                 Draft::propose_batch(&mut exec.draft(), &mut batch)?
             };
+            for (&index, rng) in drafting.iter().zip(&rngs) {
+                let step = &mut prepared[index];
+                if step.random
+                    && let Some(working) = step.working.as_mut()
+                {
+                    *working.mutable_rng_state() = *rng;
+                }
+            }
             if proposals.len() != drafting.len() {
                 return Err("draft returned an incomplete proposal batch".into());
             }
@@ -668,7 +682,10 @@ impl Verifier {
         }
         let penalties = draft_penalties(&step, request);
         let working = step.working.as_mut().unwrap_or(request.sampler);
-        let sampling = random.then(|| (config.temperature, working.mutable_rng_state()));
+        // The draws advance a copy of the RNG, which then goes back to the
+        // working sampler; its grammar supplies forced tokens meanwhile.
+        let mut rng = working.rng_state();
+        let sampling = random.then_some((config.temperature, &mut rng));
         step.proposal = request.verifier.draft.propose(
             &mut exec.draft(),
             request.sequence,
@@ -676,7 +693,11 @@ impl Verifier {
             step.max_draft_tokens,
             sampling,
             Some(&penalties),
+            Some(&*working),
         )?;
+        if random {
+            *working.mutable_rng_state() = rng;
+        }
         Self::prepare_proposal(exec, request, &mut step, defer_target_only)?;
         Ok(step)
     }

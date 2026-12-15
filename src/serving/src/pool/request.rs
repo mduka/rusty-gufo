@@ -108,6 +108,13 @@ impl<R: TextModelRunner> PoolRequest<R> {
         self.inner.as_mut().is_none_or(|i| i.prepare_prompt_snapshot())
     }
 
+    /// A capture holds the request's state until
+    /// [`prepare_prompt_snapshot`](Self::prepare_prompt_snapshot) collects
+    /// it; selections need it back first.
+    pub fn capture_held(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.capture_held())
+    }
+
     pub fn snapshot_pending(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.snapshot_pending())
     }
@@ -152,6 +159,13 @@ impl<R: TextModelRunner> PoolRequest<R> {
 
     pub fn decode_step(&mut self, max_tokens: usize) -> Result<TextDecodeStep> {
         self.inner_mut()?.decode_step(max_tokens)
+    }
+
+    /// The sampler has a constraint and draws no random numbers
+    /// ([`TextRunnerCapabilities::constrained_multi_token_decode`]); false
+    /// without a request.
+    pub fn greedy_constrained(&self) -> bool {
+        self.inner.as_ref().is_some_and(|inner| inner.greedy_constrained())
     }
 
     /// The text the runner's pieces hold back

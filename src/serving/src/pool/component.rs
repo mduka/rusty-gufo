@@ -611,6 +611,13 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         self.capture.as_ref().is_some_and(Capture::pending)
     }
 
+    /// A capture, finished or not, holds the lease until
+    /// [`prepare_prompt_snapshot`](Self::prepare_prompt_snapshot) or an
+    /// advance collects it.
+    pub(super) fn capture_held(&self) -> bool {
+        self.capture.is_some()
+    }
+
     /// Publishes the captured prompt target and moves on to the next one.
     fn advance_prompt_target(&mut self) {
         // Keep both the branching fallback and the complete prompt. The
@@ -1335,6 +1342,11 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         self.pending_selection = None;
         self.state_reusable = true;
         Ok(())
+    }
+
+    /// The sampler has a constraint and draws no random numbers.
+    pub(super) fn greedy_constrained(&self) -> bool {
+        self.sampler.greedy_constrained()
     }
 
     pub(super) fn decode_step(&mut self, max_tokens: usize) -> Result<TextDecodeStep> {

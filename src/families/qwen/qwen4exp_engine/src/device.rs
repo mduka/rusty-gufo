@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 use gufo_formats::GgmlType;
 use gufo_hip::{
-    DeviceSlice, DeviceTensor, F16, LoadedWeights, MappedFile, Pending, Placement, QuantSlice,
-    QuantTensor, Stream, WeightLoader,
+    DeviceSlice, DeviceTensor, F16, IndexSpec, IndexTensor, LoadedWeights, MappedFile, Pending,
+    Placement, QuantSlice, QuantTensor, Stream, WeightLoader,
 };
+use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 use gufo_qwen4exp_kernels as k;
 
 use crate::config::Config;
@@ -260,6 +261,62 @@ pub struct DraftHead {
     /// The two-bit sketch of a Q4_K prefix (Gufo #1459), when its rows are
     /// at most 3,072 wide.
     pub sketch: Option<DraftSketch>,
+    /// The table's on-demand extension groups, when the model has any.
+    pub extension: Option<DraftExtensionRows>,
+}
+
+/// The on-demand extension groups of the draft table
+/// ([`crate::model_traits::ModelTraits::draft_extension`], Gufo #1872):
+/// their token IDs and head rows, contiguous on the device in group order
+/// and shared by every extended table. Group g is entries `offsets[g] ..
+/// offsets[g + 1]`. The rows are Q4_K for a Q8_0 head, as the prefix,
+/// else the head's.
+pub struct DraftExtensionRows {
+    /// The rows, then the GEMV tail.
+    pub rows: Matrix,
+    pub ids: IndexTensor,
+    pub offsets: Vec<u32>,
+}
+
+impl DraftExtensionRows {
+    /// Entries `first .. first + count` as a matrix sharing the rows (the
+    /// rows after them stand in for its tail).
+    pub fn run(&self, first: u32, count: u32) -> Option<Matrix> {
+        let row_bytes = self.rows.row_bytes()?;
+        let weights = self
+            .rows
+            .weights
+            .tail(first as usize * row_bytes)?
+            .head(count as usize * row_bytes + TAIL)?;
+        Some(Matrix { weights, rows: count, cols: self.rows.cols, experts: 1 })
+    }
+
+    /// Calls `run(first, count)` for each maximal run of consecutive groups
+    /// set in `groups`, in entries, stopping at the first error
+    /// (`ForEachExtensionRun`).
+    pub fn for_each_run<E>(
+        &self,
+        groups: u32,
+        mut run: impl FnMut(u32, u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let count = self.offsets.len() - 1;
+        let mut g = 0;
+        while g < count {
+            if groups >> g & 1 == 0 {
+                g += 1;
+                continue;
+            }
+            let mut end = g + 1;
+            while end < count && groups >> end & 1 != 0 {
+                end += 1;
+            }
+            if self.offsets[end] > self.offsets[g] {
+                run(self.offsets[g], self.offsets[end] - self.offsets[g])?;
+            }
+            g = end;
+        }
+        Ok(())
+    }
 }
 
 /// A two-bit sketch of the Q4_K draft head (`SketchQ4K`, 2.25 bits per
@@ -279,21 +336,35 @@ impl DraftHead {
     pub fn requantized(&self) -> bool {
         self.prefix.format() == GgmlType::Q4K
     }
+
+    /// Rows of a session's draft table before it is extended: the special
+    /// tokens, then the request's own tokens (`draft_table_rows`).
+    pub fn table_rows(&self) -> u32 {
+        DRAFT_VOCAB_EXTRA_ROWS
+    }
+
+    /// Rows a draft table with every extension group scores
+    /// (`draft_table_capacity`).
+    pub fn table_capacity(&self) -> u32 {
+        self.table_rows() + self.extension.as_ref().map_or(0, |e| e.ids.len() as u32)
+    }
 }
 
 impl DeviceModel {
     /// Lets drafts score output rows `[0, prefix_rows)` plus a per-session
-    /// table that starts with `specials` (`SetDraftVocab`). The rows of a
-    /// Q8_0 head are requantized to Q4_K once, here, on `stream`; the table
-    /// keeps the head's format. Draft proposals only steer speculation: the
-    /// target still verifies every token, so greedy text is unchanged;
-    /// sampled text can differ, since a smaller head changes acceptance and
-    /// so the later draws.
+    /// table that starts with `specials` and may take each of the disjoint
+    /// `extension` groups on demand (`SetDraftVocab`). The rows of a Q8_0
+    /// head are requantized to Q4_K once, here, on `stream`, the prefix's
+    /// and the extension groups'; the table keeps the head's format. Draft
+    /// proposals only steer speculation: the target still verifies every
+    /// token, so greedy text is unchanged; sampled text can differ, since a
+    /// smaller head changes acceptance and so the later draws.
     pub fn set_draft_vocab(
         &mut self,
         stream: &Stream,
         prefix_rows: u32,
         specials: Vec<i32>,
+        extension: Vec<Vec<i32>>,
     ) -> Result<(), String> {
         let row_bytes = self
             .output
@@ -304,9 +375,13 @@ impl DeviceModel {
             .first_rows(prefix_rows)
             .filter(|_| prefix_rows > 0)
             .ok_or("draft vocabulary prefix must leave rows out")?;
+        if specials.len() >= DRAFT_VOCAB_EXTRA_ROWS as usize {
+            return Err("draft table must leave rows after its special tokens".into());
+        }
         if specials.iter().any(|&id| id < prefix_rows as i32 || id as u32 >= self.output.rows) {
             return Err("draft special tokens must lie above the prefix".into());
         }
+        let extension = self.upload_draft_extension(stream, prefix_rows, extension)?;
         let mut sketch = None;
         if self.output.format() == GgmlType::Q8_0 && self.output.cols.is_multiple_of(256) {
             // Drafts read a Q4_K copy of the Q8_0 prefix: the head is the
@@ -375,8 +450,110 @@ impl DeviceModel {
                 1,
             );
         }
-        self.draft = Some(DraftHead { prefix, specials, row_bytes, sketch });
+        self.draft = Some(DraftHead { prefix, specials, row_bytes, sketch, extension });
         Ok(())
+    }
+
+    /// The extension groups' rows, gathered once on `stream` (one copy per
+    /// run of consecutive IDs) and, like the prefix, requantized to Q4_K
+    /// from a Q8_0 head: half the bytes per draft step, and only acceptance
+    /// can change. Extended tables score them in place.
+    fn upload_draft_extension(
+        &mut self,
+        stream: &Stream,
+        prefix_rows: u32,
+        extension: Vec<Vec<i32>>,
+    ) -> Result<Option<DraftExtensionRows>, String> {
+        let mut ids = Vec::new();
+        let mut offsets = vec![0u32];
+        for group in &extension {
+            for &id in group {
+                if id < prefix_rows as i32 || id as u32 >= self.output.rows {
+                    return Err("draft extension tokens must lie above the prefix".into());
+                }
+                ids.push(id as u32);
+            }
+            offsets.push(ids.len() as u32);
+        }
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let row_bytes = self.output.row_bytes().ok_or("draft extension needs row access")?;
+        let cols = self.output.cols;
+        let count = ids.len();
+        let q4k = self.output.format() == GgmlType::Q8_0 && cols.is_multiple_of(256);
+        let (format, stored_row_bytes) = if q4k {
+            (GgmlType::Q4K, cols as usize / 256 * 144)
+        } else {
+            (self.output.format(), row_bytes)
+        };
+        let failed = |e: String| format!("draft extension upload failed: {e}");
+        let rows_bytes = count * stored_row_bytes + TAIL;
+        let mut rows = stream
+            .alloc_persistent::<u8>(rows_bytes)
+            .map_err(|e| format!("device allocation failed for the draft extension: {e}"))?;
+        let mut gathered =
+            if q4k {
+                Some(stream.alloc::<u8>(count * row_bytes).map_err(|e| {
+                    format!("device allocation failed for the draft extension: {e}")
+                })?)
+            } else {
+                None
+            };
+        {
+            let output = self.output.view().bytes();
+            let mut target = match gathered.as_mut() {
+                Some(gathered) => gathered.as_mut_slice(),
+                None => rows.slice_mut(0..count * row_bytes),
+            };
+            // One copy per run of consecutive IDs.
+            let mut i = 0;
+            while i < count {
+                let mut run = 1;
+                while i + run < count && ids[i + run] == ids[i] + run as u32 {
+                    run += 1;
+                }
+                let id = ids[i] as usize;
+                stream
+                    .copy(
+                        output.range(id * row_bytes..(id + run) * row_bytes),
+                        target.reborrow().range(i * row_bytes..(i + run) * row_bytes),
+                    )
+                    .map_err(|e| format!("draft extension row copy failed: {e}"))?;
+                i += run;
+            }
+        }
+        if let Some(gathered) = &gathered {
+            k::quantize_q8_0_to_q4k(
+                stream,
+                gathered.as_slice(),
+                rows.slice_mut(0..count * stored_row_bytes),
+                count,
+                cols,
+            )
+            .map_err(|e| failed(e.to_string()))?;
+        }
+        stream
+            .fill_bytes(rows.slice_mut(count * stored_row_bytes..rows_bytes), 0)
+            .map_err(|e| failed(e.to_string()))?;
+        let mut device_ids = stream
+            .zeroed_indices_with(
+                stream.alloc_persistent::<u32>(count).map_err(|e| {
+                    format!("device allocation failed for the draft extension: {e}")
+                })?,
+                IndexSpec::below(self.config.vocab_size).signed(),
+            )
+            .map_err(|e| failed(e.to_string()))?;
+        stream.upload_indices(&ids, &mut device_ids).map_err(|e| failed(e.to_string()))?;
+        let rows = rows.freeze(stream).map_err(|e| failed(e.to_string()))?;
+        let ids = device_ids.freeze(stream).map_err(|e| failed(e.to_string()))?;
+        drop(gathered);
+        self.resident_bytes += rows_bytes + count * 4;
+        Ok(Some(DraftExtensionRows {
+            rows: Matrix::quant(QuantTensor::new(rows, format), count as u64, u64::from(cols), 1),
+            ids,
+            offsets,
+        }))
     }
 
     /// Uploads the trunk from `files` (its shards, in order) and, with

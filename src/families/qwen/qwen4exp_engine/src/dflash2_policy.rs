@@ -110,6 +110,39 @@ fn bin(p: f32) -> usize {
     9 + [0.95f32, 0.98, 0.99, 0.998].iter().filter(|&&e| p >= e).count()
 }
 
+/// An uninformed prior for a calibration of chain survival
+/// (`Dflash2ChainPrior`): each bin starts at its own estimate.
+pub const CHAIN_PRIOR: [f64; BINS] =
+    [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.925, 0.965, 0.985, 0.994, 0.999];
+
+/// Observed over estimated survival of recent chains, decaying quickly
+/// (`Dflash2ChainRatio`): a correction for survival estimates whose
+/// accuracy depends on context.
+#[derive(Debug, Clone, Copy)]
+pub struct ChainRatio {
+    observed: f64,
+    estimated: f64,
+}
+
+impl Default for ChainRatio {
+    fn default() -> Self {
+        Self { observed: 1.0, estimated: 1.0 }
+    }
+}
+
+impl ChainRatio {
+    const DECAY: f64 = 0.8;
+
+    pub fn ratio(&self) -> f64 {
+        (self.observed / self.estimated).min(1.5)
+    }
+
+    pub fn observe(&mut self, estimate: f64, survived: bool) {
+        self.observed = Self::DECAY * self.observed + if survived { 1.0 } else { 0.0 };
+        self.estimated = Self::DECAY * self.estimated + estimate;
+    }
+}
+
 /// Most rows of a verification pass the costs cover (`kMaxRows`).
 pub const MAX_ROWS: usize = 64;
 
@@ -598,6 +631,31 @@ mod tests {
         }
         assert!((cal.estimate(0.995) - 0.5).abs() < 0.05);
         assert!((cal.estimate(f32::NAN) - cal.estimate(0.0)).abs() < 1e-12);
+    }
+
+    /// Chain survival (Gufo #1780): the prior trusts each estimate until
+    /// outcomes disagree. Guessed value ends: a few failures switch grammar
+    /// rows off, and successes restore them.
+    #[test]
+    fn chain_prior_and_ratio_follow_outcomes() {
+        let mut chain = Calibration::with_prior(&CHAIN_PRIOR);
+        assert!((chain.estimate(0.55) - 0.55).abs() < 1e-9);
+        assert!(chain.estimate(0.999) > chain.estimate(0.95));
+        for _ in 0..64 {
+            chain.observe(0.55, false);
+        }
+        assert!(chain.estimate(0.55) < 0.15);
+
+        let mut ratio = ChainRatio::default();
+        assert!((ratio.ratio() - 1.0).abs() < 1e-12);
+        for _ in 0..6 {
+            ratio.observe(0.6, false);
+        }
+        assert!(ratio.ratio() < 0.25);
+        for _ in 0..12 {
+            ratio.observe(0.6, true);
+        }
+        assert!(ratio.ratio() > 1.2 && ratio.ratio() <= 1.5);
     }
 
     #[test]

@@ -15,7 +15,6 @@ use crate::mtp::{MTP_CANDIDATES, MtpOutput};
 use crate::ngram::{NgramGatherOwner, hash_ngram_rows};
 use crate::routes::{Ctx, Result, launch_error, launched};
 use crate::state::{Q8tKey, ROLLBACK_ROWS, Session};
-use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 /// Sessions a batch holds.
 pub const BATCH_SESSIONS: usize = 8;
@@ -735,8 +734,11 @@ impl Core {
     }
 
     fn ensure_batch_logits(&mut self, stream: &Stream) -> Result<()> {
+        // Batched passes verify at most `max_speculative` rows per session;
+        // an autoregressive session's grammar rows (`max_verify`) run alone
+        // (`AllocateBatch`).
         if self.batch_logits.is_none() {
-            let rows = BATCH_SESSIONS * DECODE_ROWS.min(self.options.max_logit_rows) as usize;
+            let rows = BATCH_SESSIONS * DECODE_ROWS.min(self.options.max_speculative) as usize;
             self.batch_logits =
                 Some(stream.alloc_persistent::<f32>(rows * self.model.config.vocab_size as usize)?);
         }
@@ -795,9 +797,7 @@ impl Executor {
             if s.owner != self.id
                 || n == 0
                 || n > DECODE_ROWS
-                || n > options.max_logit_rows
-                || (item.speculative && n > options.max_speculative)
-                || (s.mtp_enabled && n > options.max_speculative)
+                || n > options.max_speculative
                 || s.position + n > s.max_context
             {
                 return Err("invalid session or chain in decode batch".into());
@@ -844,7 +844,7 @@ impl Executor {
         for item in items.iter_mut() {
             item.session.prepare_vision(item.tokens.len() as u32)?;
         }
-        let limit = options.max_speculative.min(ROLLBACK_ROWS + 1);
+        let limit = options.max_verify.min(ROLLBACK_ROWS + 1);
         for item in items.iter_mut() {
             if item.speculative {
                 item.session.ensure_rollback(
@@ -1129,16 +1129,30 @@ impl Executor {
         // alone).
         let draft = model.draft.as_ref();
         let prefix = draft.map_or(0, |d| d.prefix.rows as usize);
-        let small = prefix + DRAFT_VOCAB_EXTRA_ROWS as usize;
+        let table_rows = |item: &MtpHeadItem<'_>| {
+            item.session.mtp.as_ref().and_then(|m| m.draft.as_ref()).map_or(0, |t| t.table_rows)
+                as usize
+        };
         let mut uses = [false; BATCH_SESSIONS];
+        let mut widest_table = 0;
         for (i, item) in items.iter().enumerate() {
             uses[i] = item.output.draft_subset && self.core.uses_draft_subset(item.session);
+            if uses[i] {
+                widest_table = widest_table.max(table_rows(item));
+            }
         }
+        // Small-head rows are `small` apart; each scores its own table's
+        // width.
+        let small = prefix + widest_table;
         let mut subset_rows = uses.iter().filter(|&&u| u).count();
         // The prefix projection lands in the buffer's tail, then moves to
-        // its rows.
-        if subset_rows != 0
-            && subset_rows * (small + prefix) + (n - subset_rows) * vocab > BATCH_SESSIONS * vocab
+        // its rows. The buffer holds `max_speculative` vocabulary rows per
+        // session (`max_logit_rows` with MTP, at least two): room for tables
+        // that hold every draft extension group, so a request keeps its head
+        // whatever shares the batch (Gufo #1872).
+        let capacity =
+            BATCH_SESSIONS * DECODE_ROWS.min(self.core.options.max_speculative) as usize * vocab;
+        if subset_rows != 0 && subset_rows * (small + prefix) + (n - subset_rows) * vocab > capacity
         {
             subset_rows = 0;
         }
@@ -1150,7 +1164,8 @@ impl Executor {
             *next += 1;
         }
         let in_subset = |i: usize| slot[i] < subset_rows;
-        let rows_of = |i: usize| if in_subset(i) { small } else { vocab };
+        let own_rows: Vec<usize> = items.iter().map(table_rows).collect();
+        let rows_of = |i: usize| if in_subset(i) { prefix + own_rows[i] } else { vocab };
         let logits_at = |i: usize| {
             if single {
                 slot[i] * vocab
@@ -1211,7 +1226,7 @@ impl Executor {
                     };
                     if subset_rows != 0 {
                         let draft = draft.ok_or("no small draft head")?;
-                        let staged = BATCH_SESSIONS * vocab - subset_rows * prefix;
+                        let staged = capacity - subset_rows * prefix;
                         pass.ctx.dense_batch(
                             &draft.prefix,
                             at(&pass.s.mixed, 0),
@@ -1230,12 +1245,14 @@ impl Executor {
                                 cols as u32,
                             )?;
                             let at_row = logits_at(i) + prefix;
+                            let table = tables(i)?;
                             crate::forward::draft_table_logits(
                                 &mut pass.ctx,
-                                tables(i)?,
+                                draft,
+                                table,
                                 &q,
                                 vocab as u32,
-                                logits.slice_mut(at_row..at_row + DRAFT_VOCAB_EXTRA_ROWS as usize),
+                                logits.slice_mut(at_row..at_row + table.table_rows as usize),
                             )?;
                         }
                     }
@@ -1281,8 +1298,8 @@ impl Executor {
                             ids,
                             n,
                             prefix as u32,
-                            table.ids.view(),
-                            DRAFT_VOCAB_EXTRA_ROWS,
+                            table.ids.slice(0..table.table_rows as usize),
+                            table.table_rows,
                             c.vocab_size,
                         )
                         .map_err(launch_error("draft ID remap")),
