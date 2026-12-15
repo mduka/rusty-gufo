@@ -1,5 +1,5 @@
 //! CPU audio frontend: decoding (Gufo's strict WAV reader, then the shared
-//! decoder for FLAC, MP3, Ogg Vorbis and other WAV), mono 16 kHz
+//! decoder for FLAC, MP3, Ogg, WebM, M4A and other WAV), mono 16 kHz
 //! resampling, log-mel features and chunking. Every floating-point operation
 //! keeps the order and precision of the C++ frontend (`audio.cpp`), so
 //! features are bit-identical.
@@ -59,18 +59,18 @@ const WAV_LIMITS: AudioLimits = AudioLimits {
 };
 
 /// Everything else the shared decoder reads (`kEncodedLimits`): FLAC, MP3,
-/// Ogg Vorbis, and 8-bit, float64, A-law, mu-law and ADPCM WAV. ASR only
-/// needs mono, so the channels are mixed down while decoding instead of
-/// being held until resampling.
+/// Ogg and WebM Vorbis and Opus, MP4/M4A AAC, ALAC and Opus, ADTS AAC, and
+/// 8-bit, float64, A-law, mu-law and ADPCM WAV. ASR only needs mono, so the
+/// channels are mixed down while decoding instead of being held until
+/// resampling.
 const ENCODED_LIMITS: AudioLimits =
     AudioLimits { formats: Formats::All, downmix_mono: true, ..WAV_LIMITS };
 
-/// The message of a rejected upload (`AudioMessage`). Gufo also names Ogg
-/// Opus, which this build refuses (no libopus).
+/// The message of a rejected upload (`AudioMessage`).
 fn audio_message(error: Error) -> &'static str {
     match error {
         Error::Unrecognized | Error::UnsupportedCodec | Error::UnsupportedLayout => {
-            "Qwen3-ASR input must be WAV, FLAC, MP3 or Ogg Vorbis"
+            "Qwen3-ASR input must be WAV, FLAC, MP3, Ogg, WebM or M4A"
         }
         Error::MalformedHeader => "Qwen3-ASR audio header is invalid",
         Error::OutOfBounds => "Qwen3-ASR audio must have 1 to 8 channels and at most 192 kHz",
@@ -82,11 +82,11 @@ fn audio_message(error: Error) -> &'static str {
     }
 }
 
-/// Decodes a recorded file (`DecodeWav`): WAV, FLAC, MP3 or Ogg Vorbis, at
-/// most 8 channels, 192 kHz and 30 minutes. PCM16/24/32 and float32 WAV go
-/// through Gufo's strict WAV reader (floats clamped to [-1, 1], channels kept
-/// for [`resample_mono_16k`] to mix); every other input through the shared
-/// decoder, mixed to mono.
+/// Decodes a recorded file (`DecodeWav`): WAV, FLAC, MP3, Ogg, WebM or M4A,
+/// at most 8 channels, 192 kHz and 30 minutes. PCM16/24/32 and float32
+/// WAV go through Gufo's strict WAV reader (floats clamped to [-1, 1],
+/// channels kept for [`resample_mono_16k`] to mix); every other input
+/// through the shared decoder, mixed to mono.
 pub fn decode_recording(bytes: &[u8]) -> Result<AudioBuffer, String> {
     let decoded = match decode_audio(bytes, &WAV_LIMITS, &mut || false) {
         Ok(wav) => wav,

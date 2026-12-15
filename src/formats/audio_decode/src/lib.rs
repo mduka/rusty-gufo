@@ -1,15 +1,20 @@
-//! Encoded audio to float samples: Gufo 0.41.0's `src/formats/audio_decode`
+//! Encoded audio to float samples: Gufo 0.42.0's `src/formats/audio_decode`
 //! with the C++ glue of its `cpp/audio.{hpp,cpp}` (`DecodeAudio`,
 //! `DownmixMono`, `Resample`) as its Rust interface instead of the C ABI.
 //!
-//! `decode.rs` and `pcm.rs` are Gufo's, verbatim except that Ogg and WebM
-//! Opus, which Gufo hands to libopus, are refused as an unsupported codec.
-//! With the same symphonia release (0.6.1, pinned) every other input decodes
-//! to Gufo's samples bit for bit.
+//! `aac.rs`, `decode.rs`, `mp4.rs`, `opus.rs` and `pcm.rs` are Gufo's,
+//! verbatim. With the same symphonia release (0.6.1, pinned) every input
+//! decodes to Gufo's samples bit for bit; Ogg, WebM and MP4 Opus packets go
+//! to libopus, as in Gufo.
 
-#![forbid(unsafe_code)]
+// `opus.rs` holds the calls into libopus, the crate's only `unsafe`
+// (tools/ci/check-unsafe.py).
+#![deny(unsafe_code)]
 
+mod aac;
 mod decode;
+mod mp4;
+mod opus;
 mod pcm;
 
 pub use decode::{Error, Formats};
@@ -26,8 +31,19 @@ pub struct AudioLimits {
     /// skipped, the last `fmt ` and `data` chunks win, and a chunk past the
     /// end is an error; floats are clamped to [-1, 1]. The input contract of
     /// serve, Qwen3-ASR and Qwen3-TTS. `All`: WAV (integer PCM, float, A-law,
-    /// mu-law, IMA and Microsoft ADPCM), FLAC, MPEG audio layers I to III and
-    /// Ogg Vorbis, decoded to floats as libsndfile does.
+    /// mu-law, IMA and Microsoft ADPCM), FLAC, MPEG audio layers I to III,
+    /// Ogg Vorbis and Ogg Opus, decoded to floats as libsndfile does, and
+    /// WebM (Matroska) Vorbis and Opus, which libsndfile does not read. Opus
+    /// decodes at the lowest Opus rate (8, 12, 16, 24 or 48 kHz) that is at
+    /// least the header's input rate. WebM keeps the encoder's end padding,
+    /// which its DiscardPadding marks. MP4 (M4A, MOV) AAC-LC, ALAC and Opus
+    /// play the track's edit list as FFmpeg does, without the encoder delay
+    /// and padding; without an edit, as in a fragmented file, every decoded
+    /// frame plays. HE-AAC (v1 and v2) decodes its AAC-LC core at half the
+    /// output rate, without SBR or parametric stereo. Raw AAC (ADTS) keeps
+    /// every decoded frame. AAC with more than two channels is unsupported.
+    /// MP4 fragments whose track runs declare more samples than the file has
+    /// bytes, or point outside it, are malformed.
     pub formats: Formats,
     pub max_channels: u32,
     pub min_sample_rate: u32,

@@ -3,7 +3,6 @@
 
 mod fake_asr;
 
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -266,23 +265,6 @@ fn failures() {
             && fake.lock().expect("fake").calls == 0,
         "undecodable uploads are client errors before inference"
     );
-    // Gufo decodes Opus through libopus; this build refuses it.
-    for opus in ["opus.webm", "mono-opus.ogg"] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../formats/audio_decode/tests/fixtures")
-            .join(opus);
-        let file = std::fs::read(&path).expect("fixture");
-        let refused = send(&service, multipart_file("json", "", "", &file));
-        assert_eq!(refused.status, 400, "{opus}");
-        assert!(
-            body_text(&refused).contains(
-                "\"message\":\"audio must be WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis\""
-            ),
-            "{opus}: {}",
-            body_text(&refused)
-        );
-    }
-    assert_eq!(fake.lock().expect("fake").calls, 0);
     {
         let mut fake = fake.lock().expect("fake");
         fake.fail = true;

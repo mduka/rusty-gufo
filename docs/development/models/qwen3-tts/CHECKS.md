@@ -20,7 +20,20 @@ against the C++ build of v0.41.0 by the A/B workloads `tts-customvoice` and
 `tts-voicedesign` (`tools/bench/ab-upstream.sh`), whose streamed PCM must be
 identical on both sides.
 
+The device code predictor and the talker's decode graphs (Gufo v0.42.0,
+#1783) have the kernel equality tests of `gufo-qwen3-tts-kernels`
+(`tests/operators.rs`: the indirect-position kernels against the direct
+ones, the precomputed projected embeddings against the projection, the
+device sampler against the host sampler and, for #1794, the fused SwiGLU
+GEMV against the grouped GEMV and SwiGLU) and `tests/device_predictor.rs`: the
+device frame equals the step-by-step trace, five greedy frames keep the
+official reference's first codes and a second generation, replayed from the
+captured graphs, repeats the first. With predictor sampling, a frame draws
+one uniform per head even where a head keeps a single candidate, as Gufo
+does; at the default top-k and top-p no head does, so the fixture stays.
+
 ```sh
+cargo test --profile gpu-test -p gufo-qwen3-tts-kernels --features gpu
 cargo test --profile gpu-test -p gufo-qwen3-tts --features gpu,models
 QWEN3_TTS_REFERENCE_ROOT=/path/to/Qwen3-TTS \
 QWEN3_TTS_MODEL_ROOT=/path/to/Qwen3-TTS-12Hz-1.7B-CustomVoice \

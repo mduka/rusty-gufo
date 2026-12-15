@@ -61,14 +61,15 @@ live transcription and prints the text as it arrives.
 - `language` takes a code (`de`), a locale (`de-DE`), an English name
   (`German`) or nothing for automatic detection; other values are rejected.
   `verbose_json` reports the detected language.
-- The server decodes uploads as for every ASR model, as Gufo 0.39.0 does:
-  WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis with up to eight channels,
-  192 kHz and 30 minutes, mixed to mono and resampled to 16 kHz with the
-  windowed-sinc resampler Qwen3-ASR uses. `gufo transcribe` decodes the file
-  as the extension does: WAV (integer PCM, float, A-law, µ-law, IMA or
-  Microsoft ADPCM), FLAC, MP3 (MPEG audio layers I to III) or Ogg Vorbis at
-  any sample rate with up to eight channels and four hours, through Gufo
-  0.34.0's audio decoder and resampler. Opus is refused. Recordings are
+- The server decodes uploads as for every ASR model, as Gufo does: WAV,
+  FLAC, MP3, Ogg (Vorbis or Opus), WebM (Vorbis or Opus), M4A/MP4 (AAC, ALAC
+  or Opus) or raw AAC with up to eight channels, 192 kHz and 30 minutes,
+  mixed to mono and resampled to 16 kHz with the windowed-sinc resampler
+  Qwen3-ASR uses. `gufo transcribe` decodes the file as the extension does:
+  WAV (integer PCM, float, A-law, µ-law, IMA or Microsoft ADPCM), FLAC, MP3
+  (MPEG audio layers I to III), Ogg or WebM (Vorbis or Opus), M4A/MP4 (AAC,
+  ALAC or Opus) or raw AAC at any sample rate with up to eight channels and
+  four hours, through Gufo's audio decoder and resampler. Recordings are
   transcribed at the widest lookahead (1.12 s), the most accurate, in passes
   of up to 16 chunks (18 s of audio). The server accepts request bodies up
   to 8 MiB by default, about 4.4 minutes of 16 kHz mono 16-bit WAV; raise
@@ -94,9 +95,6 @@ live transcription and prints the text as it arrives.
 
 ## Known limits
 
-- **Ogg Opus:** refused. Gufo 0.34.0 decodes it through libopus, which
-  rusty-gufo does not link; every other format decodes to the extension's
-  samples.
 - **Live sessions:** the lookahead is fixed at 6 and the language is
   detected; a session language other than English, or a prompt, turns live
   transcription off, as in Gufo. Each utterance holds at most 120 seconds.

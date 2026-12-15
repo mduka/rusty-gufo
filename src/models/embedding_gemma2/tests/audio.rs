@@ -207,9 +207,10 @@ fn pcm_wav_at_16_khz_decodes_exactly() {
     assert!(decode_audio(&[], None).is_err());
 }
 
-/// Ogg Opus, which Gufo decodes with libopus, is refused.
+/// Ogg Opus decodes through libopus, as in Gufo: 20 ms at 48 kHz become 320
+/// samples at 16 kHz.
 #[test]
-fn ogg_opus_is_refused() {
+fn ogg_opus_decodes() {
     // 20 ms of a 440 Hz sine at 48 kHz in Ogg Opus (`audio_decode_test.cpp`).
     let opus = hex(concat!(
         "4f67675300020000000000000000b1fbc83900000000a879f1d601134f707573",
@@ -219,10 +220,9 @@ fn ogg_opus_is_refused() {
         "6767530004f804000000000000b1fbc8390200000095000f2e020d0c08836d82",
         "d01cfdea49fe013fc008066ed53019317066b99418",
     ));
-    assert_eq!(
-        decode_audio(&opus, None),
-        Err(AudioDecodeError::Invalid("embedding audio supports WAV, FLAC, Ogg and MP3".into()))
-    );
+    let decoded = decode_audio(&opus, None).unwrap();
+    assert_eq!(decoded.len(), 320);
+    assert!(decoded.iter().any(|&sample| sample != 0.0), "Opus decodes to silence");
 }
 
 /// A CBR MP3 with an ID3v2 tag and no Xing/Info header (Gufo #828).

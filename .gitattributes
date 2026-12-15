@@ -1,2 +1,9 @@
 # Captured multipart requests are byte-compared and keep their CRLF bytes.
 src/protocol/http/tests/fixtures/multipart/*.form binary
+# Audio and video fixtures are decoded byte for byte.
+*.mp4 binary
+*.webm binary
+*.m4a binary
+*.aac binary
+*.ogg binary
+*.wav binary

@@ -31,7 +31,7 @@ writes it (`ffmpeg -i opus.ogg -c copy -map_metadata -1 -fflags +bitexact
 header.
 
 The other files cover each codec the decoder reads, for the comparison with
-Gufo 0.34.0's C++ decoder (`tests/cpp_parity.rs`). They were generated with
+Gufo's C++ decoder (`tests/cpp_parity.rs`). They were generated with
 FFmpeg 8.0.1 (the same command twice gives the same bytes):
 
 ```sh
@@ -52,12 +52,52 @@ gen "$st:s=22050:d=0.5" stereo-vorbis.ogg -c:a libvorbis
 gen "$mo:s=48000:d=0.1" mono-opus.ogg -c:a libopus
 ```
 
-`audio_decode_cpp.json` holds what Gufo 0.34.0's release build decodes from
-them, recorded with `../reference/cpp_audio_decode.cpp`:
+## MP4, ADTS and HE-AAC
+
+`aac-lc.m4a`, `aac-lc.aac`, `aac-lc-fragmented.mp4`, `alac.m4a`,
+`he-aac.m4a`, `opus.mp4` and `sine-16k.wav` are Gufo 0.42.0's
+`tests/fixtures/audio` files (#1966). `aac-lc.m4a`, `aac-lc.aac`,
+`aac-lc-fragmented.mp4`, `alac.m4a` and `sine-16k.wav` hold one 0.5-second
+440 Hz tone at 16 kHz. The AAC files share the same packets: the M4A's edit
+list skips the 1,024 frames of priming and the end padding that ADTS and the
+fragmented copy, which have no edit, keep. `opus.mp4` carries the Ogg Opus
+packets of `kOpus` in `audio_decode_test` (`ogg_opus` in `tests/decode.rs`).
+Gufo generated them with FFmpeg 9.0.2 (its AAC encoder):
 
 ```sh
-../reference/cpp_audio_decode alaw.wav float64.wav ima-adpcm.wav mono-8k.mp3 \
-  mono-opus.ogg mono.mp2 ms-adpcm.wav mulaw.wav pcm-u8.wav stereo-24bit.flac \
-  stereo-vorbis.ogg stereo-xing.mp3 vorbis-first.ogg vorbis-second.ogg \
-  vorbis-first.ogg+vorbis-second.ogg > audio_decode_cpp.json
+ff='ffmpeg -v error -y'
+$ff -f lavfi -i 'sine=frequency=440:sample_rate=16000:duration=0.5' \
+  -c:a pcm_s16le sine-16k.wav
+$ff -i sine-16k.wav -c:a aac -b:a 32k -fflags +bitexact -flags:a +bitexact \
+  -map_metadata -1 aac-lc.m4a
+$ff -i aac-lc.m4a -c copy -fflags +bitexact -map_metadata -1 -f adts aac-lc.aac
+$ff -i aac-lc.m4a -c copy -fflags +bitexact -map_metadata -1 \
+  -movflags frag_keyframe+empty_moov aac-lc-fragmented.mp4
+$ff -i sine-16k.wav -c:a alac -fflags +bitexact -map_metadata -1 alac.m4a
+$ff -i opus.ogg -c copy -fflags +bitexact -map_metadata -1 opus.mp4
 ```
+
+`he-aac.m4a` is a 0.5-second 440 Hz tone at 32 kHz encoded as HE-AAC (SBR
+over a 16 kHz AAC-LC core) at 24 kbit/s by libfdk-aac 2.0.3 to ADTS, remuxed
+to MP4 with `-c copy`, after which its implicit AudioSpecificConfig `14 08`
+was replaced by the explicit HE-AAC form `2c 0a 88 00` (object type 5, core
+16 kHz mono, SBR at 32 kHz), with every enclosing box and descriptor length
+grown by two bytes. FFmpeg and libfdk-aac read it as HE-AAC.
+
+## C++ reference
+
+`audio_decode_cpp.json` holds what Gufo 0.42.0's release build decodes from
+every fixture, recorded with `../reference/cpp_audio_decode.cpp` (its header
+gives the build command; the program makes no HIP call):
+
+```sh
+../reference/cpp_audio_decode aac-lc-fragmented.mp4 aac-lc.aac aac-lc.m4a \
+  alac.m4a alaw.wav float64.wav he-aac.m4a ima-adpcm.wav mono-8k.mp3 \
+  mono-opus.ogg mono.mp2 ms-adpcm.wav mulaw.wav opus.mp4 opus.webm pcm-u8.wav \
+  sine-16k.wav stereo-24bit.flac stereo-vorbis.ogg stereo-xing.mp3 \
+  vorbis-first.ogg vorbis-second.ogg vorbis-first.ogg+vorbis-second.ogg \
+  > audio_decode_cpp.json
+```
+
+The 75 cases first recorded with Gufo 0.34.0's build (the files before
+`opus.webm` and the MP4 section) are unchanged at 0.42.0.

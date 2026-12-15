@@ -2,8 +2,9 @@
 //! Gufo 0.34.0's `tests/core/audio_decode_test.cpp` checks them: libsndfile's
 //! float values for each WAV encoding, the strict PCM WAV path, the channel
 //! mean, also while decoding, the resampler's response and output length,
-//! and the status of each rejection. Ogg and WebM Opus are refused here (Gufo
-//! decodes them with libopus).
+//! and the status of each rejection. The Ogg Opus, WebM and MP3 inputs were
+//! made with FFmpeg 8 (libopus, LAME 3.101) and -fflags +bitexact; the MP4
+//! and ADTS files with FFmpeg 9.
 //!
 //! cargo test -p gufo-audio-decode --test decode
 
@@ -36,6 +37,22 @@ const GSM: u16 = 0x31;
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn hex(hex: &str) -> Vec<u8> {
+    (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect()
+}
+
+/// 20 ms of a 440 Hz sine at 48 kHz in Ogg Opus (the test's `kOpus`).
+fn ogg_opus() -> Vec<u8> {
+    hex(concat!(
+        "4f67675300020000000000000000b1fbc83900000000a879f1d601134f707573",
+        "486561640101380180bb00000000004f67675300000000000000000000b1fbc8",
+        "390100000065cb9a1601344f707573546167730c0000004c61766636322e332e",
+        "3130300100000014000000656e636f6465723d4c617663206c69626f7075734f",
+        "6767530004f804000000000000b1fbc8390200000095000f2e020d0c08836d82",
+        "d01cfdea49fe013fc008066ed53019317066b99418",
+    ))
 }
 
 fn put(bytes: &mut Vec<u8>, value: u64, size: usize) {
@@ -411,20 +428,133 @@ fn mp3() {
     expect_status("MP3 past max_seconds", decode(&mp3, &limits), Error::TooLong);
 }
 
-/// Gufo decodes Ogg and WebM Opus with libopus; this build refuses them. The
-/// WebM demuxer finds the Opus track: an unsupported codec, not an
-/// unrecognized container.
+/// Ogg Opus decodes at the rate its header asks for (48 kHz here), as long
+/// as the last granule position less the pre-skip: 1272 - 312 samples.
 #[test]
-fn opus_is_refused() {
-    for (name, file) in [("Ogg Opus", "mono-opus.ogg"), ("WebM Opus", "opus.webm")] {
-        let opus = fixture(file);
-        expect_status(name, decode(&opus, &ALL), Error::UnsupportedCodec);
-        expect_status(
-            &format!("{name} on the strict path"),
-            decode(&opus, &AudioLimits::default()),
-            Error::Unrecognized,
-        );
-    }
+fn opus() {
+    let audio = decode(&ogg_opus(), &ALL).unwrap();
+    assert!(
+        audio.sample_rate == 48000 && audio.channels == 1 && audio.samples.len() == 960,
+        "Opus: 20 ms at 48 kHz, {} samples",
+        audio.samples.len()
+    );
+    let energy: f64 = audio.samples.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    assert!(energy > 1.0, "Opus: energy {energy}");
+    expect_status(
+        "Opus on the strict path",
+        decode(&ogg_opus(), &AudioLimits::default()),
+        Error::Unrecognized,
+    );
+}
+
+/// WebM Opus trims the pre-skip as Ogg Opus does, so the same packets give
+/// the same samples. Symphonia does not read the last block's
+/// DiscardPadding, so the encoder's end padding stays: 648 of the 1920
+/// decoded samples here. MediaRecorder writes none. `opus.webm` is the
+/// test's `kWebm`, `kOpus`'s packets remuxed.
+#[test]
+fn webm() {
+    let webm = decode(&fixture("opus.webm"), &ALL).unwrap();
+    let ogg = decode(&ogg_opus(), &ALL).unwrap();
+    assert!(
+        webm.sample_rate == ogg.sample_rate
+            && webm.channels == ogg.channels
+            && webm.samples.len() == ogg.samples.len() + 648,
+        "WebM Opus: {} samples at {} Hz",
+        webm.samples.len(),
+        webm.sample_rate
+    );
+    expect_equal("WebM Opus", &webm.samples[..ogg.samples.len()], &ogg.samples);
+    expect_status(
+        "WebM on the strict path",
+        decode(&fixture("opus.webm"), &AudioLimits::default()),
+        Error::Unrecognized,
+    );
+}
+
+fn rms(samples: &[f32]) -> f64 {
+    let energy: f64 = samples.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    (energy / samples.len() as f64).sqrt()
+}
+
+/// MP4 plays its edit list, as FFmpeg does: aac-lc.m4a drops the 1024
+/// frames of AAC priming and the end padding of the same packets ADTS
+/// carries, and the fragmented copy, with no edit, plays every decoded
+/// frame. ALAC is lossless, and Opus in MP4 gives the same samples as its
+/// Ogg source.
+#[test]
+fn mp4() {
+    let m4a = decode(&fixture("aac-lc.m4a"), &ALL).unwrap();
+    let adts = decode(&fixture("aac-lc.aac"), &ALL).unwrap();
+    assert!(
+        m4a.sample_rate == 16000 && m4a.channels == 1 && m4a.samples.len() == 8000,
+        "AAC in MP4: {} samples at {} Hz",
+        m4a.samples.len(),
+        m4a.sample_rate
+    );
+    assert!(
+        adts.sample_rate == 16000 && adts.channels == 1 && adts.samples.len() == 9 * 1024,
+        "ADTS: every decoded frame"
+    );
+    expect_equal(
+        "AAC in MP4: ADTS samples after the priming",
+        &m4a.samples,
+        &adts.samples[1024..1024 + 8000],
+    );
+    expect_equal(
+        "fragmented MP4",
+        &decode(&fixture("aac-lc-fragmented.mp4"), &ALL).unwrap().samples,
+        &adts.samples,
+    );
+    // The source is a 440 Hz sine of amplitude 1/8: RMS 0.0884.
+    let aac_rms = rms(&m4a.samples);
+    assert!((aac_rms - 0.0884).abs() < 0.005, "AAC RMS {aac_rms}");
+
+    // HE-AAC, signalled explicitly (object type 5), decodes its AAC-LC core:
+    // 16 kHz under SBR's 32 kHz, 11 packets of 1024 frames.
+    let he = decode(&fixture("he-aac.m4a"), &ALL).unwrap();
+    assert!(
+        he.sample_rate == 16000 && he.channels == 1 && he.samples.len() == 11 * 1024,
+        "HE-AAC core: {} samples at {} Hz",
+        he.samples.len(),
+        he.sample_rate
+    );
+    let he_rms = rms(&he.samples);
+    assert!(he_rms > 0.06 && he_rms < 0.095, "HE-AAC RMS {he_rms}");
+
+    expect_equal(
+        "ALAC",
+        &decode(&fixture("alac.m4a"), &ALL).unwrap().samples,
+        &decode(&fixture("sine-16k.wav"), &ALL).unwrap().samples,
+    );
+    let opus = decode(&fixture("opus.mp4"), &ALL).unwrap();
+    assert_eq!(opus.sample_rate, 48000, "Opus in MP4: 48 kHz");
+    expect_equal("Opus in MP4", &opus.samples, &decode(&ogg_opus(), &ALL).unwrap().samples);
+
+    expect_status(
+        "MP4 on the strict path",
+        decode(&fixture("aac-lc.m4a"), &AudioLimits::default()),
+        Error::Unrecognized,
+    );
+    expect_status(
+        "MP4 past max_seconds",
+        decode(&fixture("aac-lc.m4a"), &AudioLimits { max_seconds: 0, ..ALL }),
+        Error::TooLong,
+    );
+
+    // Fragments that leave the file are malformed. Symphonia's demuxer loops
+    // once per sample a track run declares, for seconds at 2^32 - 1, and
+    // panicked on a run whose data offset points before the file.
+    let fragmented = fixture("aac-lc-fragmented.mp4");
+    let trun = fragmented.windows(4).position(|kind| kind == b"trun").unwrap();
+    assert!(trun + 16 <= fragmented.len(), "fragmented MP4 has a track run");
+    let mut bytes = fragmented.clone();
+    // Flags: only data-offset-present; then the sample count.
+    bytes[trun + 4..trun + 12].copy_from_slice(&[0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff]);
+    expect_status("MP4 run of 2^32 - 1 samples", decode(&bytes, &ALL), Error::MalformedHeader);
+    let mut bytes = fragmented;
+    bytes[trun + 12..trun + 16].copy_from_slice(&[0x80, 0, 0, 1]);
+    expect_status("MP4 run before the file", decode(&bytes, &ALL), Error::MalformedHeader);
 }
 
 /// libsndfile returns only the first physical stream of a chained Ogg file.

@@ -31,6 +31,7 @@ REQUIRED_SHIPPED_COMPONENTS = {
     "unicode-normalization / unicode-properties",
     "sha2",
     "symphonia (Rust crates)",
+    "libopus",
     "Other Rust crates",
     "DS4",
     "llama.cpp / ggml",
@@ -48,6 +49,9 @@ REQUIRED_LOCKED_CRATES = (
     "unicode-properties",
     "sha2",
     "symphonia",
+    "symphonia-codec-aac",
+    "symphonia-codec-alac",
+    "symphonia-format-isomp4",
 )
 
 REQUIRED_EVALUATION_COMPONENTS = {

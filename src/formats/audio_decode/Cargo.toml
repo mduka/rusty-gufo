@@ -1,7 +1,7 @@
 [package]
 name = "gufo-audio-decode"
 version = "0.1.0"
-description = "Encoded audio to float samples: Gufo 0.41.0's src/formats/audio_decode (symphonia) and its C++ glue (cpp/audio.cpp), without Opus"
+description = "Encoded audio to float samples: Gufo 0.42.0's src/formats/audio_decode (symphonia, and libopus for Opus) and its C++ glue (cpp/audio.cpp)"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
@@ -13,12 +13,15 @@ gufo-resample.workspace = true
 gufo-wav-decode.workspace = true
 # The containers and codecs libsndfile decoded for EmbeddingGemma 2, except
 # GSM 6.10 and G.72x, which symphonia does not decode, plus WebM (mkv), which
-# browsers record. Gufo sends Ogg and WebM Opus packets to libopus, which this
-# build does not link.
+# browsers record, and MP4/M4A (isomp4) AAC and ALAC, which phones record.
+# Ogg, WebM and MP4 Opus packets go to libopus (src/opus.rs).
 symphonia = { version = "=0.6.1", default-features = false, features = [
+  "aac",
   "adpcm",
+  "alac",
   "flac",
   "id3v2",
+  "isomp4",
   "mkv",
   "mp1",
   "mp2",

@@ -9,9 +9,9 @@
 //! (#1419). The files `gufo transcribe` passes go through Gufo 0.34.0's
 //! audio decoder and resampler, as the extension decodes them
 //! (`core::DecodeAudio` with all formats, mixed to mono, then
-//! `core::Resample` to 16 kHz): WAV, FLAC, MP3 and Ogg Vorbis at any rate
-//! with up to 8 channels decode to the extension's samples. Ogg Opus, which
-//! Gufo decodes through libopus, is refused. Realtime sessions
+//! `core::Resample` to 16 kHz): WAV, FLAC, MP3, Ogg and WebM Vorbis and
+//! Opus (through libopus) and MP4/M4A AAC, ALAC and Opus at any rate with up
+//! to 8 channels decode to the extension's samples. Realtime sessions
 //! with the language unset or English and no prompt are transcribed live,
 //! while audio arrives ([`Live`]); the others after the commit, as in Gufo.
 

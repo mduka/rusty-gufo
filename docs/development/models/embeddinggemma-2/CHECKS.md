@@ -35,10 +35,9 @@ That transformers source needs Hugging Face Hub 1.31.0 or later, newer than
 fixtures and records their SHA256 values; `--case NAME` generates one probe
 for a focused investigation, which is not a full qualification.
 
-Audio is decoded and resampled by Gufo 0.34.0's Rust decoder and resampler
-(`gufo-audio-decode`), so the decoded samples equal the C++ engine's for
-every format but Ogg Opus, which is refused
-([relation to Gufo](../../PARITY.md#not-carried-over)).
+Audio is decoded and resampled by Gufo's Rust decoder and resampler
+(`gufo-audio-decode`, Ogg Opus through libopus), so the decoded samples
+equal the C++ engine's for every format.
 [`cpp_audio_decoder.cpp`](../../../../src/models/embedding_gemma2/tests/reference/cpp_audio_decoder.cpp)
 records the C++ decoder's samples of every case of `audio_decoder_golden.json`
 in `audio_decoder_cpp.json`; its header gives the build command.

@@ -1,8 +1,7 @@
-//! Bit equality with Gufo v0.34.0's `core::DecodeAudio` and `core::Resample`
+//! Bit equality with Gufo v0.42.0's `core::DecodeAudio` and `core::Resample`
 //! on every fixture codec: the status, or the rate, channels, sample count
 //! and the SHA-256 of the samples, as `reference/cpp_audio_decode.cpp`
 //! recorded them from the C++ release build in `fixtures/audio_decode_cpp.json`.
-//! Ogg Opus, which Gufo decodes with libopus, is refused here instead.
 //!
 //! cargo test -p gufo-audio-decode --test cpp_parity
 
@@ -78,7 +77,7 @@ fn every_fixture_decodes_as_gufo_does() {
     let text = std::fs::read_to_string(fixture("audio_decode_cpp.json")).unwrap();
     let recorded: Value = serde_json::from_str(&text).unwrap();
     let cases = recorded["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 15 * 5);
+    assert_eq!(cases.len(), 23 * 5);
     let mut failures = Vec::new();
     for case in cases {
         let (name, mode) = (case["input"].as_str().unwrap(), case["mode"].as_str().unwrap());
@@ -88,14 +87,7 @@ fn every_fixture_decodes_as_gufo_does() {
         expected.remove("input");
         expected.remove("mode");
         let expected = Value::Object(expected.clone());
-        let opus = name.contains("opus") && mode.starts_with("all");
-        if opus {
-            // Gufo decodes it with libopus; this build refuses it.
-            assert_eq!(expected["status"], "ok", "{name} {mode}: C++ decodes Opus");
-            if actual != serde_json::json!({ "status": "unsupported_codec" }) {
-                failures.push(format!("{name} {mode}: {actual}, expected a refusal"));
-            }
-        } else if actual != expected {
+        if actual != expected {
             failures.push(format!("{name} {mode}: {actual}, C++ {expected}"));
         }
     }

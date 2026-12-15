@@ -142,7 +142,7 @@ fn encoded_uploads_decode() {
 
     assert_eq!(
         rejection(b"not audio at all, just some bytes"),
-        "Qwen3-ASR input must be WAV, FLAC, MP3 or Ogg Vorbis",
+        "Qwen3-ASR input must be WAV, FLAC, MP3, Ogg, WebM or M4A",
         "unknown input"
     );
 }

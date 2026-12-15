@@ -41,8 +41,8 @@ python3 tools/ci/check-docs.py --root .                    # after documentation
   ([relation to Gufo](docs/development/PARITY.md)). An optimization that
   changes output bits is not merged as one.
 - `unsafe` stays in `gufo-hip`, `gufo-ffmpeg`, `gufo-loom-embed`, the
-  generated launchers and the kernel build's jobserver call
-  (`tools/ci/check-unsafe.py`).
+  libopus calls of `gufo-audio-decode`'s `opus.rs`, the generated launchers
+  and the kernel build's jobserver call (`tools/ci/check-unsafe.py`).
 - Qwen control-token spellings are mirrored in three files (see the
   contributor guide); keep them identical.
 - One canonical long option and backend name per behavior; no aliases.

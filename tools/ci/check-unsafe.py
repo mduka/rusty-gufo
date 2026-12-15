@@ -5,8 +5,9 @@ check-unsafe.py — Rust `unsafe` policy for gufo (docs/development/DESIGN.md)
 Validates that:
 1. Hand-written `unsafe` appears only in src/runtime/hip (gufo-hip), in src/ffmpeg
    (gufo-ffmpeg, the FFmpeg boundary), in src/models/loom/embed
-   (gufo-loom-embed, the Loom runtime's C API) and in the jobserver handoff
-   of src/kernel_build/src/compile.rs.
+   (gufo-loom-embed, the Loom runtime's C API), in the jobserver handoff
+   of src/kernel_build/src/compile.rs and in the libopus calls of
+   src/formats/audio_decode/src/opus.rs (gufo-audio-decode).
 2. Kernel crates (src/models/*/kernels, src/families/*/*/kernels, src/cli/kernels)
    allow `unsafe_code`
    only on their generated module and deny it everywhere else.
@@ -27,8 +28,11 @@ UNSAFE_ANYWHERE = ("src/runtime/hip/src/", "src/runtime/hip/build.rs", "src/ffmp
                    "src/models/loom/embed/src/")
 UNSAFE_CRATE_ROOTS = {"src/runtime/hip/src/lib.rs", "src/ffmpeg/src/lib.rs",
                       "src/models/loom/embed/src/lib.rs"}
-UNSAFE_FILES = {"src/kernel_build/src/compile.rs"}
-DENY_ROOTS = {"src/kernel_build/src/lib.rs"}
+# gufo-audio-decode's opus.rs is Gufo's, verbatim: Opus packets go to
+# libopus's multistream decoder, as in Gufo. Its crate root denies
+# `unsafe` everywhere else.
+UNSAFE_FILES = {"src/kernel_build/src/compile.rs", "src/formats/audio_decode/src/opus.rs"}
+DENY_ROOTS = {"src/kernel_build/src/lib.rs", "src/formats/audio_decode/src/lib.rs"}
 KERNEL_ROOT = re.compile(r"^src/(models/[^/]+|families/[^/]+/[^/]+|cli)/kernels/src/lib\.rs$")
 UNSAFE_TOKEN = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|extern\b|trait\b)|allow\s*\(\s*unsafe_code\s*\)")
 GENERATED_MODULE = re.compile(r"#\[allow\(unsafe_code\)\]\s*mod generated\s*\{")
@@ -72,7 +76,8 @@ def check(root: Path) -> List[str]:
         for number, line in enumerate(code.splitlines(), start=1):
             if UNSAFE_TOKEN.search(line):
                 errors.append(
-                    f"{rel}:{number}: unsafe outside gufo-hip, gufo-ffmpeg and gufo-loom-embed: "
+                    f"{rel}:{number}: unsafe outside gufo-hip, gufo-ffmpeg, gufo-loom-embed "
+                    f"and gufo-audio-decode's opus.rs: "
                     f"{line.strip()}"
                 )
 
@@ -100,7 +105,7 @@ def main() -> int:
         return 1
     print(
         "[check-unsafe] PASSED: unsafe code is confined to gufo-hip, gufo-ffmpeg, "
-        "gufo-loom-embed and generated launchers."
+        "gufo-loom-embed, gufo-audio-decode's opus.rs and generated launchers."
     )
     return 0
 

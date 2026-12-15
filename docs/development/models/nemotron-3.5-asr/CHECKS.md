@@ -133,8 +133,7 @@ cargo run --release -p gufo-nemotron-asr --example transcribe -- \
 
 The live sessions' speed was not measured against C++ (`gufo transcribe
 --live` reports the slowest piece's delay: about 11 ms on both sides for
-100 ms pieces, on a busy machine). Opus uploads are refused rather than
-decoded (no libopus). Concurrent requests were
+100 ms pieces, on a busy machine). Concurrent requests were
 not compared beyond the FIFO gate between their encoder passes. Gufo's
 functional ASR suite did not run against rusty-gufo.
 

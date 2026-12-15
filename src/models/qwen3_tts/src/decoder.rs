@@ -1634,22 +1634,29 @@ fn run_conv_raw(
         return Err("invalid Qwen3-TTS causal convolution length".into());
     }
     let reduction = weights.input_channels * weights.kernel;
-    k::causal_conv1d_im2col(
-        stream,
-        input.range(0..input_length * weights.input_channels),
-        columns.slice_mut(0..output_length * reduction),
-        input_length,
-        weights.input_channels,
-        output_length,
-        weights.kernel,
-        weights.dilation,
-    )
-    .map_err(launch)?;
+    // A kernel-1 convolution's columns are its input rows.
+    let gemm_input = if weights.kernel == 1 {
+        input
+    } else {
+        k::causal_conv1d_im2col(
+            stream,
+            input.range(0..input_length * weights.input_channels),
+            columns.slice_mut(0..output_length * reduction),
+            input_length,
+            weights.input_channels,
+            output_length,
+            weights.kernel,
+            weights.dilation,
+            0,
+        )
+        .map_err(launch)?;
+        columns.as_slice()
+    };
     gemm_f32(
         stream,
         gemm,
         weight,
-        columns.as_slice(),
+        gemm_input,
         output.reborrow(),
         output_length,
         weights.output_channels,
@@ -1692,7 +1699,7 @@ fn run_conv(
     history: Option<&mut DecoderHistory>,
     weights: &Conv,
     input: DeviceSlice<'_, f32>,
-    output: DeviceSliceMut<'_, f32>,
+    mut output: DeviceSliceMut<'_, f32>,
     input_length: usize,
     output_length: usize,
 ) -> Result<(), String> {
@@ -1724,13 +1731,9 @@ fn run_conv(
     let rows = previous + input_length;
     let stride = if weights.transpose { weights.stride } else { 1 };
     grow(stream, &mut conv.history_input, rows * channels)?;
-    grow(stream, &mut conv.history_output, rows * stride * weights.output_channels)?;
-    let (Some(joined), Some(joined_output), Some(columns), Some(retained)) = (
-        conv.history_input.as_mut(),
-        conv.history_output.as_mut(),
-        conv.columns.as_mut(),
-        entry.input.as_mut(),
-    ) else {
+    let (Some(joined), Some(columns), Some(retained)) =
+        (conv.history_input.as_mut(), conv.columns.as_mut(), entry.input.as_mut())
+    else {
         return Err("Qwen3-TTS speech decoder workspace is missing".into());
     };
     if previous != 0 {
@@ -1751,6 +1754,50 @@ fn run_conv(
             retained.slice_mut(0..entry.rows * channels),
         )
         .map_err(hip("retain convolution history"))?;
+    // A plain causal convolution builds columns for the new rows only: im2col
+    // starts at the retained rows' offset into the joined input.
+    if !weights.transpose && !weights.depthwise {
+        if input_length != output_length {
+            return Err("invalid Qwen3-TTS causal convolution length".into());
+        }
+        let reduction = channels * weights.kernel;
+        k::causal_conv1d_im2col(
+            stream,
+            joined.slice(0..rows * channels),
+            columns.slice_mut(0..output_length * reduction),
+            rows,
+            channels,
+            output_length,
+            weights.kernel,
+            weights.dilation,
+            previous,
+        )
+        .map_err(launch)?;
+        gemm_f32(
+            stream,
+            gemm,
+            conv_weight(region, weights)?,
+            columns.as_slice(),
+            output.reborrow(),
+            output_length,
+            weights.output_channels,
+            reduction,
+        )?;
+        return k::add_bias(
+            stream,
+            output.range(0..output_length * weights.output_channels),
+            region.slice(weights.bias)?,
+            output_length,
+            weights.output_channels,
+        )
+        .map_err(launch);
+    }
+    grow(stream, &mut conv.history_output, rows * stride * weights.output_channels)?;
+    let (Some(joined), Some(joined_output), Some(columns)) =
+        (conv.history_input.as_ref(), conv.history_output.as_mut(), conv.columns.as_mut())
+    else {
+        return Err("Qwen3-TTS speech decoder workspace is missing".into());
+    };
     run_conv_raw(
         stream,
         gemm,

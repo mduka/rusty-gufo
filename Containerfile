@@ -13,7 +13,7 @@
 # ROCm comes from AMD's package repository in the qualified release that
 # src/runtime/hip/build.rs checks, installed at the same paths as on a host. The build
 # and runtime stages share one Ubuntu release: gufo opens FFmpeg by the
-# versioned file names the build found.
+# versioned file names the build found, and links libopus (Opus audio).
 
 ARG UBUNTU=26.04
 ARG ROCM_RELEASE=10.1.0
@@ -47,7 +47,7 @@ RUN series=${ROCM_RELEASE%.*} version=${ROCM_RELEASE}-${ROCM_PACKAGE_REVISION} \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
       build-essential pkg-config \
-      libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+      libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
       amdrocm-base${series}=${version} amdrocm-llvm${series}=${version} \
       amdrocm-runtime-dev${series}=${version} amdrocm-blas-dev${series}=${version} \
       amdrocm-hipblas-common-dev${series}=${version} amdrocm-ccl-dev${series}=${version} \
@@ -76,7 +76,7 @@ ARG ROCM_PACKAGE_REVISION
 RUN series=${ROCM_RELEASE%.*} version=${ROCM_RELEASE}-${ROCM_PACKAGE_REVISION} \
  && apt-get update \
  && apt-get install -y --no-install-recommends \
-      ffmpeg libavformat62 libavcodec62 libavutil60 libswscale9 \
+      ffmpeg libavformat62 libavcodec62 libavutil60 libswscale9 libopus0 \
       amdrocm-base${series}=${version} amdrocm-runtime${series}=${version} \
       amdrocm-blas-host${series}=${version} amdrocm-blas${series}-gfx1151=${version} \
  && rm -rf /var/lib/apt/lists/*

@@ -123,9 +123,9 @@ gufo-ext-rerank = { path = "src/ext/rerank" }
 gufo-ext-image = { path = "src/ext/image" }
 # The video generation contract, without HIP for the serving layer.
 gufo-ext-video = { path = "src/ext/video" }
-# Gufo 0.39.0's audio decoder (symphonia) without Opus: EmbeddingGemma 2
-# audio, Nemotron ASR uploads, and the strict WAV reader of serve, Qwen3-ASR
-# and Qwen3-TTS.
+# Gufo 0.42.0's audio decoder (symphonia, libopus for Opus): EmbeddingGemma 2
+# audio, ASR uploads, and the strict WAV reader of serve, Qwen3-ASR and
+# Qwen3-TTS.
 gufo-audio-decode = { path = "src/formats/audio_decode" }
 # Gufo 0.39.0's resampler (soxr HQ response), verbatim: audio inputs and
 # VoxCPM2 references.

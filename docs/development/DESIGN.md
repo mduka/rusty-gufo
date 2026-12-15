@@ -29,7 +29,8 @@ What it buys:
   `gufo-hip` (the GPU), `gufo-ffmpeg` (the FFmpeg calls of video
   decoding and the pipe handoff to the `ffmpeg` program of MP4 output) and
   `gufo-loom-embed` (the calls into the Loom runtime), apart
-  from the kernel build script's jobserver handoff; kernel
+  from the kernel build script's jobserver handoff and Gufo's libopus calls
+  in `gufo-audio-decode`'s `opus.rs`; kernel
   crates allow `unsafe` only in their generated launcher module, every other
   crate forbids it, and `tools/ci/check-unsafe.py` enforces that.
 - **Kernel launches are checked before they are enqueued.** Each launcher's
@@ -220,10 +221,15 @@ and here no thread wakes while the GPU works.
   `clippy::undocumented_unsafe_blocks = "deny"` and `clippy::unwrap_used =
   "deny"` (tests may opt out).
 - `#![forbid(unsafe_code)]` in every crate except `gufo-hip`,
-  `gufo-ffmpeg`, `gufo-loom-embed`, `gufo-kernel-build` and the kernel
-  crates. Kernel crates
+  `gufo-ffmpeg`, `gufo-loom-embed`, `gufo-kernel-build`, `gufo-audio-decode`
+  and the kernel crates. Kernel crates
   deny it with one `#[allow(unsafe_code)]` on their generated module;
   `gufo-kernel-build` denies it except for the build-time jobserver handoff.
+- `gufo-audio-decode` denies it except in `src/opus.rs`, Gufo's file
+  verbatim: Opus packets go to libopus's multistream decoder (linked, as in
+  Gufo). The decoder state has one owner, destroyed
+  once on drop; a packet's length and the output buffer's capacity are
+  passed with it, and libopus writes no more than that capacity.
 - `gufo-ffmpeg` holds the FFmpeg boundary of video embeddings: `dlopen` of
   libavformat, libavcodec, libavutil and libswscale on the first video, the
   calls, and FFmpeg's IO and interrupt callbacks into the decoder. Struct
@@ -243,8 +249,9 @@ and here no thread wakes while the GPU works.
   decoder or checkpoint handle is accepted only by its own model and freed
   only by it (a dropped handle waits for the model's next call), and output
   counts are never trusted beyond the buffer passed.
-- Changes to `src/runtime/hip/`, `src/ffmpeg/` and `src/models/loom/embed/` need
-  human review: that is where a mistake becomes memory corruption.
+- Changes to `src/runtime/hip/`, `src/ffmpeg/`, `src/models/loom/embed/` and
+  `src/formats/audio_decode/src/opus.rs` need human review: that is where a
+  mistake becomes memory corruption.
 
 A safe launch wrapper is only as sound as its contract, so the **trusted
 base** is `gufo-hip`, `gufo-kernel-build`, every `launch.toml` (a wrong

@@ -41,12 +41,11 @@ const TRANSCRIPTION_ENCODED_LIMITS: AudioLimits = AudioLimits {
     ..TRANSCRIPTION_WAV_LIMITS
 };
 
-/// The message of a rejected upload (`TranscriptionMessage`). Gufo also
-/// names Ogg Opus and WebM Opus, which this build refuses (no libopus).
+/// The message of a rejected upload (`TranscriptionMessage`).
 fn transcription_message(error: AudioError) -> &'static str {
     match error {
         AudioError::Unrecognized | AudioError::UnsupportedCodec | AudioError::UnsupportedLayout => {
-            "audio must be WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis"
+            "audio must be WAV, FLAC, MP3, Ogg Vorbis, Ogg Opus, WebM or M4A"
         }
         AudioError::MalformedHeader => "audio header is invalid",
         AudioError::OutOfBounds => "audio must have 1 to 8 channels and at most 192 kHz",
@@ -59,11 +58,11 @@ fn transcription_message(error: AudioError) -> &'static str {
 }
 
 /// Decodes an uploaded transcription file (`DecodeTranscriptionAudio`):
-/// WAV, FLAC, MP3, Ogg Vorbis or WebM Vorbis, at most 30 minutes and 8
-/// channels. PCM16, PCM24, PCM32 and float32 WAV keep every channel, as
-/// Qwen3-ASR has always read them; other inputs are mixed down to mono while
-/// decoding. Fails with an English message when the input cannot be decoded,
-/// or when `should_stop` returns true.
+/// WAV, FLAC, MP3, Ogg Vorbis, Ogg Opus, WebM (Opus or Vorbis) or M4A (AAC,
+/// ALAC or Opus), at most 30 minutes and 8 channels. PCM16, PCM24, PCM32 and float32 WAV keep every
+/// channel, as Qwen3-ASR has always read them; other inputs are mixed down to
+/// mono while decoding. Fails with an English message when the input cannot
+/// be decoded, or when `should_stop` returns true.
 pub fn decode_transcription_audio(
     bytes: &[u8],
     should_stop: &mut dyn FnMut() -> bool,

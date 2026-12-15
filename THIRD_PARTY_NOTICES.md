@@ -10,8 +10,8 @@ libraries come from the installed ROCm (10.1.0 is qualified).
 `tools/requirements.txt` pins the Python tools, and
 `tools/bench/build-reference.sh` pins the commits of the benchmark reference
 runtimes. The container image of the [Containerfile](Containerfile) also ships
-Ubuntu's FFmpeg libraries and `ffmpeg` program, and AMD's ROCm runtime
-packages, under their own licenses (their `copyright` files are in the
+Ubuntu's FFmpeg and libopus libraries and `ffmpeg` program, and AMD's ROCm
+runtime packages, under their own licenses (their `copyright` files are in the
 image). Distributions must retain the notices of the versions they actually
 ship.
 
@@ -31,7 +31,8 @@ ship.
 | hyper, hyper-util, http-body-util, http, tokio, tokio-macros, bytes, httpdate, tokio-rustls, rustls-native-certs, ipnet, tower-service (Rust crates) | Compiled in; `gufo-http-server`, the HTTP/1.1 server transport of `gufo serve`, and `gufo-http-client`, the HTTP/1.1 client of evaluation requests and of `image_url` and `gufo model` downloads over rustls and ring, with socket2, mio and Gufo's other pins | `MIT` (hyper, hyper-util, http-body-util, tokio, tokio-macros, bytes, tower-service); `MIT OR Apache-2.0` (http, httpdate, tokio-rustls, ipnet); `Apache-2.0 OR ISC OR MIT` (rustls-native-certs) | 1.6.0, 0.1.14, 0.1.3, 1.3.1, 1.45.1, 2.5.0, 1.10.1, 1.0.3, 0.26.6, 0.8.5, 2.12.3, 0.3.3; Cargo.lock | [hyperium/hyper](https://github.com/hyperium/hyper), [tokio-rs/tokio](https://github.com/tokio-rs/tokio), [rustls/tokio-rustls](https://github.com/rustls/tokio-rustls), [rustls/rustls-native-certs](https://github.com/rustls/rustls-native-certs) |
 | png / zune-jpeg / image-webp | Compiled in; image decoding and PNG encoding | `MIT OR Apache-2.0` (png, image-webp); `MIT OR Apache-2.0 OR Zlib` (zune-jpeg) | png 0.18.1, zune-jpeg 0.5.15, image-webp 0.2.4; Cargo.lock | [image-png](https://github.com/image-rs/image-png), [zune-image](https://github.com/etemesi254/zune-image), [image-webp](https://github.com/image-rs/image-webp) |
 | unicode-normalization / unicode-properties | Compiled in; tokenizer normalization | `MIT OR Apache-2.0` | 0.1.25 / 0.1.4; Cargo.lock | [unicode-rs](https://github.com/unicode-rs) |
-| symphonia (Rust crates) | Compiled in, unmodified; audio decoding (WAV, FLAC, MP3, Ogg Vorbis) of embedding audio and ASR uploads through `gufo-audio-decode`; [license text and source](licenses/symphonia.txt) | `MPL-2.0` | 0.6.1; Cargo.lock | [pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
+| symphonia (Rust crates) | Compiled in, unmodified; audio decoding (WAV, FLAC, MP3, Ogg and WebM Vorbis, MP4/M4A and ADTS AAC, ALAC) of embedding audio and ASR uploads through `gufo-audio-decode`; [license text and source](licenses/symphonia.txt) | `MPL-2.0` | 0.6.1; Cargo.lock | [pdeljanov/Symphonia](https://github.com/pdeljanov/Symphonia) |
+| libopus | Linked; Ogg, WebM and MP4 Opus audio decoding of embedding audio and ASR uploads through `gufo-audio-decode` (`src/formats/audio_decode/src/opus.rs`); [license text](licenses/libopus.txt) | `BSD-3-Clause` | installed libopus (1.6.1 checked, as Gufo pins it) | [xiph/opus](https://github.com/xiph/opus) |
 | sha2 | Compiled in; artifact identities and `gufo model`'s SHA-256 file checks | `MIT OR Apache-2.0` | 0.10.9; Cargo.lock | [RustCrypto](https://github.com/RustCrypto/hashes) |
 | clap, clap_builder, clap_lex, anstyle (Rust crates) | Compiled in; every `gufo` command line (help and usage errors), as Gufo 0.40.0 parses it | `MIT OR Apache-2.0` | 4.5.61, 4.5.61, 1.1.2, 1.0.14; Cargo.lock | [clap-rs/clap](https://github.com/clap-rs/clap) |
 | Other Rust crates | Compiled in: serde, serde_json, jiff, httparse, libc, memchr, rustix, safe_arch, signal-hook, toml, jobserver | `MIT OR Apache-2.0` (rustix also `Apache-2.0 WITH LLVM-exception`, safe_arch also `Zlib`; jiff and memchr `Unlicense OR MIT`) | Cargo.lock | [crates.io](https://crates.io) |
@@ -78,7 +79,8 @@ The Nemotron 3.5 ASR rows' license texts are
 `licenses/NeMo.txt` (NeMo and ESPnet) and `licenses/librosa.txt`; the
 extension's safetensors reader, adapted from Gufo, keeps Gufo's MIT license
 (`LICENSE-MIT`).
-The symphonia row's license text is `licenses/symphonia.txt`. Gufo 0.34.0's
+The symphonia row's license text is `licenses/symphonia.txt`, the libopus
+row's `licenses/libopus.txt`. Gufo's
 audio decoder (`src/formats/audio_decode`), which compiles symphonia in, and the
 WAV reader and resampler it uses (`src/formats/wav_decode`, `src/formats/resample`)
 keep Gufo's MIT license (`LICENSE-MIT`).

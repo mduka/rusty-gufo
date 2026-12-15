@@ -29,9 +29,9 @@ every model's output stays equal to that of its C++ reference
 
 ## Prerequisites
 
-The build prerequisites (ROCm 10.1, the Rust toolchain, FFmpeg development
-files) are in the [README](../../README.md#build-from-source). The Python
-tools (PyTorch with ROCm, transformers, the OpenAI SDK, the pinned
+The build prerequisites (ROCm 10.1, the Rust toolchain, the development files
+of FFmpeg and libopus) are in the [README](../../README.md#build-from-source).
+The Python tools (PyTorch with ROCm, transformers, the OpenAI SDK, the pinned
 clang-format) install into a virtual environment:
 
 ```sh
@@ -101,11 +101,13 @@ are set at build time.
   by the gates of [performance against Gufo](PARITY.md#performance-against-gufo).
   Successful optimizations become the default path, without extra switches.
 - **`unsafe`** lives in `gufo-hip`, `gufo-ffmpeg`, `gufo-loom-embed` (the
-  Loom runtime's C API), the generated launcher modules of the kernel crates
-  and the kernel build's one call into Cargo's jobserver; every other crate
-  forbids it (`tools/ci/check-unsafe.py`). Changes to `src/runtime/hip/`,
-  `src/ffmpeg/`, `src/models/loom/embed/`, the shims and any `launch.toml` get
-  the review of `unsafe` code ([safety model](DESIGN.md#safety-model)).
+  Loom runtime's C API), `src/formats/audio_decode/src/opus.rs` (Gufo's
+  libopus calls, verbatim), the generated launcher modules of the kernel
+  crates and the kernel build's one call into Cargo's jobserver; every other
+  crate forbids it (`tools/ci/check-unsafe.py`). Changes to
+  `src/runtime/hip/`, `src/ffmpeg/`, `src/models/loom/embed/`, that
+  `opus.rs`, the shims and any `launch.toml` get the review of `unsafe` code
+  ([safety model](DESIGN.md#safety-model)).
 - **Qwen control-token spellings** live in `src/core/src/qwen_tokenizer.rs`
   and `src/models/qwen/src/chat_template.rs`, mirrored for Python in
   `tools/gufo/control_tokens.py`. Keep them identical, inspect their uses when

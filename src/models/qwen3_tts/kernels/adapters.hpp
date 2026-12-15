@@ -1,8 +1,8 @@
 // Flat forms of Qwen3-TTS launchers whose signatures the Rust launcher
 // contract cannot describe directly (docs/development/DESIGN.md,
-// "launch.toml"): an array of structs, an enum class, and a device array of
-// table pointers. Each adapter only forwards; it belongs to the trusted base
-// like the launchers.
+// "launch.toml"): an array of structs, an enum class, a device array of
+// table pointers, and device memory of a struct and a double. Each adapter
+// only forwards; it belongs to the trusted base like the launchers.
 
 #ifndef GUFO_MODELS_QWEN3_TTS_KERNELS_ADAPTERS_HPP_
 #define GUFO_MODELS_QWEN3_TTS_KERNELS_ADAPTERS_HPP_
@@ -38,6 +38,14 @@ void LaunchBatchedCodecEmbeddingSumList(
     const std::uint32_t* codes, const float* text_embedding, float* output,
     std::size_t frames, std::size_t groups, std::size_t hidden_size,
     hipStream_t stream);
+
+/// LaunchSamplePredictorToken with the `PredictorSampleParams` as four
+/// 32-bit words (top_k, the bits of top_p and temperature, sample) and the
+/// uniform draw as the 64 bits of a double, both in device memory.
+[[nodiscard]] bool LaunchSamplePredictorTokenFlat(
+    const float* logits, std::uint32_t vocab_size, bool round_bfloat16,
+    const std::uint32_t* params, const std::uint64_t* uniform,
+    std::uint32_t* out_code, std::uint32_t* nonfinite_flag, hipStream_t stream);
 
 }  // namespace gufo::models::qwen3_tts::hip
 

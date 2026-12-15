@@ -1,7 +1,7 @@
 //! The development driver of the C++ extension (`tools/transcribe`) in
 //! Rust, for comparisons with the C++ build: prints the transcript, the
 //! detected language and the time per run. The audio is any 16 kHz file
-//! Gufo 0.34.0's audio decoder reads (WAV, FLAC, MP3, Ogg Vorbis), mixed to
+//! Gufo's audio decoder reads (WAV, FLAC, MP3, Ogg, WebM or M4A), mixed to
 //! mono.
 //!
 //! cargo run --profile gpu-test -p gufo-nemotron-asr --example transcribe -- \

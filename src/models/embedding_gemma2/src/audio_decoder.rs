@@ -3,9 +3,8 @@
 //! and arithmetic channel mean (Gufo's audio decoder with `downmix_mono`),
 //! resampling with SOXR_HQ's response (Gufo's resampler), then zero padding
 //! to ceil(frames * 16000 / rate) samples. Bounded to 30 seconds, 8
-//! channels, 8–192 kHz and 20 MiB encoded bytes. Every format decodes to
-//! the samples of Gufo 0.34.0 except Ogg Opus, which is refused
-//! (`gufo-audio-decode`).
+//! channels, 8–192 kHz and 20 MiB encoded bytes. Every format, Ogg Opus
+//! through libopus included, decodes to Gufo's samples (`gufo-audio-decode`).
 
 use std::time::{Duration, Instant};
 

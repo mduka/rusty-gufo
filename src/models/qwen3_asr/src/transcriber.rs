@@ -20,8 +20,8 @@ use crate::tokenizer::Tokenizer;
 use crate::weights::{SHARDS, Weights};
 use gufo_core::utf8::{Utf8Decoder, lossy};
 
-/// The audio of a request: a recorded file (WAV, FLAC, MP3 or Ogg Vorbis),
-/// or mono samples at 16 kHz.
+/// The audio of a request: a recorded file (WAV, FLAC, MP3, Ogg, WebM or
+/// M4A), or mono samples at 16 kHz.
 pub enum Audio<'a> {
     Wav(&'a [u8]),
     Pcm16k(&'a [f32]),

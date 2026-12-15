@@ -254,7 +254,7 @@ probes = [
 name = "bf16_gemv"
 cpp = "LaunchBfloat16Gemv"
 returns = "supported"
-doc = "`output[b * rows + m] = sum_k weights[m * columns + k] * inputs[b * columns + k]` with a fixed f32 reduction; declines batches above 4 and weights or inputs without 8-byte alignment."
+doc = "`output[b * rows + m] = sum_k weights[m * columns + k] * inputs[b * columns + k]` with a fixed f32 reduction; declines batches above 8 and weights or inputs without 8-byte alignment."
 params = [
   { name = "weights", kind = "in", elem = "bf16", len = "rows * columns" },
   { name = "inputs", kind = "in", elem = "bf16", len = "batch * columns" },
@@ -290,6 +290,150 @@ params = [
 probes = [
   { rows0 = 2048, rows1 = 1024, rows2 = 1024, batch = 1, columns = 2048, with = ["weights2", "output2"] },
   { rows0 = 3, rows1 = 5, rows2 = 0, batch = 4, columns = 8 },
+]
+
+[[launcher]]
+name = "bf16_gemv_swiglu"
+cpp = "LaunchBfloat16GemvSwiGlu"
+returns = "supported"
+doc = "`output[b * rows + m] = bf16(silu(gate) * up)` of the gate and up rows of `bf16_gemv` in one launch, with its reduction order, so the result equals `bf16_gemv_grouped` followed by `bf16_swiglu` bit for bit; declines batches above 4 and weights or inputs without 8-byte alignment."
+params = [
+  { name = "gate_weights", kind = "in", elem = "bf16", len = "rows * columns" },
+  { name = "up_weights", kind = "in", elem = "bf16", len = "rows * columns" },
+  { name = "inputs", kind = "in", elem = "bf16", len = "batch * columns" },
+  { name = "output", kind = "out", elem = "bf16", len = "batch * rows" },
+  { name = "batch", kind = "scalar", type = "usize" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [
+  { batch = 1, rows = 6144, columns = 2048 },
+  { batch = 4, rows = 3, columns = 8 },
+]
+
+# --- Talker decode graphs and the device code predictor (Gufo #1783) ----------
+
+[[launcher]]
+name = "bf16_qk_norm_rope_indirect_pos"
+cpp = "LaunchBfloat16QkNormRoPEIndirectPos"
+returns = "supported"
+doc = "`bf16_qk_norm_rope` of one token at the cache position `*device_position`, read on the device, so a captured graph replays across decode steps. Declines heads wider than one workgroup."
+params = [
+  { name = "query", kind = "inout", elem = "f32", len = "num_heads * head_dim" },
+  { name = "key", kind = "inout", elem = "f32", len = "num_key_value_heads * head_dim" },
+  { name = "value", kind = "inout", elem = "f32", len = "num_key_value_heads * head_dim" },
+  { name = "query_weight", kind = "in", elem = "f32", len = "head_dim", optional = true },
+  { name = "key_weight", kind = "in", elem = "f32", len = "head_dim", optional = true },
+  { name = "num_heads", kind = "scalar", type = "u32" },
+  { name = "num_key_value_heads", kind = "scalar", type = "u32" },
+  { name = "head_dim", kind = "scalar", type = "u32" },
+  { name = "device_position", kind = "indices", len = "1", below = "max_context" },
+  { name = "rope_theta", kind = "scalar", type = "f32" },
+  { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "key_cache", kind = "inout", elem = "f32", optional = true, len = "(layer_index + 1) * num_key_value_heads * max_context * head_dim" },
+  { name = "value_cache", kind = "inout", elem = "f32", optional = true, len = "(layer_index + 1) * num_key_value_heads * max_context * head_dim" },
+  { name = "layer_index", kind = "scalar", type = "u32" },
+  { name = "max_context", kind = "scalar", type = "u32" },
+]
+probes = [
+  { num_heads = 16, num_key_value_heads = 8, head_dim = 128, rope_theta = 1e6, epsilon = 1e-6, layer_index = 2, max_context = 6, with = ["query_weight", "key_weight", "key_cache", "value_cache"] },
+  { num_heads = 4, num_key_value_heads = 2, head_dim = 64, rope_theta = 1e6, epsilon = 1e-6, layer_index = 0, max_context = 1 },
+]
+
+[[launcher]]
+name = "bf16_attention_indirect_pos"
+cpp = "LaunchBfloat16AttentionIndirectPos"
+returns = "void"
+doc = "`bf16_attention` of one token at the cache position `*device_position`, read on the device, with scores for `shared_capacity` positions in shared memory, so a captured graph replays across decode steps of one capacity bucket."
+params = [
+  { name = "query", kind = "in", elem = "f32", len = "heads * head_dim" },
+  { name = "key", kind = "in", elem = "f32", len = "kv_heads * head_dim" },
+  { name = "value", kind = "in", elem = "f32", len = "kv_heads * head_dim" },
+  { name = "key_cache", kind = "inout", elem = "f32", len = "(layer + 1) * kv_heads * capacity * head_dim" },
+  { name = "value_cache", kind = "inout", elem = "f32", len = "(layer + 1) * kv_heads * capacity * head_dim" },
+  { name = "output", kind = "out", elem = "bf16", len = "heads * head_dim" },
+  { name = "layer", kind = "scalar", type = "usize" },
+  { name = "device_position", kind = "indices", len = "1", below = "shared_capacity" },
+  { name = "shared_capacity", kind = "scalar", type = "usize" },
+  { name = "capacity", kind = "scalar", type = "usize" },
+  { name = "heads", kind = "scalar", type = "usize" },
+  { name = "kv_heads", kind = "scalar", type = "usize" },
+  { name = "head_dim", kind = "scalar", type = "usize" },
+  { name = "stream", kind = "stream" },
+  { name = "cache_written", kind = "scalar", type = "bool" },
+]
+requires = ["shared_capacity <= capacity"]
+probes = [
+  { layer = 1, shared_capacity = 32, capacity = 40, heads = 16, kv_heads = 8, head_dim = 128, cache_written = false },
+  { layer = 0, shared_capacity = 70, capacity = 70, heads = 4, kv_heads = 2, head_dim = 64, cache_written = true },
+]
+
+[[launcher]]
+name = "bf16_bias_to_bf16"
+cpp = "LaunchBfloat16BiasToBfloat16"
+returns = "void"
+doc = "BF16 of each f32 `input` value plus a BF16 bias per column, stored as BF16."
+params = [
+  { name = "input", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "bias", kind = "in", elem = "bf16", len = "columns" },
+  { name = "output", kind = "out", elem = "bf16", len = "rows * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 3, columns = 1024 }, { rows = 1, columns = 5 }]
+
+[[launcher]]
+name = "precompute_projected_embeddings"
+cpp = "LaunchPrecomputeProjectedEmbeddings"
+returns = "supported"
+doc = "`output[v][r] = bf16(sum_k weights[r][k] * table[v][k] + bias[r])` with `bf16_gemv`'s products and reduction order, so a looked-up row equals the projection of that embedding. Declines weights or table without 8-byte alignment."
+params = [
+  { name = "weights", kind = "in", elem = "bf16", len = "rows * columns" },
+  { name = "bias", kind = "in", elem = "bf16", len = "rows" },
+  { name = "table", kind = "in", elem = "bf16", len = "vocab_size * columns" },
+  { name = "output", kind = "out", elem = "bf16", len = "vocab_size * rows" },
+  { name = "vocab_size", kind = "scalar", type = "usize" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [
+  { vocab_size = 37, rows = 64, columns = 2048 },
+  { vocab_size = 5, rows = 3, columns = 4100 },
+  { vocab_size = 2, rows = 2, columns = 12 },
+]
+
+[[launcher]]
+name = "projected_predictor_lookup_indirect"
+cpp = "LaunchProjectedPredictorLookupIndirect"
+returns = "void"
+doc = "Widens row `*device_code` of a BF16 table to f32, the code read on the device."
+params = [
+  { name = "table", kind = "in", elem = "bf16", len = "vocab_size * hidden_size" },
+  { name = "device_code", kind = "indices", len = "1", below = "vocab_size" },
+  { name = "vocab_size", kind = "scalar", type = "u32" },
+  { name = "output", kind = "out", elem = "f32", len = "hidden_size" },
+  { name = "hidden_size", kind = "scalar", type = "usize" },
+]
+probes = [{ vocab_size = 2048, hidden_size = 1024 }, { vocab_size = 1, hidden_size = 300 }]
+
+[[launcher]]
+name = "sample_predictor_token"
+cpp = "LaunchSamplePredictorTokenFlat"
+returns = "supported"
+doc = "One code-predictor token on the device: the greedy argmax (lowest index on a tie) when the parameters' `sample` word is 0, else temperature, top-k keeping boundary ties, top-p and the draw `uniform`, as the host sampler does; sets `nonfinite_flag` and writes code 0 for a nonfinite logit. `params` holds `PredictorSampleParams` (top_k, top_p and temperature as f32 bits, sample), `uniform` a double's bits. Declines vocabularies above 2048."
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "vocab_size" },
+  { name = "vocab_size", kind = "scalar", type = "u32" },
+  { name = "round_bfloat16", kind = "scalar", type = "bool" },
+  { name = "params", kind = "in", elem = "u32", len = "4" },
+  { name = "uniform", kind = "in", elem = "u64", len = "1" },
+  { name = "out_code", kind = "indices_out", len = "1", below = "vocab_size" },
+  { name = "nonfinite_flag", kind = "inout", elem = "u32", len = "1" },
+]
+probes = [
+  { vocab_size = 2048, round_bfloat16 = true },
+  { vocab_size = 2048, round_bfloat16 = true, params = 1 },
+  { vocab_size = 3, round_bfloat16 = false, params = 1 },
 ]
 
 # --- Speech-tokenizer decoder (f32) -------------------------------------------
@@ -488,7 +632,7 @@ probes = [{ rows = 4, columns = 1536 }, { rows = 1, columns = 1 }]
 name = "causal_conv1d_im2col"
 cpp = "LaunchCausalConv1dIm2Col"
 returns = "void"
-doc = "Causal im2col: `columns[t][c][tap]` from `input[t - (kernel - 1) * dilation + tap * dilation][c]`, zero before the start."
+doc = "Causal im2col: `columns[t][c][tap]` from `input[t + output_offset - (kernel - 1) * dilation + tap * dilation][c]`, zero outside the input, so an incremental step emits only the rows after `output_offset` retained ones."
 params = [
   { name = "input", kind = "in", elem = "f32", len = "input_length * input_channels" },
   { name = "columns", kind = "out", elem = "f32", len = "output_length * input_channels * kernel" },
@@ -497,10 +641,13 @@ params = [
   { name = "output_length", kind = "scalar", type = "usize" },
   { name = "kernel", kind = "scalar", type = "usize" },
   { name = "dilation", kind = "scalar", type = "usize" },
+  { name = "stream", kind = "stream" },
+  { name = "output_offset", kind = "scalar", type = "usize" },
 ]
 probes = [
-  { input_length = 5, input_channels = 96, output_length = 5, kernel = 7, dilation = 9 },
-  { input_length = 1, input_channels = 1, output_length = 3, kernel = 1, dilation = 1 },
+  { input_length = 5, input_channels = 96, output_length = 5, kernel = 7, dilation = 9, output_offset = 0 },
+  { input_length = 1, input_channels = 1, output_length = 3, kernel = 1, dilation = 1, output_offset = 0 },
+  { input_length = 9, input_channels = 4, output_length = 3, kernel = 7, dilation = 1, output_offset = 6 },
 ]
 
 [[launcher]]

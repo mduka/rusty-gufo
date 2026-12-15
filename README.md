@@ -135,14 +135,15 @@ kernel compacts memory.
 
 ## Build from source
 
-The build needs the Rust toolchain, a C/C++ toolchain for linking, FFmpeg's
-development files and ROCm 10.1.0 from AMD's package repository. On Ubuntu
-26.04, with [AMD's repository](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/)
+The build needs the Rust toolchain, a C/C++ toolchain for linking, the
+development files of FFmpeg and libopus, and ROCm 10.1.0 from AMD's package
+repository. On Ubuntu 26.04, with
+[AMD's repository](https://rocm.docs.amd.com/projects/install-on-linux/en/latest/)
 set up as the [Containerfile](Containerfile) does:
 
 ```sh
 sudo apt install build-essential pkg-config \
-  libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+  libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libopus-dev \
   amdrocm-base10.1 amdrocm-llvm10.1 amdrocm-runtime-dev10.1 \
   amdrocm-blas-dev10.1 amdrocm-hipblas-common-dev10.1 amdrocm-ccl-dev10.1 \
   amdrocm-blas10.1-gfx1151
@@ -166,7 +167,7 @@ Python package).
 ## Container
 
 The [Containerfile](Containerfile) builds `gufo` against ROCm 10.1 from AMD's
-package repository and ships it with that runtime and FFmpeg. The host needs
+package repository and ships it with that runtime, FFmpeg and libopus. The host needs
 only the `amdgpu` kernel driver. Models are mounted, not built in:
 
 ```sh

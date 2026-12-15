@@ -25,9 +25,12 @@ curl -sS http://127.0.0.1:8080/v1/audio/transcriptions \
   -F file=@speech.wav -F model=qwen3-asr-1.7b -F response_format=json
 ```
 
-Inputs: WAV, FLAC, MP3 and Ogg Vorbis files, up to eight channels and
-192 kHz; the server also takes WebM Vorbis. Opus, which Gufo 0.39.0 decodes
-through libopus, and M4A/AAC are refused. PCM16/24/32 and float32 WAV go
+Inputs: WAV, FLAC, MP3, Ogg (Vorbis or Opus), WebM (Vorbis or Opus, as
+browsers record), M4A/MP4 (AAC, ALAC or Opus; Signal and iPhone voice notes
+are M4A) and raw AAC (ADTS) files, up to eight channels and 192 kHz. M4A
+plays its edit list, so the encoder's priming and padding are dropped as
+FFmpeg drops them. HE-AAC files decode their AAC-LC core only, and AAC with
+more than two channels isn't supported. PCM16/24/32 and float32 WAV go
 through Gufo's strict WAV reader exactly as before the other formats were
 accepted; the other inputs through the shared audio decoder, mixed to mono
 while decoding. The frontend mixes to mono and uses windowed-sinc resampling

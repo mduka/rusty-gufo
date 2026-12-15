@@ -1,4 +1,4 @@
-// Records Gufo v0.34.0's core::DecodeAudio and core::Resample for the
+// Records Gufo v0.42.0's core::DecodeAudio and core::Resample for the
 // bit-exact comparison with gufo-audio-decode (tests/cpp_parity.rs): for every
 // input and every mode, the status, or the rate, channels, sample count and
 // the SHA-256 of the little-endian float32 samples. An input `a+b` is the
@@ -10,11 +10,13 @@
 // default AudioLimits of serve and Qwen3-TTS) and `pcm_wav_32` (max_pcm_bits
 // 32, 30 minutes: Qwen3-ASR).
 //
-// Build against the v0.34.0 release tree ($SRC, built as in
-// docs/development/PARITY.md), linking its compiled decoder:
+// Build against the v0.42.0 release tree ($SRC, built as in
+// docs/development/PARITY.md), compiling its decoder glue and linking its
+// compiled Rust decoder. The program makes no HIP call:
 //   B=$SRC/build/release
-//   g++ -std=c++20 -O2 -I$SRC cpp_audio_decode.cpp -o cpp_audio_decode \
-//     $B/libgufo_core.a $B/src/core/rust/cargo/relwithdebinfo/libgufo_rust.a \
+//   g++ -std=c++20 -O2 -I$SRC -I$SRC/include cpp_audio_decode.cpp \
+//     $SRC/src/formats/audio_decode/cpp/audio.cpp -o cpp_audio_decode \
+//     $B/src/platform/ffi/rust_bundle/cargo/relwithdebinfo/libgufo_rust.a \
 //     -lopus -lcrypto -lpthread -ldl
 //   cd ../fixtures
 //   ../reference/cpp_audio_decode <inputs> > audio_decode_cpp.json
@@ -32,7 +34,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/audio.hpp"
+#include "src/formats/audio_decode/cpp/audio.hpp"
 
 namespace {
 namespace core = gufo::core;
@@ -127,7 +129,7 @@ std::string Record(const std::string& input, const std::string& mode,
 
 int main(int argc, char** argv) {
   try {
-    std::cout << "{\n  \"source\": \"Gufo v0.34.0 core::DecodeAudio and "
+    std::cout << "{\n  \"source\": \"Gufo v0.42.0 core::DecodeAudio and "
                  "core::Resample, tests/reference/cpp_audio_decode.cpp\",\n"
                  "  \"cases\": [";
     const char* separator = "\n    ";

@@ -105,8 +105,8 @@ Raw base64, base64 audio data URLs and public HTTPS URLs are supported. Local
 files and private network destinations are refused. Audio data URL media types
 are `audio/wav`, `audio/x-wav`, `audio/mpeg`, `audio/mp3`, `audio/flac`, and
 `audio/ogg`. Supported formats are WAV (integer PCM, float, A-law, mu-law,
-IMA or Microsoft ADPCM), FLAC, MP3 (MPEG audio layers I to III), and Ogg
-Vorbis. Ogg Opus, which Gufo 0.34.0 decodes through libopus, is refused.
+IMA or Microsoft ADPCM), FLAC, MP3 (MPEG audio layers I to III), Ogg and
+WebM (Vorbis or Opus), M4A/MP4 (AAC, ALAC or Opus) and raw AAC (ADTS).
 Audio and images share the request's 20 MiB encoded-byte and 15-second read
 budgets. At most 32 clips are accepted, each at most 30 seconds, 8 channels,
 and 8–192 kHz; decoding also has a 15-second deadline. The HTTP body limit applies.
