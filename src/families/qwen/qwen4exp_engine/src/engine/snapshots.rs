@@ -377,10 +377,10 @@ impl Model {
     }
 
     /// [`restore`](Self::restore) into a session the continuation cache
-    /// reassigns: an MTP session keeps all its verification scratch and the
-    /// graphs that captured it, as upstream's component cache restores in
-    /// place (`ContinuationAdapter::BeginRestore`).
-    pub fn restore_reusing_mtp(
+    /// reassigns: a speculative session keeps all its verification scratch
+    /// and the graphs that captured it, as upstream's component cache
+    /// restores in place (`ContinuationAdapter::BeginRestore`).
+    pub fn restore_reusing_scratch(
         &mut self,
         s: &mut Session,
         snapshot: &SessionSnapshot,
@@ -392,7 +392,7 @@ impl Model {
         &mut self,
         s: &mut Session,
         snapshot: &SessionSnapshot,
-        reuse_mtp: bool,
+        reuse_scratch: bool,
     ) -> Result<(), String> {
         let at = snapshot.head.len();
         let total = snapshot.len();
@@ -402,7 +402,7 @@ impl Model {
                 &snapshot.head,
                 total,
                 at,
-                reuse_mtp,
+                reuse_scratch,
                 |executor, native, next| executor.restore_snapshot(native, bytes, next),
             ),
             Part::Borrowed(handle) => self.restore_with(
@@ -410,7 +410,7 @@ impl Model {
                 &snapshot.head,
                 total,
                 at,
-                reuse_mtp,
+                reuse_scratch,
                 |executor, native, next| executor.restore_borrowed(native, handle, next),
             ),
         }
@@ -438,8 +438,9 @@ impl Model {
     }
 
     /// [`restore_snapshot`](Self::restore_snapshot) into a session the
-    /// continuation cache reassigns, as [`restore_reusing_mtp`](Self::restore_reusing_mtp).
-    pub fn restore_snapshot_reusing_mtp(
+    /// continuation cache reassigns, as
+    /// [`restore_reusing_scratch`](Self::restore_reusing_scratch).
+    pub fn restore_snapshot_reusing_scratch(
         &mut self,
         s: &mut Session,
         payload: &[u8],
@@ -451,9 +452,9 @@ impl Model {
         &mut self,
         s: &mut Session,
         payload: &[u8],
-        reuse_mtp: bool,
+        reuse_scratch: bool,
     ) -> Result<(), String> {
-        self.restore_with(s, payload, payload.len(), 0, reuse_mtp, |executor, native, next| {
+        self.restore_with(s, payload, payload.len(), 0, reuse_scratch, |executor, native, next| {
             let at = payload.len() - executor_part_len(payload);
             executor.restore_snapshot(native, &payload[at..], next)
         })
@@ -463,14 +464,14 @@ impl Model {
     /// `total`-byte payload whose executor part starts at `at`, or at its
     /// computed offset when `at` is 0) and the executor part through
     /// `executor`, which keeps the rollback rows it is given (all of them
-    /// with `reuse_mtp`).
+    /// with `reuse_scratch`).
     pub(super) fn restore_with(
         &mut self,
         s: &mut Session,
         payload: &[u8],
         total: usize,
         at: usize,
-        reuse_mtp: bool,
+        reuse_scratch: bool,
         executor: impl FnOnce(
             &mut Executor,
             &mut state::Session,
@@ -546,7 +547,7 @@ impl Model {
             // scratch either eligible policy can use after the restore.
             next_drafts = next_drafts.max(restored_policy.choose(budget, token_count, 0, true));
         }
-        let next_drafts = (!reuse_mtp).then_some(next_drafts);
+        let next_drafts = (!reuse_scratch).then_some(next_drafts);
         let info = match executor(&mut self.executor, &mut s.native, next_drafts) {
             Ok(info) => info,
             Err(e) => {
@@ -561,6 +562,7 @@ impl Model {
         s.tokens = tokens;
         s.draft_vocab_stale = true;
         s.lookup.restore(lookup);
+        s.think_close = ThinkClose::default();
         s.logits = logits;
         s.anchor_hint = None;
         s.hidden_base = info.position - info.hidden_rows;

@@ -361,7 +361,7 @@ fn cache_restore(model: &mut Model, prompt: &[i32]) {
     decode(model, &mut source, 32);
     let warm = source.allocated_bytes();
     assert!(warm > empty, "decoding allocated no rollback rows");
-    model.restore_reusing_mtp(&mut source, &borrowed).unwrap();
+    model.restore_reusing_scratch(&mut source, &borrowed).unwrap();
     assert_eq!(source.allocated_bytes(), warm, "a cache restore discarded rollback rows");
     assert!(
         model.save_snapshot(&mut source).unwrap() == expected,
@@ -369,7 +369,7 @@ fn cache_restore(model: &mut Model, prompt: &[i32]) {
     );
     decode(model, &mut source, 32);
     let warm = source.allocated_bytes();
-    model.restore_snapshot_reusing_mtp(&mut source, &expected).unwrap();
+    model.restore_snapshot_reusing_scratch(&mut source, &expected).unwrap();
     assert_eq!(
         source.allocated_bytes(),
         warm,

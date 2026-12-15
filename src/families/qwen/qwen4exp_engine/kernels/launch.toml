@@ -967,7 +967,7 @@ probes = [
 name = "small_gemm"
 cpp = "SmallGemm"
 returns = "void"
-doc = "out[t][m] = sum_k W[m][k] x[t][k] over F32/BF16/F16 weights, same accumulation order at every batch width and alignment."
+doc = "out[t][m] = sum_k W[m][k] x[t][k] over F32/BF16/F16 weights, same accumulation order at every batch width and alignment (aligned F16 rows of m >= 512 and k a multiple of 2048 at 1-8 rows: the cooperative LDS kernel, Gufo #1937)."
 params = [
   { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["F32", "BF16", "F16"] },
   { name = "weight_type", kind = "format", of = "w" },
@@ -980,6 +980,8 @@ params = [
 requires = ["n_tokens >= 1"]
 probes = [
   { w = "F16", n_tokens = 3, m = 513, k = 2560 },
+  { w = "F16", n_tokens = 1, m = 512, k = 2048 },
+  { w = "F16", n_tokens = 8, m = 515, k = 4096 },
   { w = "BF16", n_tokens = 19, m = 7, k = 130 },
   { w = "F32", n_tokens = 8, m = 5, k = 3 },
 ]
@@ -1364,7 +1366,9 @@ params = [
   { name = "z_ready", kind = "event" },
 ]
 # The fused prefill route (row_split over 128-wide heads without rollback
-# rows) leaves the qn, kn and raw scratch untouched.
+# rows) leaves the qn, kn and raw scratch untouched; with `z_ready` and at
+# least 2,048 tokens it runs the recurrence into raw_rows before the wait
+# and gates those rows after it (Gufo #1928).
 requires = ["n_tokens >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
 probes = [
   { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
@@ -1431,7 +1435,9 @@ params = [
   { name = "z_ready", kind = "event" },
 ]
 # The fused prefill route (row_split over 128-wide heads without rollback
-# rows) leaves the qn, kn and raw scratch untouched.
+# rows) leaves the qn, kn and raw scratch untouched; with `z_ready` and at
+# least 2,048 tokens it runs the recurrence into raw_rows before the wait
+# and gates those rows after it (Gufo #1928).
 requires = ["n_tokens >= 1", "checkpoints <= 4", "checkpoint_tokens_0 <= n_tokens", "checkpoint_tokens_1 <= n_tokens", "checkpoint_tokens_2 <= n_tokens", "checkpoint_tokens_3 <= n_tokens", "kernel >= 1", "k_heads >= 1", "2 * v_heads <= k_heads * 128"]
 probes = [
   { checkpoint_tokens_0 = 0, checkpoint_tokens_1 = 0, checkpoint_tokens_2 = 0, checkpoint_tokens_3 = 0, checkpoints = 0, rest = 0, n_tokens = 3, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, kernel = 4, row_split = true, convolved = false, eps = 1e-6 },
@@ -2279,12 +2285,12 @@ probes = [
 name = "select_blocks"
 cpp = "SelectBlocks"
 returns = "void"
-doc = "Per query (position start_pos + first_token + t): scores every complete block below its tail with the four 128-wide indexer heads, keeps the `budget` highest and writes the visibility bitmap."
+doc = "Per query (position start_pos + first_token + t): scores every complete block below its tail with the four 128-wide indexer heads, keeps the `budget` highest and writes the visibility bitmap. Passes of more than eight rows score on the matrix cores and rescore the blocks near the threshold exactly, so every width selects what the F32 scorer of narrower passes selects (Gufo #1928); their key magnitudes take the 128 floats after the rows' scores (`kSelectScoreExtraFloats`)."
 params = [
   { name = "q", kind = "in", elem = "f32", len = "n_tokens * heads * dim" },
   { name = "blocks", kind = "in", elem = "f16", len = "(max_context / ratio) * dim" },
   { name = "mask", kind = "out", elem = "u32", len = "n_tokens * mask_words" },
-  { name = "scores", kind = "out", elem = "f32", len = "n_tokens * max_blocks" },
+  { name = "scores", kind = "out", elem = "f32", len = "n_tokens * max_blocks + 128" },
   { name = "n_tokens", kind = "scalar", type = "u32" },
   { name = "start_pos", kind = "indices", len = "1", below = "max_context - first_token - n_tokens + 1" },
   { name = "first_token", kind = "scalar", type = "u32" },
@@ -2304,6 +2310,8 @@ requires = ["ratio >= 1", "first_token + n_tokens <= max_context", "max_blocks >
 probes = [
   { n_tokens = 3, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 0, max_context = 40 },
   { n_tokens = 3, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 2, max_context = 40 },
+  { n_tokens = 9, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 0, max_context = 40 },
+  { n_tokens = 40, first_token = 0, heads = 4, dim = 128, ratio = 4, budget = 8, mask_words = 2, max_blocks = 64, live_blocks = 10, max_context = 256 },
 ]
 
 [[launcher]]
@@ -2837,11 +2845,11 @@ probes = [
 name = "mmq_moe_vec_pair"
 cpp = "MmqMoeVecPair"
 returns = "supported"
-doc = "mmq_moe_vec for two weight sets of one format over one quantized input."
+doc = "mmq_moe_vec for two weight sets of one format over one quantized input (Q6_K since Gufo #1822)."
 params = [
   { name = "weight_type", kind = "format", of = "w_a" },
-  { name = "w_a", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q5_1", "Q8_0"], tail = "4096" },
-  { name = "w_b", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q5_1", "Q8_0"], same_format = "w_a", tail = "4096" },
+  { name = "w_a", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q5_1", "Q6_K", "Q8_0"], tail = "4096" },
+  { name = "w_b", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q5_1", "Q6_K", "Q8_0"], same_format = "w_a", tail = "4096" },
   { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
   { name = "ids", kind = "indices", signed = true, padded = true, len = "n_tokens * n_used", below = "n_experts" },
   { name = "out_a", kind = "out", elem = "f32", len = "n_tokens * n_used * m" },
@@ -2855,17 +2863,20 @@ params = [
   { name = "scratch_bytes", kind = "scalar", type = "usize" },
 ]
 requires = ["scratch_bytes >= (n_tokens * ((k + 511) / 512 * 512) / 32 * 36 + 255) / 256 * 256"]
-probes = [{ w_a = "Q5_K", w_b = "Q5_K", m = 640, k = 2560, n_tokens = 12, n_experts = 4, n_used = 2, scratch_bytes = 4194304 }]
+probes = [
+  { w_a = "Q5_K", w_b = "Q5_K", m = 640, k = 2560, n_tokens = 12, n_experts = 4, n_used = 2, scratch_bytes = 4194304 },
+  { w_a = "Q6_K", w_b = "Q6_K", m = 512, k = 2048, n_tokens = 12, n_experts = 4, n_used = 2, scratch_bytes = 4194304 },
+]
 
 [[launcher]]
 name = "mmq_moe_gated_vec"
 cpp = "MmqMoeGatedVec"
 returns = "supported"
-doc = "Routed gate/up projection with SwiGLU, out[t][s] = silu(gate . x[t]) * (up . x[t]), for 1-8 tokens (Q4_K and Q5_K: up to 64 rows)."
+doc = "Routed gate/up projection with SwiGLU, out[t][s] = silu(gate . x[t]) * (up . x[t]), for 1-8 tokens (Q4_K and Q5_K: up to 64 rows; Q6_K since Gufo #1822)."
 params = [
   { name = "weight_type", kind = "format", of = "gate" },
-  { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q8_0"], tail = "4096" },
-  { name = "up", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q8_0"], same_format = "gate", tail = "4096" },
+  { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"], tail = "4096" },
+  { name = "up", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"], same_format = "gate", tail = "4096" },
   { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
   { name = "ids", kind = "indices", signed = true, padded = true, len = "n_tokens * n_used", below = "n_experts" },
   { name = "out", kind = "out", elem = "f32", len = "n_tokens * n_used * m" },
@@ -2887,6 +2898,8 @@ probes = [
   { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 12, n_experts = 12, n_used = 10, scratch_bytes = 58112 },
   { gate = "Q5_K", up = "Q5_K", m = 512, k = 2048, n_tokens = 32, n_experts = 64, n_used = 8, scratch_bytes = 4194304 },
   { gate = "Q8_0", up = "Q8_0", m = 640, k = 2560, n_tokens = 5, n_experts = 3, n_used = 2, scratch_bytes = 4194304 },
+  { gate = "Q6_K", up = "Q6_K", m = 512, k = 2048, n_tokens = 1, n_experts = 4, n_used = 2, scratch_bytes = 4194304 },
+  { gate = "Q6_K", up = "Q6_K", m = 640, k = 2560, n_tokens = 8, n_experts = 12, n_used = 8, scratch_bytes = 4194304 },
 ]
 
 [[launcher]]
@@ -2896,8 +2909,8 @@ returns = "supported"
 doc = "`mmq_moe_gated_vec` over the Q8_1 rows of x (`mmq_quantize_q8_1`), bit for bit."
 params = [
   { name = "weight_type", kind = "format", of = "gate" },
-  { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q8_0"], tail = "4096" },
-  { name = "up", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q8_0"], same_format = "gate", tail = "4096" },
+  { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"], tail = "4096" },
+  { name = "up", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"], same_format = "gate", tail = "4096" },
   { name = "rows_q8", kind = "in", elem = "bytes", len = "n_tokens * ((k + 511) / 512 * 512) / 32 * 36" },
   { name = "ids", kind = "indices", signed = true, padded = true, len = "n_tokens * n_used", below = "n_experts" },
   { name = "out", kind = "out", elem = "f32", len = "n_tokens * n_used * m" },
@@ -2917,6 +2930,8 @@ probes = [
   { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 12, n_experts = 12, n_used = 10, scratch_bytes = 23552 },
   { gate = "Q5_K", up = "Q5_K", m = 512, k = 2048, n_tokens = 32, n_experts = 64, n_used = 8, scratch_bytes = 4194304 },
   { gate = "Q8_0", up = "Q8_0", m = 640, k = 2560, n_tokens = 5, n_experts = 3, n_used = 2, scratch_bytes = 4194304 },
+  { gate = "Q6_K", up = "Q6_K", m = 512, k = 2048, n_tokens = 1, n_experts = 4, n_used = 2, scratch_bytes = 4194304 },
+  { gate = "Q6_K", up = "Q6_K", m = 640, k = 2560, n_tokens = 8, n_experts = 12, n_used = 8, scratch_bytes = 4194304 },
 ]
 
 [[launcher]]
@@ -2926,8 +2941,8 @@ returns = "supported"
 doc = "One token's routed gate/up with SwiGLU, gate_out[s] = silu(gate . x) * (up . x) as `mmq_q8_moe_gated_vec` over the Q8_1 row of x, and the down projection over those rows, down_out[s] = down[ids[s]] . gate_out[s] as `mmq_moe_vec`, in two launches: the gated one quantizes the down input in expert order (Gufo #1712). The counters (n_used * m / 32 words) start zero and are left zero."
 params = [
   { name = "gate_type", kind = "format", of = "gate" },
-  { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q8_0"], tail = "4096" },
-  { name = "up", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q8_0"], same_format = "gate", tail = "4096" },
+  { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"], tail = "4096" },
+  { name = "up", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"], same_format = "gate", tail = "4096" },
   { name = "row_q8", kind = "in", elem = "bytes", len = "((k + 511) / 512 * 512) / 32 * 36" },
   { name = "ids", kind = "indices", signed = true, padded = true, len = "n_used", below = "n_experts" },
   { name = "gate_out", kind = "out", elem = "f32", len = "n_used * m" },
@@ -2951,6 +2966,7 @@ probes = [
   { gate = "Q4_K", up = "Q4_K", down = "Q6_K", m = 512, k = 2048, n_experts = 16, n_used = 8, counters = 0, scratch_bytes = 65536 },
   { gate = "Q5_K", up = "Q5_K", down = "Q5_1", m = 512, k = 2560, n_experts = 12, n_used = 10, counters = 0, scratch_bytes = 65536 },
   { gate = "Q8_0", up = "Q8_0", down = "Q8_0", m = 512, k = 640, n_experts = 3, n_used = 2, counters = 0, scratch_bytes = 4096 },
+  { gate = "Q6_K", up = "Q6_K", down = "Q6_K", m = 512, k = 2048, n_experts = 16, n_used = 8, counters = 0, scratch_bytes = 65536 },
 ]
 
 [[launcher]]
@@ -3444,7 +3460,7 @@ probes = [
 name = "d2_gemv_k"
 cpp = "D2GemvK"
 returns = "supported"
-doc = "d2::GemvK (with row_invariant every row rounds as in a launch of at most eight rows): y[i][r][j] = w[i] row j . x[r] for n (1 to 12) matrices [m[i]][k] (m[i] multiples of 16, k of 256) of one K-quant ggml type w_type (10 Q2_K tiled, 12 Q4_K, 14 Q6_K) and nrows (1 to 64) binary16 rows x [nrows][k], quantizing x into qa, qs, xs (and xs16, which Q2_K needs) first."
+doc = "d2::GemvK (with row_invariant every row rounds as in a launch of at most eight rows): y[i][r][j] = w[i] row j . x[r] for n (1 to 12) matrices [m[i]][k] (m[i] multiples of 16, k of 256) of one K-quant ggml type w_type (10 Q2_K tiled, 12 Q4_K, 14 Q6_K) and nrows (1 to 64; Q4_K and Q6_K with row_invariant up to 512, in groups of 64 along the grid) binary16 rows x [nrows][k], quantizing x into qa, qs, xs (and xs16, which Q2_K needs) first. Unsupported past 64 rows otherwise."
 params = [
   { name = "w_type", kind = "scalar", type = "u32" },
   { name = "n", kind = "scalar", type = "u32" },
@@ -3460,20 +3476,22 @@ params = [
   { name = "xs16", kind = "out", elem = "f32", optional = true, len = "(nrows + 15) / 16 * (k / 32) * 32" },
   { name = "row_invariant", kind = "scalar", type = "bool" },
 ]
-requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 64", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
+requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 512", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
 probes = [
   { w_type = 12, n = 2, m = [640, 208], k = 2560, nrows = 40, row_invariant = false },
   { w_type = 10, n = 1, m = 256, k = 2560, nrows = 8, with = ["xs16"], row_invariant = false },
   { w_type = 10, n = 2, m = [16, 48], k = 2560, nrows = 20, with = ["xs16"], row_invariant = false },
   { w_type = 14, n = 3, m = [16, 32, 2560], k = 7680, nrows = 64, row_invariant = false },
   { w_type = 12, n = 12, m = 16, k = 256, nrows = 1, row_invariant = false },
+  { w_type = 12, n = 2, m = [2560, 512], k = 12800, nrows = 512, row_invariant = true },
+  { w_type = 14, n = 2, m = [512, 2560], k = 7680, nrows = 100, row_invariant = true },
 ]
 
 [[launcher]]
 name = "d2_gemv_k_quantized"
 cpp = "D2GemvKQuantized"
 returns = "supported"
-doc = "d2_gemv_k of an input already in qa, qs, xs (and xs16 for Q2_K): a d2_gemv_k of the same input just before, or a producer's int8 copy."
+doc = "d2_gemv_k of an input already in qa, qs, xs (and xs16 for Q2_K): a d2_gemv_k of the same input just before, or a producer's int8 copy; the same rows."
 params = [
   { name = "w_type", kind = "scalar", type = "u32" },
   { name = "n", kind = "scalar", type = "u32" },
@@ -3488,11 +3506,12 @@ params = [
   { name = "xs16", kind = "in", elem = "f32", optional = true, len = "(nrows + 15) / 16 * (k / 32) * 32" },
   { name = "row_invariant", kind = "scalar", type = "bool" },
 ]
-requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 64", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
+requires = ["w_type >= 10", "w_type <= 14", "w_type % 2 == 0", "n >= 1", "n <= 12", "nrows >= 1", "nrows <= 512", "k >= 256", "k % 256 == 0", "m >= 16", "m % 16 == 0"]
 probes = [
   { w_type = 12, n = 10, m = 1024, k = 2560, nrows = 8, row_invariant = false },
   { w_type = 10, n = 1, m = 256, k = 2560, nrows = 5, with = ["xs16"], row_invariant = false },
   { w_type = 14, n = 1, m = 2560, k = 7680, nrows = 33, row_invariant = false },
+  { w_type = 12, n = 2, m = [512, 512], k = 2560, nrows = 300, row_invariant = true },
 ]
 
 [[launcher]]

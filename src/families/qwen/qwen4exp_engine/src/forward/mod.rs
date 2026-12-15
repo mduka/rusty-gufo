@@ -36,6 +36,7 @@ mod moe;
 mod ple;
 
 pub(crate) use attention::*;
+pub(crate) use hyper::MixInput;
 pub(crate) use linear::GdnPending;
 pub(crate) use ple::*;
 

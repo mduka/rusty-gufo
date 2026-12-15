@@ -176,7 +176,24 @@ impl Model {
         // RNG sequence. A request's first speculative step copies nothing.
         pending.lookup_cap = if s.lookup.step(base as usize) { cap } else { 0 };
         if pending.lookup_cap != 0 {
-            s.lookup.extend(&s.tokens, sampled);
+            if sampled {
+                // Sampled requests index their starting prompt. Once the
+                // request closed its reasoning, that span is immutable as
+                // well and often holds code, JSON or text the answer repeats:
+                // it is indexed up to its `</think>`, the live answer still
+                // left out (Gufo #1814).
+                let request_start = s.lookup.save().request_start;
+                let request_start =
+                    (request_start != lookup::NO_STATE).then_some(request_start as usize);
+                let end = s.think_close.source_end(&s.tokens, request_start, self.think_end);
+                if request_start.is_some_and(|start| end > start) {
+                    s.lookup.extend(&s.tokens[..end], false);
+                } else {
+                    s.lookup.extend(&s.tokens, true);
+                }
+            } else {
+                s.lookup.extend(&s.tokens, false);
+            }
         }
         // Copies can supply the whole chain without the neural head. A
         // sampled copy may only after an accepted copy established its source
@@ -397,6 +414,11 @@ impl Model {
         };
         if !pending.speculative {
             s.draft_length.observe_ar_token();
+            // A DFlash2 cycle that verified none of its drafts (Gufo #1836).
+            if pending.d2_proposed {
+                let rate = if pending.sampled { &mut s.d2_rate_sampled } else { &mut s.d2_rate };
+                rate.observe(1, 0, pending.base);
+            }
             self.d2_commit(s, false, pending.base as usize, 1, pending.batch_offset)?;
             s.hidden_base = pending.base;
             s.tokens.push(anchor);

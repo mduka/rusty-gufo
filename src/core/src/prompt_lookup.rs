@@ -676,6 +676,52 @@ mod tests {
         );
     }
 
+    /// Once a sampled thinking request closed its reasoning, indexing the
+    /// history up to its `</think>` lets the answer copy drafted code or
+    /// text from the reasoning, while `</think>` and the live answer stay
+    /// out, and a restored state indexes the same span
+    /// (`CheckClosedReasoningSources`, Gufo #1814).
+    #[test]
+    fn a_sampled_answer_copies_from_closed_reasoning() {
+        const THINK_END: i32 = 99_999;
+        // A prompt ending with <think>.
+        let mut committed = range(1000, 32);
+        let request_start = committed.len();
+        let mut sampled = PromptLookup::default();
+        assert!(!sampled.step(request_start), "first step copied");
+        // Drafted code inside the reasoning: still open, so the sampled
+        // lookup indexes the prompt only.
+        let draft_code = range(6000, 48);
+        committed.extend(&draft_code);
+        sampled.extend(&committed, true);
+        assert_eq!(sampled.indexed_tokens(), request_start, "open reasoning leaked");
+        // The reasoning closes; the answer starts repeating the code.
+        let think_close = committed.len();
+        committed.push(THINK_END);
+        committed.extend(&draft_code[..23]);
+        let tail = [6023];
+        sampled.extend(&committed[..think_close], false);
+        assert_eq!(sampled.indexed_tokens(), think_close, "closed reasoning not indexed");
+        let found = sampled.find(&committed, &tail, SAMPLED_MIN_MATCH, false);
+        assert_eq!((found.length, found.start), (24, request_start + 24));
+        assert_eq!(committed[found.start], 6024);
+        // The copy stops strictly before </think>.
+        assert_eq!(sampled.indexed_tokens() - found.start, 24);
+        assert_eq!(committed[sampled.indexed_tokens()], THINK_END);
+        // Text generated only after </think> stays unindexed.
+        let live = range(8000, 32);
+        committed.extend(&live);
+        committed.extend(&live[..23]);
+        sampled.extend(&committed[..think_close], false);
+        assert_eq!(sampled.indexed_tokens(), think_close);
+        assert_eq!(sampled.find(&committed, &[8023], SAMPLED_MIN_MATCH, false).length, 0);
+        // A snapshot restored mid-answer indexes the same span again.
+        let mut restored = PromptLookup::default();
+        restored.restore(sampled.save());
+        restored.extend(&committed[..think_close], false);
+        assert_eq!(restored.indexed_tokens(), think_close);
+    }
+
     /// Incremental indexing equals a full build; a shorter or rewritten
     /// history restarts the index (`CheckIncremental`, `CheckRewrite`).
     #[test]

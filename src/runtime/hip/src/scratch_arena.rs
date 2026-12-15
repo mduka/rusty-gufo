@@ -1,11 +1,12 @@
-//! The HIP calls of Gufo's `src/core/hip/scratch_arena.cpp` (#1265) behind
-//! [`gufo_mem::ScratchBackend`]: pass scratch at fixed device addresses
-//! whose wide rows take memory only while a wide pass runs. The policy
-//! (which pages are resident, when transient pages map, the remap barrier,
-//! holds) is gufo-mem's [`gufo_mem::ScratchArena`]; this module reserves the
-//! addresses, maps runs of pages (one `hipMemCreate` allocation per run,
-//! with the state pool's page properties), unmaps them, and hands out
-//! device buffers over carved pieces ([`take`]).
+//! The HIP calls of Gufo's `src/core/hip/scratch_arena.cpp` (#1265, #1928)
+//! behind [`gufo_mem::ScratchBackend`]: pass scratch at fixed device
+//! addresses whose wide rows take memory only while a wide pass runs. The
+//! policy (which pages are resident, when transient pages map, the remap
+//! barrier, sets, holds) is gufo-mem's [`gufo_mem::ScratchArena`]; this
+//! module reserves the addresses, maps runs of pages (one `hipMemCreate`
+//! allocation per run, with the state pool's page properties), unmaps them
+//! and frees their allocations on a thread of its own, and hands out device
+//! buffers over carved pieces ([`take`]).
 //!
 //! A carved buffer spans its widest size, but only mapped pages have
 //! memory: a kernel or copy that reaches a page while it is not mapped
@@ -19,7 +20,8 @@
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::thread::{self, JoinHandle};
 
 use gufo_mem::{PAGE_BYTES, ScratchBackend};
 
@@ -41,6 +43,9 @@ pub struct ScratchSpace {
     base: NonNull<c_void>,
     pages: usize,
     state: Mutex<SpaceState>,
+    /// Frees the allocations of the last [`ScratchBackend::unmap_runs`]
+    /// (`releaser_`); [`ScratchBackend::finish_release`] waits for it.
+    releaser: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[derive(Debug)]
@@ -62,6 +67,19 @@ unsafe impl Sync for ScratchSpace {}
 impl ScratchSpace {
     fn state(&self) -> MutexGuard<'_, SpaceState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the releaser (`FinishRelease`). Not on a thread that
+    /// captures: the releaser waits for every capture to end. Its callers
+    /// hold neither the deferred queue's gate nor the arena's lock.
+    fn finish_release(&self) {
+        if deferred::capturing_here() {
+            return;
+        }
+        let releaser = self.releaser.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(releaser) = releaser {
+            let _ = releaser.join();
+        }
     }
 
     fn page_address(&self, index: usize) -> *mut c_void {
@@ -107,25 +125,44 @@ unsafe impl Send for ScratchRun {}
 #[derive(Debug, Default)]
 pub struct HipScratchBackend;
 
-/// Unmaps and releases `run`, which `space` maps, and clears its pages; a
-/// failed unmap keeps the pages mapped for good (and so the memory). The
-/// caller has ensured that no device work in flight uses the run and that
-/// no capture runs (the deferred queue's gate).
-fn unmap_run(space: &ScratchSpace, state: &mut SpaceState, run: ScratchRun) {
+/// An allocation of a run that is mapped nowhere any more.
+struct Unmapped(NonNull<c_void>);
+
+// SAFETY: an opaque driver id that any thread may release, once.
+unsafe impl Send for Unmapped {}
+
+impl Unmapped {
+    /// Frees the allocation; with no capture running (the deferred
+    /// queue's gate).
+    fn release(self) {
+        // SAFETY: the handle came from hipMemCreate, is mapped nowhere now
+        // and is released once, here.
+        unsafe {
+            let _ = sys::hipMemRelease(self.0.as_ptr());
+        }
+    }
+}
+
+/// Unmaps `run`, which `space` maps, and clears its pages; its allocation,
+/// to free. A failed unmap keeps the pages mapped for good (and so the
+/// memory). The caller has ensured that no device work in flight uses the
+/// run and that no capture runs (the deferred queue's gate).
+fn unmap_only(space: &ScratchSpace, state: &mut SpaceState, run: ScratchRun) -> Option<Unmapped> {
     let bytes = run.pages * PAGE_BYTES;
     // SAFETY: the run lies inside the space and is mapped there (checked by
     // the caller); nothing on the device uses it (the caller synchronised
     // the device with no capture running).
     let status = unsafe { sys::hipMemUnmap(space.page_address(run.first), bytes) };
-    if check(status, "hipMemUnmap").is_err() {
-        return;
-    }
-    // SAFETY: the handle came from hipMemCreate, is mapped nowhere now and
-    // is released once, here.
-    unsafe {
-        let _ = sys::hipMemRelease(run.handle.as_ptr());
-    }
+    check(status, "hipMemUnmap").ok()?;
     state.mapped[run.first..run.first + run.pages].fill(false);
+    Some(Unmapped(run.handle))
+}
+
+/// [`unmap_only`], then frees the allocation here.
+fn unmap_run(space: &ScratchSpace, state: &mut SpaceState, run: ScratchRun) {
+    if let Some(unmapped) = unmap_only(space, state, run) {
+        unmapped.release();
+    }
 }
 
 /// Whether `run` is one of `space`'s, with every page mapped.
@@ -154,6 +191,7 @@ impl ScratchBackend for HipScratchBackend {
             base: NonNull::new(base)?,
             pages,
             state: Mutex::new(SpaceState { mapped: vec![false; pages], carved: 0 }),
+            releaser: Mutex::new(None),
         })
     }
 
@@ -215,7 +253,7 @@ impl ScratchBackend for HipScratchBackend {
         }
         // Unmapping waits for the device and may synchronise it: never on a
         // thread that captures, nor beside a capture on another one.
-        let Ok(_exclusive) = deferred::exclusive("scratch page release") else {
+        let Ok(exclusive) = deferred::exclusive("scratch page release") else {
             return Err(runs);
         };
         // Every pass that read or wrote the runs has finished before they go.
@@ -224,18 +262,63 @@ impl ScratchBackend for HipScratchBackend {
         if check(synchronized, "hipDeviceSynchronize").is_err() {
             return Err(runs);
         }
-        let mut state = range.state();
-        for run in runs {
-            // A run of another space, or not mapped here, is not unmapped:
-            // its memory stays where it is.
-            if mapped_in(range, &state, &run) {
-                unmap_run(range, &mut state, run);
+        let mut unmapped = Vec::with_capacity(runs.len());
+        {
+            let mut state = range.state();
+            for run in runs {
+                // A run of another space, or not mapped here, is not
+                // unmapped: its memory stays where it is.
+                if mapped_in(range, &state, &run) {
+                    unmapped.extend(unmap_only(range, &mut state, run));
+                }
             }
         }
+        if unmapped.is_empty() {
+            return Ok(());
+        }
+        // The driver frees the allocations on a thread of their own (Gufo
+        // measured about 7 ms for a 4.6 GiB wide set), which launches need
+        // not wait for. Unlike Gufo's, it frees them with no capture running,
+        // as every other free that may synchronise the device, and after the
+        // last release's thread, so waiting for it waits for both.
+        let previous = range.releaser.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let (tx, rx) = mpsc::channel::<Vec<Unmapped>>();
+        let releaser = thread::Builder::new().name("scratch-release".into()).spawn(move || {
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+            let Ok(unmapped) = rx.recv() else {
+                return;
+            };
+            // Refused only on a capturing thread, which this is not.
+            let _exclusive = deferred::exclusive("scratch page free");
+            unmapped.into_iter().for_each(Unmapped::release);
+        });
+        let Ok(releaser) = releaser else {
+            // No thread: free them here.
+            unmapped.into_iter().for_each(Unmapped::release);
+            return Ok(());
+        };
+        drop(exclusive);
+        if let Err(mpsc::SendError(unmapped)) = tx.send(unmapped) {
+            // The thread ended without them: free them here, with no capture
+            // running.
+            if let Ok(_exclusive) = deferred::exclusive("scratch page free") {
+                unmapped.into_iter().for_each(Unmapped::release);
+            }
+        }
+        *range.releaser.lock().unwrap_or_else(PoisonError::into_inner) = Some(releaser);
         Ok(())
     }
 
+    fn finish_release(&self, range: &ScratchSpace) {
+        range.finish_release();
+    }
+
     fn release(&self, range: ScratchSpace, runs: Vec<ScratchRun>) {
+        // A release still running ends on its own thread, which holds only
+        // its allocations: the arena may end under the deferred queue's
+        // gate, which that thread waits for, so nothing waits for it here.
         // After the device's work and outside any capture: the queue runs
         // releases after a device synchronisation with its gate held.
         deferred::defer(Deferred::Release(Box::new(move || {

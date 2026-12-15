@@ -47,7 +47,7 @@ impl Pass<'_> {
         let mut prepared = false;
         if let Some(qkv) = &a.qkv {
             let fused_projection = !projections_ready
-                && self.ctx.wide_prefill(n)
+                && self.ctx.wide_projections(n)
                 && n <= self.ctx.max_batch
                 && self.ctx.dense_f16_route(qkv, n)
                 && qkv.rows == (2 * heads + 4) * 256
@@ -407,7 +407,8 @@ impl Pass<'_> {
             let max_blocks = blocks.div_ceil(32) * 32;
             // Query rows are independent: a power-of-two chunk wasted up to
             // half the scratch and doubled the launches above 160K.
-            let fit = (self.s.scores.len() / max_blocks as usize).max(1) as u32;
+            let rows = self.s.scores.len() - k::SELECT_SCORE_EXTRA_FLOATS;
+            let fit = (rows / max_blocks as usize).max(1) as u32;
             let chunk = SELECT_CHUNK.min(fit);
             // Catch-up needs only the final tile's queries; cover its masks
             // even where the dense/sparse boundary shifts the four-query
@@ -453,7 +454,20 @@ impl Pass<'_> {
                 .fill_bytes(self.s.phase.slice_mut(self.s.ctx.at(r * w.q)).range(0..ctx_len), 0)?;
         }
         let checkpoints: Vec<u32> = self.checkpoints.iter().map(|c| c.tokens).collect();
-        if checkpoints.first().is_some_and(|&first| first < n) {
+        // One launch groups the sparse queries in fours from the first one
+        // past the dense rows; a checkpoint there or a multiple of four
+        // after it (or among the dense rows) keeps that grouping in a pass
+        // ending at it, so the segments below are not needed (Gufo #1829).
+        let sparse_first = if control.sparse && control.start_pos < c.indexer_top_k {
+            n.min(c.indexer_top_k - control.start_pos)
+        } else {
+            0
+        };
+        let aligned = checkpoints
+            .iter()
+            .all(|&t| t >= n || t <= sparse_first || (t - sparse_first).is_multiple_of(4));
+        let checkpointed = checkpoints.first().is_some_and(|&first| first < n);
+        if checkpointed && !(aligned && self.ctx.matrix_rows(n)) {
             // Sparse tiles compact the union of their queries' selected
             // keys: the rows before each checkpoint keep the query grouping
             // of a pass ending there.
@@ -475,8 +489,11 @@ impl Pass<'_> {
             );
         }
         // Wide batches run the fused WMMA kernel (never in a graph: the key
-        // extent is a host value), the per-token kernel the rest.
-        if self.ctx.matrix_rows(n) && self.attend(cache, control, 0, n, last_only)? {
+        // extent is a host value), the per-token kernel the rest. Checkpoint
+        // rows need their attention too.
+        if self.ctx.matrix_rows(n)
+            && self.attend(cache, control, 0, n, last_only && !checkpointed)?
+        {
             if !project_output {
                 return Ok(());
             }

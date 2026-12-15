@@ -33,11 +33,14 @@ pub const BINS: usize = 14;
 /// session's one-row step is an ordinary decode; each further row adds the
 /// experts it routes to (fewer new ones as the union fills). Priors
 /// measured with every draft verified (8 chat prompts x 400 tokens and 4
-/// three-turn conversations, greedy; the same prompts at the default
-/// sampling, seeds 100..400 and block verification, 3,363 cycles, smoothed
-/// to rise with the bin). Sampled positions are binned by their top
-/// candidate's probability; at the default top-p most of them are a single
-/// candidate (the last bin, 96% kept).
+/// three-turn conversations, greedy, smoothed to rise with the bin). The
+/// sampled prior is measured at the default sampling (2026-12-09, Gufo
+/// #1833): 12 other prompts, 512 tokens thinking on and 384 off, every
+/// draft verified (8,563 observed drafts, the kept ones and the first
+/// rejected), pooled where a later bin fell below an earlier one. Sampled
+/// positions are binned by their top candidate's probability; at the default
+/// top-p most of them are a single candidate (the last bin, 88% kept; the
+/// former prior's 0.96 verified too far).
 pub const FLASH_NEXT_DFLASH2_POLICY: Dflash2PolicyTable = Dflash2PolicyTable {
     one: [0.0, 31.6, 37.0, 41.7, 45.9, 50.0, 53.5, 58.3, 63.0],
     base: [0.0, 31.6, 46.8, 53.4, 65.0, 76.7, 85.6, 94.5, 95.5],
@@ -48,7 +51,7 @@ pub const FLASH_NEXT_DFLASH2_POLICY: Dflash2PolicyTable = Dflash2PolicyTable {
         0.10, 0.34, 0.19, 0.30, 0.39, 0.50, 0.54, 0.62, 0.71, 0.85, 0.89, 0.93, 0.96, 0.99,
     ],
     sampled_prior: [
-        0.26, 0.26, 0.38, 0.43, 0.47, 0.49, 0.55, 0.60, 0.64, 0.68, 0.69, 0.70, 0.80, 0.96,
+        0.33, 0.33, 0.36, 0.41, 0.42, 0.47, 0.51, 0.55, 0.57, 0.69, 0.69, 0.69, 0.78, 0.88,
     ],
     long_run_rate: false,
 };
@@ -656,6 +659,23 @@ mod tests {
         }
         let want = 4.0 / (costs.draft(1) + costs.verify(4, 0, 1));
         assert!((rate.rate() - want).abs() < 1e-3 * want);
+        // Observing w = 0 cycles (one token emitted, no draft verified) pulls
+        // the long-run rate down toward the AR cycle rate instead of keeping
+        // the survivorship-biased w >= 1 rate (Gufo #1836).
+        let r_ar = 1.0 / (costs.draft(1) + costs.verify(1, 0, 1));
+        let mut ar_rate = Rate::new(costs);
+        for _ in 0..400 {
+            ar_rate.observe(1, 0, 0);
+        }
+        assert!((ar_rate.rate() - r_ar).abs() < 1e-3 * r_ar);
+        let mut mixed_rate = Rate::new(costs);
+        for _ in 0..400 {
+            mixed_rate.observe(4, 3, 0);
+            mixed_rate.observe(1, 0, 0);
+        }
+        let want_mixed = (r_ar + 0.95 * want) / 1.95;
+        assert!((mixed_rate.rate() - want_mixed).abs() < 1e-3 * want_mixed);
+        assert!(mixed_rate.rate() < want);
         static BY_RATE: Dflash2PolicyTable =
             Dflash2PolicyTable { long_run_rate: true, ..FLASH_NEXT_DFLASH2_POLICY };
         let rate_costs = Costs::new(&BY_RATE);

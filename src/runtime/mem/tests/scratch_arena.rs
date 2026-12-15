@@ -3,8 +3,8 @@
 //! backend: resident runs stay mapped while transient ones come and go,
 //! carving stops at the reservation and while transient pages are mapped,
 //! a remapped address settles the remap barrier first, a failed map leaves
-//! only the resident pages, holds keep the pages, and the arena's end hands
-//! every run back. Whether the device then reaches the pages is gufo-hip's
+//! only the resident pages, holds keep the pages, sets map apart, and the
+//! arena's end hands every run back. Whether the device then reaches the pages is gufo-hip's
 //! GPU test (`src/runtime/hip/tests/scratch_arena.rs`).
 
 #![allow(clippy::unwrap_used)]
@@ -38,6 +38,8 @@ struct Fake {
     /// Map calls left before `map_run` fails.
     map_budget: Mutex<Option<usize>>,
     refuse_unmap: AtomicBool,
+    /// `finish_release` calls.
+    finished: AtomicUsize,
     released: Mutex<Option<(usize, usize)>>,
 }
 
@@ -88,6 +90,10 @@ impl ScratchBackend for Fake {
             self.unmaps.fetch_add(1, Ordering::SeqCst);
         }
         Ok(())
+    }
+
+    fn finish_release(&self, _range: &usize) {
+        self.finished.fetch_add(1, Ordering::SeqCst);
     }
 
     fn release(&self, range: usize, runs: Vec<FakeRun>) {
@@ -280,6 +286,58 @@ fn holds_keep_the_transient_pages() {
     fake.refuse_unmap.store(false, Ordering::SeqCst);
     assert!(arena.release_transient());
     assert_eq!(fake.mapped_pages(), 0);
+}
+
+/// Sets (`StartSet`, Gufo #1928's additions to `scratch_arena_test.cpp`):
+/// buffers carved after a start map apart from the earlier sets', one set
+/// at a time, and a map waits for what the last release let go of.
+#[test]
+fn sets_map_apart_from_each_other() {
+    let _serial = serial();
+    let (fake, arena) = arena(64);
+    // Set 0: 3 pages with one resident, and 10 pages.
+    arena.take(3 * PAGE_BYTES, PAGE_BYTES).unwrap();
+    arena.take(10 * PAGE_BYTES, 0).unwrap();
+    assert_eq!(arena.start_set(), 1);
+    // An empty set is reused.
+    assert_eq!(arena.start_set(), 1);
+    assert_eq!(arena.take(4 * PAGE_BYTES, 0).unwrap(), BASE + 13 * PAGE_BYTES);
+    assert_eq!(arena.start_set(), 2);
+    assert_eq!(arena.take(6 * PAGE_BYTES, 0).unwrap(), BASE + 17 * PAGE_BYTES);
+    assert_eq!(arena.set_transient_bytes(0), 12 * PAGE_BYTES);
+    assert_eq!(arena.set_transient_bytes(1), 4 * PAGE_BYTES);
+    assert_eq!(arena.set_transient_bytes(2), 6 * PAGE_BYTES);
+    assert_eq!(arena.set_transient_bytes(3), 0);
+    assert_eq!(arena.transient_bytes(), 12 * PAGE_BYTES);
+    assert_eq!(arena.mapped_set(), None);
+    let mapped = |pages: std::ops::Range<usize>| fake.mapped.lock().unwrap()[pages].to_vec();
+    for _ in 0..2 {
+        let finished = fake.finished.load(Ordering::SeqCst);
+        arena.map_transient_set(1).unwrap();
+        assert_eq!(fake.finished.load(Ordering::SeqCst), finished + 1);
+        assert_eq!(arena.mapped_set(), Some(1));
+        assert_eq!(fake.mapped_pages(), 1 + 4);
+        assert_eq!(mapped(13..17), [true; 4]);
+        // Another set is mapped: nothing changes.
+        assert_eq!(arena.map_transient_set(2), Err(ScratchError::OtherSet));
+        assert_eq!(arena.mapped_set(), Some(1));
+        arena.map_transient_set(1).unwrap();
+        assert!(arena.release_transient());
+        assert_eq!(arena.mapped_set(), None);
+        arena.map_transient_set(2).unwrap();
+        assert_eq!(fake.mapped_pages(), 1 + 6);
+        assert_eq!(mapped(17..23), [true; 6]);
+        assert!(arena.hold().is_some());
+        assert!(arena.release_transient());
+        assert_eq!(fake.mapped_pages(), 1);
+    }
+    assert_eq!(arena.map_transient_set(3), Err(ScratchError::OtherSet));
+    // Set 0 alone, without the later sets' pages.
+    arena.map_transient().unwrap();
+    assert_eq!(arena.mapped_set(), Some(0));
+    assert_eq!(fake.mapped_pages(), 13);
+    assert_eq!(mapped(13..23), [false; 10]);
+    assert!(arena.release_transient());
 }
 
 #[test]

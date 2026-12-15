@@ -92,7 +92,7 @@ from load, which this engine does not reserve.
 - **Settled snapshots:** after 10 generated tokens a request's frozen
   snapshot state moves into pageable huge-page host memory on a thread, in
   16 MiB pieces (`SETTLE_AFTER_TOKENS` in `src/runner.rs`), and a serving
-  restore keeps the MTP rollback rows and graphs (`restore_reusing_mtp`).
+  restore keeps the MTP rollback rows and graphs (`restore_reusing_scratch`).
 - **Decode weight prefetch** (Gufo's #1433 and #1453; exact, the reads only
   warm the 32 MiB MALL): in decode passes of one to eight rows a read-only
   stream beside the pass reads the first 12 MiB of each layer's output

@@ -1,15 +1,18 @@
 //! Pass scratch at fixed addresses whose pages past a resident width take
 //! memory only while a wider pass needs them (Gufo's
-//! `src/core/hip/scratch_arena.{hpp,cpp}`, #1265 with #1308's remap
-//! barrier), without HIP: the device calls are a [`ScratchBackend`], which
-//! gufo-hip implements.
+//! `src/core/hip/scratch_arena.{hpp,cpp}`, #1265 with #1308's remap barrier
+//! and #1928's sets), without HIP: the device calls are a
+//! [`ScratchBackend`], which gufo-hip implements.
 //!
 //! Buffers are carved at their widest size, so kernel arguments and captured
 //! graphs never change. Resident ranges (what narrow passes touch) are backed
-//! for the arena's life; [`ScratchArena::map_transient`] backs every other
-//! carved page, and [`ScratchArena::release_transient`] returns those pages
-//! to the driver, not to the state page pool, so the memory is free again
-//! for the RAM cache and the rest of the host. Unlike regions, the arena
+//! for the arena's life; [`ScratchArena::map_transient_set`] backs the other
+//! carved pages of one set, and [`ScratchArena::release_transient`] returns
+//! those pages to the driver, not to the state page pool, so the memory is
+//! free again for the RAM cache and the rest of the host. Sets
+//! ([`ScratchArena::start_set`]) carve the same buffers at several widths in
+//! their own addresses, so a pass maps only the width it needs: creating
+//! pages costs the driver about 11 ms per GiB. Unlike regions, the arena
 //! promises nothing to the [`crate::StateLedger`]: a caller maps transient
 //! pages only when the host has them to spare.
 //!
@@ -57,8 +60,17 @@ pub trait ScratchBackend: Send + Sync + 'static {
     /// flight. `Err` hands every run back untouched when that cannot happen
     /// now (gufo-hip: this thread captures a graph); `Ok` once no run is
     /// mapped any more for the arena (a backend may keep one it failed to
-    /// unmap mapped for good, never reachable again).
+    /// unmap mapped for good, never reachable again). A backend may free the
+    /// memory later, on a thread of its own
+    /// ([`finish_release`](Self::finish_release)).
     fn unmap_runs(&self, range: &Self::Range, runs: Vec<Self::Run>) -> Result<(), Vec<Self::Run>>;
+
+    /// Waits until the memory of the runs [`unmap_runs`](Self::unmap_runs)
+    /// let go of is free (`FinishRelease`); at once for a backend that frees
+    /// it there.
+    fn finish_release(&self, range: &Self::Range) {
+        let _ = range;
+    }
 
     /// The arena ends: unmaps and frees `runs`, once nothing uses them, and
     /// drops `range`. A backend may do it later, on another thread (gufo-hip:
@@ -72,6 +84,9 @@ pub trait ScratchBackend: Send + Sync + 'static {
 pub enum ScratchError {
     /// The reservation is used up, or transient pages are mapped.
     Exhausted,
+    /// Another set's transient pages are mapped (or left over from a release
+    /// the backend refused), or the set does not exist.
+    OtherSet,
     /// A resident range lies outside the carved buffers, or transient pages
     /// are mapped.
     OutsideArena,
@@ -88,6 +103,7 @@ impl std::fmt::Display for ScratchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Exhausted => "scratch arena exhausted",
+            Self::OtherSet => "another scratch set is mapped, or no such set",
             Self::OutsideArena => "scratch resident range is outside the arena",
             Self::MapFailed => "scratch page mapping failed",
             Self::SettleRefused => "scratch remap barrier refused on a capturing thread",
@@ -105,6 +121,11 @@ struct State<R> {
     resident_runs: Vec<R>,
     transient_runs: Vec<R>,
     transient_mapped: bool,
+    /// The first page of each set ([`ScratchArena::start_set`]).
+    set_first: Vec<usize>,
+    /// The set whose transient runs are mapped (or left over), while any
+    /// are.
+    mapped_set: usize,
     /// Every transient run is mapped, but the barrier over the released
     /// addresses was refused: nothing is published until a settle succeeds.
     awaiting_settle: bool,
@@ -148,6 +169,20 @@ fn transient_busy<R>(state: &State<R>) -> bool {
     state.transient_mapped || !state.transient_runs.is_empty()
 }
 
+/// The pages of `set`: up to the next set's first, the last one up to the
+/// carved end.
+fn set_pages<R>(state: &State<R>, set: usize) -> Option<std::ops::Range<usize>> {
+    let first = *state.set_first.get(set)?;
+    Some(first..state.set_first.get(set + 1).copied().unwrap_or(state.used_pages))
+}
+
+/// Bytes of the pages of `set` that are not resident.
+fn set_transient_bytes<R>(state: &State<R>, set: usize) -> usize {
+    set_pages(state, set)
+        .map_or(0, |pages| state.resident[pages].iter().filter(|&&resident| !resident).count())
+        * PAGE_BYTES
+}
+
 impl<B: ScratchBackend> ScratchArena<B> {
     /// Reserves `capacity` bytes of addresses, rounded up to whole pages
     /// (`Reserve`). `None` for no capacity or when the backend reserves
@@ -176,6 +211,8 @@ impl<B: ScratchBackend> ScratchArena<B> {
                 resident_runs: Vec::new(),
                 transient_runs: Vec::new(),
                 transient_mapped: false,
+                set_first: vec![0],
+                mapped_set: 0,
                 awaiting_settle: false,
                 released_at,
                 holds: 0,
@@ -276,11 +313,29 @@ impl<B: ScratchBackend> ScratchArena<B> {
         Ok(())
     }
 
-    /// Bytes [`ScratchArena::map_transient`] maps: the carved pages that are
-    /// not resident.
+    /// Starts a transient set (`StartSet`): pages carved from here until the
+    /// next call belong to it; pages carved before the first call form set
+    /// 0. Returns the new set's index (the last one while nothing was carved
+    /// into it).
+    pub fn start_set(&self) -> usize {
+        let mut state = self.state();
+        let used = state.used_pages;
+        if state.set_first.last() != Some(&used) {
+            state.set_first.push(used);
+        }
+        state.set_first.len() - 1
+    }
+
+    /// Bytes [`ScratchArena::map_transient_set`] maps for `set`: its carved
+    /// pages that are not resident; zero for no such set.
+    pub fn set_transient_bytes(&self, set: usize) -> usize {
+        set_transient_bytes(&self.state(), set)
+    }
+
+    /// The most any one set maps.
     pub fn transient_bytes(&self) -> usize {
         let state = self.state();
-        (state.used_pages - state.resident_pages) * PAGE_BYTES
+        (0..state.set_first.len()).map(|set| set_transient_bytes(&state, set)).max().unwrap_or(0)
     }
 
     pub fn resident_bytes(&self) -> usize {
@@ -291,30 +346,51 @@ impl<B: ScratchBackend> ScratchArena<B> {
         self.state().transient_mapped
     }
 
-    /// Backs every carved page (`MapTransient`); at once when they are
-    /// mapped already. On failure nothing stays mapped beyond the resident
-    /// pages. Addresses a release or an earlier owner left dirty settle the
-    /// [`RemapBarrier`] before this returns: call it on the thread that runs
-    /// the passes, between their launches. A settle the barrier refuses
-    /// (this thread captures a graph) publishes nothing
-    /// ([`ScratchError::SettleRefused`]): the pages stay mapped for the next
-    /// call, which settles first.
+    /// The set whose transient pages are mapped (`mapped_set`); `None`
+    /// while none are.
+    pub fn mapped_set(&self) -> Option<usize> {
+        let state = self.state();
+        state.transient_mapped.then_some(state.mapped_set)
+    }
+
+    /// [`map_transient_set`](Self::map_transient_set) of set 0, every
+    /// carved page where no set was started.
     pub fn map_transient(&self) -> Result<(), ScratchError> {
+        self.map_transient_set(0)
+    }
+
+    /// Backs every carved page of `set` (`MapTransient`); at once when they
+    /// are mapped already, refused ([`ScratchError::OtherSet`], nothing
+    /// changed) while another set's are or for no such set. On failure
+    /// nothing stays mapped beyond the resident pages. Addresses a release
+    /// or an earlier owner left dirty settle the [`RemapBarrier`] before
+    /// this returns: call it on the thread that runs the passes, between
+    /// their launches. A settle the barrier refuses (this thread captures a
+    /// graph) publishes nothing ([`ScratchError::SettleRefused`]): the pages
+    /// stay mapped for the next call, which settles first.
+    pub fn map_transient_set(&self, set: usize) -> Result<(), ScratchError> {
+        // The driver creates no page while it frees the last set's. Not
+        // under the lock: the backend's release may wait for a capture.
+        self.finish_release();
         let mut state = self.state();
+        if transient_busy(&state) && state.mapped_set != set {
+            return Err(ScratchError::OtherSet);
+        }
         if state.transient_mapped {
             return Ok(());
         }
+        let pages = set_pages(&state, set).ok_or(ScratchError::OtherSet)?;
         let range = self.range.as_ref().ok_or(ScratchError::MapFailed)?;
         if !state.awaiting_settle {
-            let used = state.used_pages;
-            let mut p = 0;
-            while p < used {
+            state.mapped_set = set;
+            let (mut p, end) = (pages.start, pages.end);
+            while p < end {
                 if state.resident[p] {
                     p += 1;
                     continue;
                 }
                 let mut q = p;
-                while q < used && !state.resident[q] {
+                while q < end && !state.resident[q] {
                     q += 1;
                 }
                 let Some(run) = self.backend.map_run(range, p, q - p) else {
@@ -348,6 +424,9 @@ impl<B: ScratchBackend> ScratchArena<B> {
     /// device's work in flight; nothing when none are mapped. Refused (false)
     /// while a pass holds them ([`ScratchArena::hold`]) or when the backend
     /// cannot unmap now; true when no transient page is mapped afterwards.
+    /// The backend may free their memory on a thread of its own: freeing
+    /// the 4.6 GiB of a Qwen4-35B-A3B wide set takes the driver about 7 ms
+    /// ([`finish_release`](Self::finish_release)).
     pub fn release_transient(&self) -> bool {
         let mut state = self.state();
         if state.holds != 0 {
@@ -380,6 +459,15 @@ impl<B: ScratchBackend> ScratchArena<B> {
                 state.transient_runs = runs;
                 false
             }
+        }
+    }
+
+    /// Waits until the pages the last release let go of are free
+    /// (`FinishRelease`), before measuring free memory; mapping waits for
+    /// them itself.
+    pub fn finish_release(&self) {
+        if let Some(range) = self.range.as_ref() {
+            self.backend.finish_release(range);
         }
     }
 

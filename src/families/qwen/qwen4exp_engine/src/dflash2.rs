@@ -100,8 +100,10 @@ const R: usize = S * BLOCK;
 /// a restored window: the context launches are row-invariant (the GEMVs'
 /// `row_invariant`), so every row rounds as a commit does and the context,
 /// and a seeded request's drafts, do not depend on how its rows arrived.
-/// 64 rows per pass take an 8K prompt's window in 33 passes instead of 264.
-const INJECT_ROWS: usize = 64;
+/// 512 rows per pass (groups of 64 along the GEMV grid, each row as in a
+/// 64-row pass) take a 2,112-row window in five passes instead of 33: one
+/// launch each instead of a chain of 128-block ones.
+const INJECT_ROWS: usize = d2::MAX_GEMV_ROWS;
 /// Positions the kernels take (below 2^30).
 const POS_BOUND: u32 = 1 << 30;
 /// 2^24, the unit of the selector's masses.
@@ -551,7 +553,7 @@ struct Weights {
 }
 
 /// The GEMVs' int8 input (`qa`, `qs`, the block sums `xs`, Q2_K's
-/// 16-value sums `xs16`): 64 rows of up to `feat()` inputs.
+/// 16-value sums `xs16`): [`INJECT_ROWS`] rows of up to `feat()` inputs.
 struct Quant {
     qa: DeviceBuffer<u8>,
     qs: DeviceBuffer<f32>,
@@ -1008,12 +1010,12 @@ impl Dflash2 {
         }
         let w = Weights { layers, fc, sel_hidden, pcb, scb, enc_norm, out_norm };
         let (embd_w, feat) = (sh.embd, sh.feat());
-        // GEMV activation scratch: 64 rows of up to feat() inputs
+        // GEMV activation scratch: INJECT_ROWS rows of up to feat() inputs
         let quant = Quant {
-            qa: alloc(stream, d2::quant_bytes(d2::GEMV_ROWS, feat))?,
-            qs: alloc(stream, d2::quant_scales(d2::GEMV_ROWS, feat))?,
-            xs: alloc(stream, d2::quant_scales(d2::GEMV_ROWS, feat))?,
-            xs16: alloc(stream, d2::quant_sums16(d2::GEMV_ROWS, feat))?,
+            qa: alloc(stream, d2::quant_bytes(INJECT_ROWS, feat))?,
+            qs: alloc(stream, d2::quant_scales(INJECT_ROWS, feat))?,
+            xs: alloc(stream, d2::quant_scales(INJECT_ROWS, feat))?,
+            xs16: alloc(stream, d2::quant_sums16(INJECT_ROWS, feat))?,
         };
         let mut blk = Block {
             x: alloc(stream, R * embd_w)?,

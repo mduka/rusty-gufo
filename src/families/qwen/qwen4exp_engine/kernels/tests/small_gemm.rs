@@ -1,7 +1,8 @@
-//! `small_gemm` takes its load-ahead kernel for aligned rows and the scalar
-//! kernel otherwise; both give the same outputs bit for bit, for every
-//! weight format, batch width (grouped beyond eight rows) and a K that ends
-//! inside a load-ahead group:
+//! `small_gemm` takes its load-ahead kernel for aligned rows (aligned F16
+//! rows of m >= 512 and k a multiple of 2048 at one to eight rows: the
+//! cooperative LDS kernel, Gufo #1937) and the scalar kernel otherwise; both
+//! give the same outputs bit for bit, for every weight format, batch width
+//! (grouped beyond eight rows) and a K that ends inside a load-ahead group:
 //! cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu --test small_gemm
 
 #![cfg(feature = "gpu")]
@@ -58,7 +59,9 @@ fn aligned_and_scalar_kernels_agree() {
     let mut seed = 23;
     let mut checked = 0usize;
     for format in [GgmlType::F16, GgmlType::Bf16, GgmlType::F32] {
-        for (m, kk) in [(513, 2560), (96, 2560), (128, 2048), (7, 132), (33, 640)] {
+        for (m, kk) in
+            [(513, 2560), (96, 2560), (128, 2048), (7, 132), (33, 640), (512, 2048), (515, 4096)]
+        {
             let host_w = weights(format, m, kk, &mut seed);
             let mut w = stream.alloc::<u8>(host_w.len()).unwrap();
             stream.upload(&host_w, w.as_mut_slice()).unwrap();

@@ -63,6 +63,11 @@ pub const fn moe_gated_down_vec_scratch(n_used: usize, m: usize) -> usize {
     round_256(n_used * (m / 32) * 36 + 8 * n_used)
 }
 
+/// Floats `select_blocks` keeps after a pass's scores (`kSelectScoreExtraFloats`):
+/// the matrix-core scorer's key magnitudes, for passes of more than eight
+/// rows (Gufo #1928).
+pub const SELECT_SCORE_EXTRA_FLOATS: usize = 128;
+
 /// `u32` words of `router_fused`'s counters (`RouterFusedStateBytes() / 4`).
 pub const ROUTER_FUSED_STATE_WORDS: usize = 2;
 
@@ -188,9 +193,10 @@ pub mod dflash2 {
     pub const TABLE_ROWS: usize = 1024;
     /// Most proposals of a selected sequence (`SelectSeq::u`).
     pub const MAX_PROPOSALS: usize = 7;
-    /// Rows of the GEMVs' int8 scratch (`qa`: 64 rows of up to `feat()`
-    /// inputs).
-    pub const GEMV_ROWS: usize = 64;
+    /// Most rows of a row-invariant Q4_K or Q6_K `d2_gemv_k` (context
+    /// encoding; `kMaxGemvRows`), and of the GEMVs' int8 scratch; any other
+    /// GEMV takes at most 64.
+    pub const MAX_GEMV_ROWS: usize = 512;
 
     /// A drafter's widths (`d2::Shape`): the kernels are compiled for each
     /// of [`SHAPES`], and a launch takes its drafter's.
@@ -322,10 +328,10 @@ pub mod dflash2 {
             // dflash2.cpp's AttnWs(sh).
             assert_eq!(f.attn_ws_floats(ATTN_SPLITS), 32 * 32 * 8 * 130);
             assert_eq!(q.attn_ws_floats(ATTN_SPLITS), 16 * 32 * 8 * 130);
-            // D.qa, qs, xs and xs16: 64 rows of up to feat().
-            assert_eq!(quant_bytes(GEMV_ROWS, f.feat()), 64 * 12800);
-            assert_eq!(quant_scales(GEMV_ROWS, f.feat()), 64 * 12800 / 32);
-            assert_eq!(quant_sums16(GEMV_ROWS, f.feat()), 64 * 12800 / 16);
+            // D.qa, qs, xs and xs16: kInjectRows (512) rows of up to feat().
+            assert_eq!(quant_bytes(MAX_GEMV_ROWS, f.feat()), 512 * 12800);
+            assert_eq!(quant_scales(MAX_GEMV_ROWS, f.feat()), 512 * 12800 / 32);
+            assert_eq!(quant_sums16(MAX_GEMV_ROWS, f.feat()), 512 * 12800 / 16);
             assert_eq!(q2k_bytes(248_320, f.embd), 248_320 * 10 * 84);
             assert_eq!(q2k_bytes(248_320, q.embd), 248_320 * 8 * 84);
         }

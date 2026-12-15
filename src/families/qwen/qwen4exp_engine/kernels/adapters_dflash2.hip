@@ -1,5 +1,5 @@
 // Flat launchers for the DFlash2 drafter's kernels (adapters_dflash2.hpp):
-// the struct arguments of rocm/dflash2.hpp filled as Gufo v0.41.0's
+// the struct arguments of rocm/dflash2.hpp filled as Gufo v0.42.0's
 // dflash2.cpp fills them, at the drafter's d2::Shape.
 #include <hip/hip_runtime.h>
 
@@ -16,7 +16,8 @@ namespace gufo::models::qwen4exp::rocm {
 namespace {
 
 constexpr std::uint32_t kTypeQ2K = 10, kTypeQ4K = 12, kTypeQ6K = 14;
-/// Rows of the GEMVs' int8 activation tiles and their most rows.
+/// Rows of the GEMVs' int8 activation tiles and their most rows, except a
+/// row-invariant Q4_K or Q6_K GemvK's (d2::kMaxGemvRows).
 constexpr std::uint32_t kTileRows = 16, kMaxGemvRows = 64;
 /// A sequence walks at most its 7 uniforms.
 constexpr std::uint32_t kMaxProposals = 7;
@@ -52,13 +53,17 @@ bool MakeKq(void* qa, float* qs, float* xs, std::size_t row0, std::size_t rows,
 
 /// GemvK's geometry: n (1 to 12) matrices of one K-quant type (Q2_K, Q4_K,
 /// Q6_K) of m rows (multiples of 16), K a multiple of 256, 1 to 64 input
-/// rows; Q2_K reads the 16-value sums xs16.
+/// rows (Q4_K and Q6_K with row_invariant: up to d2::kMaxGemvRows); Q2_K
+/// reads the 16-value sums xs16.
 bool GemvKFits(std::uint32_t w_type, std::uint32_t n, const std::uint32_t* m,
-               std::uint32_t k, std::uint32_t nrows, bool xs16, int* mm) {
+               std::uint32_t k, std::uint32_t nrows, bool xs16,
+               bool row_invariant, int* mm) {
+  const std::uint32_t most = row_invariant && w_type != kTypeQ2K
+                                 ? std::uint32_t{d2::kMaxGemvRows}
+                                 : kMaxGemvRows;
   if ((w_type != kTypeQ2K && w_type != kTypeQ4K && w_type != kTypeQ6K) ||
       (w_type == kTypeQ2K && !xs16) || n == 0 || n > d2::kMaxGemvMats ||
-      nrows == 0 || nrows > kMaxGemvRows || k == 0 || k % 256 != 0 ||
-      !FitInt({k}))
+      nrows == 0 || nrows > most || k == 0 || k % 256 != 0 || !FitInt({k}))
     return false;
   std::size_t blocks = 0;
   for (std::uint32_t i = 0; i < n; ++i) {
@@ -413,7 +418,7 @@ bool D2GemvK(std::uint32_t w_type, std::uint32_t n, const void* const* w,
              float* const* y, std::uint32_t nrows, void* qa, float* qs,
              float* xs, float* xs16, bool row_invariant, hipStream_t stream) {
   int mm[d2::kMaxGemvMats];
-  if (!GemvKFits(w_type, n, m, k, nrows, xs16 != nullptr, mm))
+  if (!GemvKFits(w_type, n, m, k, nrows, xs16 != nullptr, row_invariant, mm))
     return false;
   d2::GemvK(stream, I(w_type), I(n), w, mm, I(k),
             reinterpret_cast<const _Float16*>(x), y, I(nrows), qa, qs, xs, xs16,
@@ -428,7 +433,7 @@ bool D2GemvKQuantized(std::uint32_t w_type, std::uint32_t n,
                       const float* xs16, bool row_invariant,
                       hipStream_t stream) {
   int mm[d2::kMaxGemvMats];
-  if (!GemvKFits(w_type, n, m, k, nrows, xs16 != nullptr, mm))
+  if (!GemvKFits(w_type, n, m, k, nrows, xs16 != nullptr, row_invariant, mm))
     return false;
   // `quantized`: the GEMV kernels only read qa, qs, xs and xs16.
   d2::GemvK(stream, I(w_type), I(n), w, mm, I(k), nullptr, y, I(nrows),

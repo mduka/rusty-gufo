@@ -1,4 +1,4 @@
-//! The DFlash2 drafters' kernels (`rocm/dflash2.hip`, Gufo v0.41.0's
+//! The DFlash2 drafters' kernels (`rocm/dflash2.hip`, Gufo v0.42.0's
 //! `dflash2_ops_test.cpp`) at each drafter shape: a context GEMV's rows do
 //! not depend on the pass they come in (passes of up to eight rows and
 //! row-invariant wider ones; the drafter's context passes and its batches
@@ -90,14 +90,16 @@ fn matrix_shapes() -> Vec<(usize, usize)> {
     shapes
 }
 
-/// `CheckGemvPasses`: GemvK of 64 rows in passes of 8, then in narrower
-/// passes and in wider row-invariant ones (each pass list repeated until
-/// every row is done); every row's outputs match bitwise.
+/// `CheckGemvPasses`: GemvK of [`d2::MAX_GEMV_ROWS`] rows in passes of 8,
+/// then in narrower passes and in wider row-invariant ones, up to whole and
+/// partial groups of 64 along the grid (each pass list repeated until every
+/// row is done, its last pass cut to the rows left); every row's outputs
+/// match bitwise.
 #[test]
 fn context_rows_do_not_depend_on_their_pass() {
     let stream = Stream::new().unwrap();
     let mut rng = Rng(1234);
-    const ROWS: usize = 64;
+    const ROWS: usize = d2::MAX_GEMV_ROWS;
     for ty in [12u32, 14] {
         for (m, kk) in matrix_shapes() {
             let w = upload(&stream, &random_blocks(ty, m, kk, &mut rng));
@@ -112,6 +114,10 @@ fn context_rows_do_not_depend_on_their_pass() {
                 let mut row = 0;
                 while row < ROWS {
                     for &n in passes {
+                        let n = n.min(ROWS - row);
+                        if n == 0 {
+                            break;
+                        }
                         let launched = k::d2_gemv_k(
                             &stream,
                             ty,
@@ -136,9 +142,21 @@ fn context_rows_do_not_depend_on_their_pass() {
                 download(&stream, &y)
             };
             let whole = run(&[8]);
-            for passes in
-                [&[1usize][..], &[3, 5], &[2, 6], &[14, 18], &[21, 43], &[7, 57], &[16], &[64]]
-            {
+            for passes in [
+                &[1usize][..],
+                &[3, 5],
+                &[2, 6],
+                &[14, 18],
+                &[21, 43],
+                &[7, 57],
+                &[16],
+                &[64],
+                &[d2::MAX_GEMV_ROWS],
+                &[100, 412],
+                &[65, 447],
+                &[200, 57, 255],
+                &[128, 384],
+            ] {
                 let split = run(passes);
                 let bad =
                     whole.iter().zip(&split).filter(|(a, b)| a.to_bits() != b.to_bits()).count();

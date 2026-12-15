@@ -3,7 +3,8 @@
 //! buffer stay backed and keep their contents while the transient pages are
 //! mapped and released again, transient pages are usable while mapped
 //! (copies and memsets reach every carved byte), the reservation bounds
-//! carving, and the arena goes with its last buffer. Gufo writes with a
+//! carving, sets map apart (their allocations freed on the backend's own
+//! thread), and the arena goes with its last buffer. Gufo writes with a
 //! kernel; here the device writes with `hipMemsetAsync` and copies.
 //! cargo test --profile gpu-test -p gufo-hip --features gpu --test scratch_arena
 //!
@@ -137,6 +138,52 @@ fn resident_rows_survive_transient_cycles() {
     drop((a, b));
     gufo_hip::collect_deferred_frees();
     assert_eq!(Arc::strong_count(&arena), 1);
+    drop(arena);
+    gufo_hip::collect_deferred_frees();
+}
+
+/// Sets (Gufo #1928): buffers carved after `start_set` map apart from the
+/// earlier sets', one set at a time; a release frees the set's allocations
+/// on the backend's own thread, and the next map waits for them.
+#[test]
+fn sets_map_apart() {
+    let _serial = serial();
+    let Some(arena) = arena(32) else {
+        return;
+    };
+    let stream = Stream::new().unwrap();
+    let mut a: DeviceBuffer<u32> =
+        scratch_arena::take(&arena, &stream, 3 * PAGE_BYTES / 4).unwrap();
+    arena.map_resident(a.as_slice().address(), PAGE_BYTES).unwrap();
+    fill(&stream, &mut a, 0, PAGE_BYTES, 1);
+    assert_eq!(arena.start_set(), 1);
+    assert_eq!(arena.start_set(), 1);
+    let mut c: DeviceBuffer<u32> =
+        scratch_arena::take(&arena, &stream, 4 * PAGE_BYTES / 4).unwrap();
+    assert_eq!(arena.start_set(), 2);
+    let mut d: DeviceBuffer<u32> =
+        scratch_arena::take(&arena, &stream, 6 * PAGE_BYTES / 4).unwrap();
+    assert_eq!(arena.set_transient_bytes(0), 2 * PAGE_BYTES);
+    assert_eq!(arena.set_transient_bytes(1), 4 * PAGE_BYTES);
+    assert_eq!(arena.set_transient_bytes(2), 6 * PAGE_BYTES);
+    assert_eq!(arena.transient_bytes(), 6 * PAGE_BYTES);
+    for round in 0..2u32 {
+        arena.map_transient_set(1).unwrap();
+        assert_eq!(arena.mapped_set(), Some(1));
+        assert_eq!(arena.map_transient_set(2), Err(ScratchError::OtherSet));
+        fill(&stream, &mut c, 0, 4 * PAGE_BYTES, 40 + round);
+        assert!(matches(&stream, &c, 0, 4 * PAGE_BYTES, 40 + round));
+        assert!(arena.release_transient());
+        arena.map_transient_set(2).unwrap();
+        fill(&stream, &mut d, 0, 6 * PAGE_BYTES, 50 + round);
+        assert!(matches(&stream, &d, 0, 6 * PAGE_BYTES, 50 + round));
+        assert!(arena.release_transient());
+        arena.finish_release();
+        assert!(matches(&stream, &a, 0, PAGE_BYTES, 1));
+    }
+    assert_eq!(arena.map_transient_set(3), Err(ScratchError::OtherSet));
+    drop((a, c, d));
+    gufo_hip::collect_deferred_frees();
     drop(arena);
     gufo_hip::collect_deferred_frees();
 }

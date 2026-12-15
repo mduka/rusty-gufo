@@ -22,8 +22,8 @@ use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoi
 use crate::config::Config;
 use crate::device::{Block, DeviceModel, Layer};
 use crate::forward::{
-    AttentionControl, Checkpoint, DecodePrefetch, GdnPending, Pass, PrefetchWeights, Widths, at,
-    at_mut, inject_weights,
+    AttentionControl, Checkpoint, DecodePrefetch, GdnPending, MixInput, Pass, PrefetchWeights,
+    Widths, at, at_mut, inject_weights,
 };
 use crate::mtp::{HiddenSource, MtpOutput};
 use crate::ngram::{NgramCounters, NgramGatherOwner, NgramHistory, NgramTable, hash_ngram_rows};
@@ -31,7 +31,7 @@ use crate::rope_scaling::{RopeScaling, YarnRope, make_yarn_rope};
 use crate::routes::{Ctx, Error, Route, launch_error};
 use crate::state::{
     GDN_TABLE_STRIDE, Host, Q8tKey, ROLLBACK_ROWS, RowMemory, RowScratch, Scratch, Session, Stage,
-    VEC_BATCH, gdn_ring_floats, gdn_rollback_row_floats,
+    VEC_BATCH, gdn_ring_floats, gdn_rollback_row_floats, head_row_capacity,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
@@ -44,6 +44,10 @@ const ARENA_ROW_BYTES_BOUND: usize = 1 << 20;
 /// Memory a wide pass needs beyond its row set (`kWidePassSpare`): its own
 /// K/V, indexer and checkpoint pages.
 const WIDE_PASS_SPARE: usize = 1 << 30;
+/// Rows between the widths of the wide row sets (`kWideSetStep`). Creating
+/// pages costs the driver about 11 ms per GiB, and a step of rows about
+/// 0.28 GiB: a pass maps at most a step more than its rows need.
+const WIDE_SET_STEP: u32 = 1024;
 
 // Decode weight prefetch (`Pass::prefetch`), ROCm 10.1, Flash-Next UD-Q4
 // (Gufo #1433): 12 MiB of each attention output projection (16.5 MiB) during
@@ -66,50 +70,79 @@ pub(crate) const MIX_NEXT_BYTES: usize = 1 << 20;
 /// text.
 pub(crate) const DRAFT_SKETCH_MARGIN: f32 = 10.0;
 
-/// The wide passes' row set in the scratch arena and when its pages may be
-/// mapped (`AcquireWidePasses`, `ReleaseWidePasses`, `pass_rows`). The
-/// executor and the runner share it: the runner plans its steps and
-/// releases the pages at idle without the model lock. A pass that runs on
-/// the wide set holds its pages ([`ScratchArena::hold`]), so a release
+/// The wide passes' row sets in the scratch arena, one per width, and when
+/// their pages may be mapped (`AcquireWidePasses`, `ReleaseWidePasses`,
+/// `pass_rows`). The executor and the runner share it: the runner plans its
+/// steps and releases the pages at idle without the model lock. A pass that
+/// runs on a wide set holds its pages ([`ScratchArena::hold`]), so a release
 /// never takes them from under it.
 #[derive(Debug)]
 pub struct WidePasses {
     arena: Arc<ScratchArena>,
-    max_batch: u32,
+    /// The sets' widths, ascending to `max_batch` (set i in arena set i;
+    /// `wide_set_rows_`).
+    rows: Vec<u32>,
     narrow: u32,
 }
 
+/// A wide pass's hold of the pages of the set it runs on.
+pub(crate) struct WideHold {
+    _hold: TransientHold,
+    set: usize,
+}
+
 impl WidePasses {
-    /// Whether the wide set's pages are mapped, so passes up to `max_batch`
-    /// rows may run.
+    /// The widths of the wide row sets for passes of `narrow` to
+    /// `max_batch` rows: whole steps above the narrow width, then
+    /// `max_batch`.
+    fn widths(narrow: u32, max_batch: u32) -> Vec<u32> {
+        let first = (narrow / WIDE_SET_STEP + 1) * WIDE_SET_STEP;
+        let mut rows: Vec<u32> = (first..max_batch).step_by(WIDE_SET_STEP as usize).collect();
+        rows.push(max_batch);
+        rows
+    }
+
+    /// Whether a wide set's pages are mapped, so passes up to its rows may
+    /// run.
     pub fn mapped(&self) -> bool {
         self.arena.transient_mapped()
     }
 
-    /// Rows one pass may take now: `max_batch` while the wide set is mapped,
-    /// otherwise the narrow width (`pass_rows`).
+    /// Rows one pass may take now: the mapped wide set's, otherwise the
+    /// narrow width (`pass_rows`).
     pub fn pass_rows(&self) -> u32 {
-        if self.mapped() { self.max_batch } else { self.narrow }
+        self.arena.mapped_set().and_then(|set| self.rows.get(set).copied()).unwrap_or(self.narrow)
     }
 
-    /// Bytes the wide set maps beyond the narrow rows (`WidePassBytes`).
+    /// Bytes the widest set maps beyond the narrow rows (`WidePassBytes`).
     pub fn bytes(&self) -> usize {
         self.arena.transient_bytes()
     }
 
-    /// Maps the wide set when the host can spare it (`AcquireWidePasses`):
-    /// it and room for what the pass maps itself (its K/V and checkpoint
-    /// pages) must fit the device heap after the state promised to
-    /// sessions, and leave the host its free floor. Mapping may reclaim
+    /// Maps the narrowest wide set of at least `min(rows, max_batch)` rows
+    /// when the host can spare it (`AcquireWidePasses`); a mapped set that
+    /// is narrower gives way to it between passes, while a pass holds it it
+    /// stays. The set and room for what the pass maps itself (its K/V and
+    /// checkpoint pages) must fit the device heap after the state promised
+    /// to sessions, and leave the host its free floor. Mapping may reclaim
     /// clean page cache (Gufo measured 55-91 ms for the 4.6 GiB set with no
     /// compaction stalls, while only prefills run); the RAM cache's pages
     /// stay. It never evicts the RAM cache or waits. True when wide passes
-    /// may run.
-    pub fn acquire(&self) -> bool {
-        if self.mapped() {
+    /// may run, as wide as [`pass_rows`](Self::pass_rows) then reports.
+    pub fn acquire(&self, rows: usize) -> bool {
+        let Some(&widest) = self.rows.last() else {
+            return false;
+        };
+        let rows = rows.min(widest as usize);
+        let set = self.rows.partition_point(|&width| (width as usize) < rows);
+        if let Some(mapped) = self.arena.mapped_set()
+            && (mapped >= set || !self.arena.release_transient())
+        {
             return true;
         }
-        let bytes = self.bytes() + WIDE_PASS_SPARE;
+        let bytes = self.arena.set_transient_bytes(set) + WIDE_PASS_SPARE;
+        // Count the last wide set's pages as free only once they are.
+        self.arena.finish_release();
         let Ok((free, _)) = gufo_hip::device_memory() else {
             return false;
         };
@@ -119,29 +152,36 @@ impl WidePasses {
         {
             return false;
         }
-        self.arena.map_transient().is_ok()
+        self.arena.map_transient_set(set).is_ok()
     }
 
     /// Returns the wide set's pages to the driver (`ReleaseWidePasses`):
     /// waits for the device's work in flight; nothing while a pass holds
     /// them or none are mapped. Nothing reads the wide set once the pass
-    /// that used it returned (Gufo measured 10-15 ms for the unmap).
+    /// that used it returned (Gufo measured 10-15 ms for the unmap; the
+    /// driver frees the pages on a thread of the arena's own).
     pub fn release(&self) {
         let _ = self.arena.release_transient();
     }
 
-    fn hold(&self) -> Option<TransientHold> {
-        self.arena.hold()
+    /// Holds the mapped set's pages: it stays the mapped one while the hold
+    /// lives.
+    fn hold(&self) -> Option<WideHold> {
+        let hold = self.arena.hold()?;
+        let set = self.arena.mapped_set()?;
+        Some(WideHold { _hold: hold, set })
     }
 }
 
-/// The row set the scratch does not use now: the wide one, or the narrow
-/// one while a wide pass runs (`narrow_s_`, `wide_s_`).
+/// The row sets the scratch does not use now: the wide ones, and the narrow
+/// one in place of the wide set a wide pass runs on (`narrow_s_`,
+/// `wide_sets_`).
 pub(crate) struct WideRows {
     pub passes: Arc<WidePasses>,
-    pub idle: RowScratch,
-    /// The wide set is in the scratch.
-    pub active: bool,
+    /// Set i of [`WidePasses`], carved for its width.
+    pub idle: Vec<RowScratch>,
+    /// The wide set in the scratch.
+    pub active: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -708,11 +748,11 @@ pub struct LayeredPass {
     next_layer: u32,
     normed: bool,
     parked: Option<Parked>,
-    /// A wide pass's hold of the wide row set's pages. The set is in the
+    /// A wide pass's hold of its wide row set's pages. The set is in the
     /// scratch while the pass runs layers; while it waits between groups the
     /// narrow set is, so other sessions' decode steps (and their graphs) run
     /// on it and leave the pass's rows alone.
-    wide: Option<TransientHold>,
+    wide: Option<WideHold>,
 }
 
 impl LayeredPass {
@@ -841,7 +881,7 @@ fn layer_stops(c: &Config, groups: usize) -> Vec<u32> {
 
 impl Executor {
     /// Sizes the scratch for `options.narrow_batch` rows and, where state is
-    /// demand-mapped, the wide row set for `options.max_batch` rows in a
+    /// demand-mapped, the wide row sets up to `options.max_batch` rows in a
     /// scratch arena (`Executor::Create`); without one every pass is narrow
     /// and `max_batch` becomes the narrow width.
     pub fn new(
@@ -855,12 +895,16 @@ impl Executor {
             narrow => narrow.min(max_batch),
         };
         // Wide passes run on their own scratch, mapped only while they run
-        // (#952). Without demand mapping, every pass is narrow.
+        // (#952), at the narrowest of several widths that fits. Without
+        // demand mapping, every pass is narrow.
+        let mut wide_rows = Vec::new();
         let arena = if narrow < max_batch {
-            let arena =
-                gufo_hip::scratch_arena::reserve(max_batch as usize * ARENA_ROW_BYTES_BOUND);
+            wide_rows = WidePasses::widths(narrow, max_batch);
+            let rows: usize = wide_rows.iter().map(|&width| width as usize).sum();
+            let arena = gufo_hip::scratch_arena::reserve(rows * ARENA_ROW_BYTES_BOUND);
             if arena.is_none() {
                 max_batch = narrow;
+                wide_rows.clear();
             }
             arena
         } else {
@@ -920,22 +964,27 @@ impl Executor {
             options.bf16_prefill_residual,
         )
         .map_err(|e| format!("executor scratch: {e}"))?;
-        // Wide passes run on a second set of the row buffers, whose pages
-        // are mapped only while such passes run; every other buffer is
-        // shared.
+        // Wide passes run on further sets of the row buffers, one per
+        // width, whose pages are mapped only while such passes run; every
+        // other buffer is shared.
         let wide = match arena {
-            Some(arena) => Some(WideRows {
-                idle: RowScratch::carve(
-                    RowMemory::Arena(&stream, &arena),
-                    &model,
-                    max_batch,
-                    mask_words,
-                    options.bf16_prefill_residual,
-                )
-                .map_err(|e| format!("wide pass scratch: {e}"))?,
-                passes: Arc::new(WidePasses { arena, max_batch, narrow }),
-                active: false,
-            }),
+            Some(arena) => {
+                let mut idle = Vec::with_capacity(wide_rows.len());
+                for &width in &wide_rows {
+                    let _ = arena.start_set();
+                    let rows = RowScratch::carve(
+                        RowMemory::Arena(&stream, &arena),
+                        &model,
+                        width,
+                        mask_words,
+                        options.bf16_prefill_residual,
+                    )
+                    .map_err(|e| format!("wide pass scratch: {e}"))?;
+                    idle.push(rows);
+                }
+                let passes = WidePasses { arena, rows: wide_rows, narrow };
+                Some(WideRows { idle, passes: Arc::new(passes), active: None })
+            }
             None => None,
         };
         stream.synchronize().map_err(|e| format!("executor scratch: {e}"))?;
@@ -1105,8 +1154,8 @@ impl Executor {
         self.core.options.narrow_batch
     }
 
-    /// Rows one pass may take now: `max_batch` while the wide set is
-    /// mapped, otherwise the narrow width (`pass_rows`).
+    /// Rows one pass may take now: the mapped wide set's, otherwise the
+    /// narrow width (`pass_rows`).
     pub fn pass_rows(&self) -> u32 {
         self.core
             .wide
@@ -1126,10 +1175,11 @@ impl Executor {
         self.core.wide.as_ref().map(|wide| Arc::clone(&wide.passes))
     }
 
-    /// Maps the wide set when the host can spare it
-    /// ([`WidePasses::acquire`]); true when wide passes may run.
-    pub fn acquire_wide_passes(&self) -> bool {
-        self.core.wide.as_ref().is_some_and(|wide| wide.passes.acquire())
+    /// Maps the narrowest wide set of at least `min(rows, max_batch)` rows
+    /// when the host can spare it ([`WidePasses::acquire`]); true when wide
+    /// passes may run.
+    pub fn acquire_wide_passes(&self, rows: usize) -> bool {
+        self.core.wide.as_ref().is_some_and(|wide| wide.passes.acquire(rows))
     }
 
     /// Returns the wide set's pages to the driver (`ReleaseWidePasses`).
@@ -1143,11 +1193,11 @@ impl Executor {
         }
     }
 
-    /// For a pass of `n` rows wider than the narrow set: holds the wide
-    /// set's pages and puts the set into the scratch (`WidePassScope`);
-    /// refused when they are not mapped. A narrow pass runs on the narrow
-    /// set.
-    fn begin_wide(&mut self, n: usize) -> Result<Option<TransientHold>, String> {
+    /// For a pass of `n` rows wider than the narrow set: holds the mapped
+    /// wide set's pages and puts the set into the scratch (`WidePassScope`);
+    /// refused when none is mapped or it is narrower. A narrow pass runs on
+    /// the narrow set.
+    fn begin_wide(&mut self, n: usize) -> Result<Option<WideHold>, String> {
         if n <= self.core.options.narrow_batch as usize {
             self.core.use_narrow();
             return Ok(None);
@@ -1156,9 +1206,13 @@ impl Executor {
             .core
             .wide
             .as_ref()
-            .and_then(|wide| wide.passes.hold())
+            .and_then(|wide| {
+                let hold = wide.passes.hold()?;
+                let rows = *wide.passes.rows.get(hold.set)?;
+                (n <= rows as usize).then_some(hold)
+            })
             .ok_or("token batch is empty or exceeds the batch limit")?;
-        self.core.use_wide();
+        self.core.use_wide(hold.set);
         Ok(Some(hold))
     }
 
@@ -2207,8 +2261,8 @@ impl Executor {
     ) -> Result<bool, String> {
         // A wide pass runs its layers on the wide set; its rows there are as
         // the last group left them.
-        if pass.wide.is_some() {
-            self.core.use_wide();
+        if let Some(wide) = &pass.wide {
+            self.core.use_wide(wide.set);
         }
         let result = self.run_layers(session, pass);
         if !matches!(result, Ok(false)) {
@@ -2806,14 +2860,19 @@ impl Core {
         self.route.moe_vec_pending = false;
     }
 
-    /// Puts the wide row set into the scratch (`UseScratch(wide_s_)`); its
-    /// pages must be held mapped while it is there.
-    pub(crate) fn use_wide(&mut self) {
+    /// Puts wide row set `set` into the scratch
+    /// (`UseScratch(wide_sets_[set])`), another wide set there going back
+    /// first; its pages must be held mapped while it is there.
+    pub(crate) fn use_wide(&mut self, set: usize) {
+        if self.wide.as_ref().is_some_and(|wide| wide.active.is_some_and(|active| active != set)) {
+            self.use_narrow();
+        }
         if let Some(wide) = self.wide.as_mut()
-            && !wide.active
+            && wide.active.is_none()
+            && let Some(rows) = wide.idle.get_mut(set)
         {
-            wide.idle.swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
-            wide.active = true;
+            rows.swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
+            wide.active = Some(set);
             self.use_scratch();
         }
     }
@@ -2821,10 +2880,10 @@ impl Core {
     /// Puts the narrow row set back (`UseScratch(narrow_s_)`).
     pub(crate) fn use_narrow(&mut self) {
         if let Some(wide) = self.wide.as_mut()
-            && wide.active
+            && let Some(set) = wide.active.take()
+            && let Some(rows) = wide.idle.get_mut(set)
         {
-            wide.idle.swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
-            wide.active = false;
+            rows.swap(&mut self.s, &mut self.stage, &mut self.widths.scratch_rows);
             self.use_scratch();
         }
     }
@@ -3000,12 +3059,13 @@ impl Core {
         ahead: Option<&dyn PrefetchWeights>,
     ) -> Result<(), Error> {
         let n = b.n;
-        // A wide prefill pass may keep its residual as BF16 between the
-        // combines of a layer group (Gufo #1754); it leaves the group as F32,
-        // and a failed group drops it with the pass.
+        // A prefill pass may keep its residual as BF16 between the combines
+        // of a layer group (Gufo #1754), also a tail of a few rows (#1863);
+        // it leaves the group as F32, and a failed group drops it with the
+        // pass.
         let res16 = self.options.bf16_prefill_residual
             && self.s.res16.is_some()
-            && self.route.wide_prefill(n)
+            && self.route.prefill
             && self.wide_mixer;
         let result =
             self.body_layer_group(stream, session, b, layers, normed, storage, ahead, res16);
@@ -3081,7 +3141,7 @@ impl Core {
             let feature = pass.dflash.as_deref().is_some_and(|d| d.reads_mixed(il));
             let half_only = match &layer.block {
                 Block::Linear(l) => {
-                    pass.ctx.wide_prefill(n)
+                    pass.ctx.wide_projections(n)
                         && n <= pass.ctx.max_batch
                         && !feature
                         && l.ssm_in.as_ref().is_some_and(|ssm_in| {
@@ -3158,11 +3218,8 @@ impl Core {
                         sparse: b.sparse,
                         rope: vision.rope(),
                     };
-                    let last_only = prune_last
-                        && last
-                        && n > VEC_BATCH
-                        && b.n_logits == 1
-                        && b.checkpoints.is_empty();
+                    let last_only =
+                        prune_last && last && b.n_logits == 1 && b.checkpoints.is_empty();
                     pass.attention(
                         a,
                         cache,
@@ -3272,6 +3329,17 @@ impl Core {
         let model = Arc::clone(&self.model);
         let n = b.n;
         let hc_dim = c.hc_dim() as usize;
+        // The checkpoints' last rows and the requested tail share one head
+        // pass: the head is bound by its weights, and each row's logits do
+        // not depend on the batch (the mixer's narrow rows, the 1-8 row
+        // head GEMVs). Tail rows go first, so the logits download reads the
+        // same rows (Gufo #1829).
+        let head_rows = storage.len() + b.n_logits as usize;
+        let batched_heads = !storage.is_empty()
+            && b.n_logits > 0
+            && head_rows <= VEC_BATCH as usize
+            && head_rows <= head_row_capacity(self.options.max_logit_rows) as usize
+            && head_rows <= n as usize;
         for (i, storage) in storage.iter_mut().enumerate() {
             // The checkpoint's kept trunk rows and the boundary token's
             // logits, as a pass ending there leaves them.
@@ -3283,6 +3351,9 @@ impl Core {
                     self.s.res.slice(from..tokens * hc_dim),
                     storage.hidden_mut().range(0..rows * hc_dim),
                 )?;
+            }
+            if batched_heads {
+                continue;
             }
             let prefill = std::mem::replace(&mut self.route.prefill, false);
             let mut pass = self.pass(stream, 0);
@@ -3314,19 +3385,50 @@ impl Core {
             // norm covers the whole batch (and is tiled on the wide route).
             let prefill = std::mem::replace(&mut self.route.prefill, false);
             let skip = (n - b.n_logits) as usize;
+            let tail = b.n_logits as usize * hc_dim;
             let mut pass = self.pass(stream, 0);
-            let result = pass
-                .hc_mix(&model.hc_head, skip * hc_dim, false, false, b.n_logits, false, false)
-                .and_then(|()| {
-                    pass.ctx.dense(
-                        &model.output,
-                        at(&pass.s.mixed, 0),
-                        at_mut(&mut pass.s.logits, 0),
-                        b.n_logits,
-                    )
-                });
+            let result = (|| {
+                let (input, rows) = if batched_heads {
+                    // The pass's projection scratch is free once its last
+                    // layer ran.
+                    let qkvz = pass.s.qkvz;
+                    stream.graph_copy(
+                        pass.s.res.slice(skip * hc_dim..n as usize * hc_dim),
+                        pass.s.phase.slice_mut(qkvz.part(0..tail)),
+                    )?;
+                    for (i, &tokens) in b.checkpoints.tokens().iter().enumerate() {
+                        let to = tail + i * hc_dim;
+                        stream.graph_copy(
+                            pass.s
+                                .res
+                                .slice((tokens as usize - 1) * hc_dim..tokens as usize * hc_dim),
+                            pass.s.phase.slice_mut(qkvz.part(to..to + hc_dim)),
+                        )?;
+                    }
+                    (MixInput::Phase(qkvz.part(0..head_rows * hc_dim)), head_rows as u32)
+                } else {
+                    (MixInput::Res(skip * hc_dim), b.n_logits)
+                };
+                pass.hc_mix_from(&model.hc_head, input, false, false, rows, false, false)?;
+                pass.ctx.dense(
+                    &model.output,
+                    at(&pass.s.mixed, 0),
+                    at_mut(&mut pass.s.logits, 0),
+                    rows,
+                )
+            })();
             self.route.prefill = prefill;
             result?;
+            if batched_heads {
+                let vocab = c.vocab_size as usize;
+                for (i, storage) in storage.iter_mut().enumerate() {
+                    let from = (b.n_logits as usize + i) * vocab;
+                    stream.graph_copy(
+                        self.s.logits.slice(from..from + vocab),
+                        storage.logits_mut(),
+                    )?;
+                }
+            }
         }
         Ok(())
     }
@@ -3567,5 +3669,21 @@ mod invalid_routing {
             Err(error) if error.contains("non-finite router logits") => {}
             other => panic!("partial expert routing was not rejected: {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The wide sets' widths (`wide_set_rows_`): whole steps above the
+    /// narrow width, then the widest pass.
+    #[test]
+    fn wide_sets_step_from_the_narrow_width_to_the_widest() {
+        let widths = WidePasses::widths(4224, 14_336);
+        assert_eq!(widths, (5..=14).map(|step| step * WIDE_SET_STEP).collect::<Vec<_>>());
+        assert_eq!(WidePasses::widths(1000, 1500), [1024, 1500]);
+        assert_eq!(WidePasses::widths(2048, 2500), [2500]);
+        assert_eq!(WidePasses::widths(1024, 2048), [2048]);
     }
 }

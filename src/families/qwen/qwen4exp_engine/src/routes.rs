@@ -211,10 +211,14 @@ impl Route {
     }
 
     /// Prefill passes wider than a vector batch take the fused projections
-    /// and the paired routed expert tiles (upstream `WidePrefill`):
-    /// they win from 9 rows up to the full chunk. Decode and verification
-    /// batches keep their single-token arithmetic.
-    pub fn wide_prefill(&self, rows: u32) -> bool {
+    /// (`WideProjections`): they round like the separate projections and win
+    /// from 9 rows up, while a shorter pass (a resumed tail) reads Q8_0
+    /// weights faster through the separate ones. Every prefill pass, even a
+    /// tail of a few rows, keeps the BF16 residual and the paired routed
+    /// expert tiles, so a prompt split at any row gives the rows of one
+    /// whole pass (Gufo #1863); decode and verification batches keep their
+    /// single-token arithmetic.
+    pub fn wide_projections(&self, rows: u32) -> bool {
         self.prefill && rows > VEC_BATCH
     }
 }
@@ -272,8 +276,8 @@ impl Ctx<'_> {
         self.route.matrix_rows(rows)
     }
 
-    pub fn wide_prefill(&self, rows: u32) -> bool {
-        self.route.wide_prefill(rows)
+    pub fn wide_projections(&self, rows: u32) -> bool {
+        self.route.wide_projections(rows)
     }
 
     /// Quantizes `x` for the decode GEMVs; the tiled routes quantize per
@@ -854,7 +858,7 @@ impl Ctx<'_> {
         if !self.matrix_rows(n_tokens)
             && n_used <= 32
             && same_shape
-            && matches!(a.format(), GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q8_0)
+            && matches!(a.format(), GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
         {
             let result = match self.held_q8(x_q8, xs, n_tokens, kk).and_then(|q| q.slot) {
                 Some(slot) => k::mmq_q8_moe_gated_vec(

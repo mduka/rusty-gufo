@@ -1,6 +1,7 @@
 //! `mmq_q8_moe_gated_vec` over the Q8_1 rows of `mmq_quantize_q8_1` equals
 //! `mmq_moe_gated_vec`, which quantizes its input itself, bit for bit, for
-//! every weight format and token count of the vector route; every row of a
+//! every weight format (Q6_K since Gufo #1822) and token count of the
+//! vector route; every row of a
 //! Q4_K or Q5_K batch over eight rows (the wave32 expert groups; Q5_K since
 //! Gufo #1697, `CheckGatedWideShape`) equals that row projected alone, with
 //! the scratch the launch contract requires:
@@ -165,6 +166,7 @@ fn prequantized_rows_reproduce_the_quantizing_projection() {
     check(GgmlType::Q4K, &wide);
     check(GgmlType::Q5K, &wide);
     check(GgmlType::Q8_0, &vector);
+    check(GgmlType::Q6K, &vector);
 }
 
 /// Expert IDs of `n` rows: experts 0-11 drawn at random (shared by many
@@ -374,6 +376,7 @@ fn fused_down_input_equals_the_separate_launches() {
         (GgmlType::Q5K, GgmlType::Q5K),
         (GgmlType::Q4K, GgmlType::Q5_1),
         (GgmlType::Q8_0, GgmlType::Q8_0),
+        (GgmlType::Q6K, GgmlType::Q6K),
     ] {
         let case = format!("{gate_format:?} gate/up, {down_format:?} down");
         let gate = upload(&weights_of(gate_format, E * FF * HIDDEN, 101));

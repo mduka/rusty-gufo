@@ -756,8 +756,8 @@ impl<'s> Uploader<'s> {
                     matrix = Some(self.narrow(values.as_slice(), rows, cols)?);
                 }
                 Queued::SplitReencode(t) => {
-                    // The Q5_K block becomes Q8_0 first; its halves then split
-                    // on a Q8_0 block boundary.
+                    // The Q5_K or Q6_K block becomes Q8_0 first; its halves
+                    // then split on a Q8_0 block boundary.
                     let rows = t.rows as usize;
                     let combined =
                         reencode::to_q8_0(t.ty, self.encoded(&t)?, rows, t.cols as usize)
@@ -779,10 +779,9 @@ impl<'s> Uploader<'s> {
                             1,
                         ));
                     }
-                    // As the C++ upload counts it: the combined re-encoding,
-                    // less the bytes of the Q5_K tensor it frees.
-                    self.resident_bytes =
-                        (self.resident_bytes + combined.len()).saturating_sub(t.bytes);
+                    // The combined re-encoding is freed again: only the
+                    // halves stay resident, as the C++ upload counts them
+                    // since Gufo #1822.
                     self.max_q8_cols = self.max_q8_cols.max(t.cols as usize);
                     let fc_hidden = halves.pop().expect("two halves");
                     let fc_embedding = halves.pop().expect("two halves");
@@ -1144,22 +1143,25 @@ impl Group<'_, '_> {
     /// Matrices of one type and width stacked along rows: Q8_0 into one
     /// decode GEMV, unless `expand_q8` asks for the F32 stack's F16 route
     /// over its dequantized values; F32 (router, alpha/beta) narrowed to F16
-    /// afterwards. A Q5_K stack (the draft block's query, key and value rows
-    /// of the UD-Q4_K_XL file) is re-encoded as one Q8_0 tensor, which is
-    /// what each part takes on its own: the draft block then keeps the fused
-    /// projection and its cache-only catch-up (Gufo #1712).
+    /// afterwards. A Q5_K or Q6_K stack (the draft block's query, key and
+    /// value rows) is re-encoded as one Q8_0 tensor, which is what each part
+    /// takes on its own: the draft block then keeps the fused projection and
+    /// its cache-only catch-up (Gufo #1712, #1822).
     fn stack(&mut self, parts: &[&TensorRef], expand_q8: bool) -> Result<Slot, String> {
         let first = parts[0];
         let ty = first.ty;
-        let q5_stack = ty == GgmlType::Q5K;
-        if parts.iter().any(|t| t.ty != ty || t.cols != first.cols || (q5_stack && t.experts != 1))
-            || !matches!(ty, GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::Q5K)
+        let k_stack = matches!(ty, GgmlType::Q5K | GgmlType::Q6K);
+        if parts.iter().any(|t| t.ty != ty || t.cols != first.cols || (k_stack && t.experts != 1))
+            || !matches!(
+                ty,
+                GgmlType::F32 | GgmlType::Q8_0 | GgmlType::Bf16 | GgmlType::Q5K | GgmlType::Q6K
+            )
         {
-            return Err("stacked upload needs F32, BF16, Q8_0 or single-expert Q5_K tensors of \
-                        one shape"
+            return Err("stacked upload needs F32, BF16, Q8_0 or single-expert Q5_K/Q6_K \
+                        tensors of one shape"
                 .into());
         }
-        if q5_stack {
+        if k_stack {
             let rows: u64 = parts.iter().map(|t| t.rows).sum();
             self.up.max_q8_cols = self.up.max_q8_cols.max(first.cols as usize);
             let parts = parts.iter().map(|&t| t.clone()).collect();
@@ -1196,7 +1198,9 @@ impl Group<'_, '_> {
     }
 
     fn split(&mut self, t: &TensorRef) -> Result<SplitSlot, String> {
-        if t.ty == GgmlType::Q5K {
+        // A Q5_K or Q6_K block (the model file's own) is re-encoded as Q8_0
+        // first (Gufo #1822).
+        if matches!(t.ty, GgmlType::Q5K | GgmlType::Q6K) {
             return Ok(SplitSlot(self.push(Queued::SplitReencode(t.clone()))));
         }
         let file = Arc::clone(self.file(t)?);
@@ -1224,14 +1228,15 @@ impl Group<'_, '_> {
         let hc_attn = self.mixer(&l.hc_attn)?;
         let hc_ffn = self.mixer(&l.hc_ffn)?;
         // Projections of one input share one Q8_0 GEMV where the formats
-        // allow; otherwise they stay separate. Q5_K parts (the UD-Q4_K_XL
-        // draft block) are re-encoded as one Q8_0 stack.
+        // allow; otherwise they stay separate. Q5_K / Q6_K parts (the draft
+        // block) are re-encoded as one Q8_0 stack.
         let stackable = |parts: &[&TensorRef]| {
             let ty = parts[0].ty;
-            matches!(ty, GgmlType::Q8_0 | GgmlType::Q5K)
-                && parts.iter().all(|t| {
-                    t.ty == ty && t.cols == parts[0].cols && (ty != GgmlType::Q5K || t.experts == 1)
-                })
+            let k_quant = matches!(ty, GgmlType::Q5K | GgmlType::Q6K);
+            (ty == GgmlType::Q8_0 || k_quant)
+                && parts
+                    .iter()
+                    .all(|t| t.ty == ty && t.cols == parts[0].cols && (!k_quant || t.experts == 1))
         };
         let block = match &l.mixer {
             MixerKind::Linear(s) => {
@@ -1279,9 +1284,11 @@ impl Group<'_, '_> {
             }
         };
         let ple = match &l.ple {
+            // Q6_K or Q5_K PLE projections take their Q8_0 re-encoding
+            // (Gufo #1822).
             Some(p) => Some(PleSlots {
-                key: self.matrix(&p.key)?,
-                value: self.matrix(&p.value)?,
+                key: self.projection(&p.key)?,
+                value: self.projection(&p.value)?,
                 norm_key: self.vector(&p.norm_key)?,
                 norm_query: self.vector(&p.norm_query)?,
                 norm_conv: self.vector(&p.norm_conv)?,

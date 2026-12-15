@@ -70,7 +70,7 @@ impl Pass<'_> {
             // raw boundary rows stay available for the rolling history.
             if !projections_ready
                 && !speculative
-                && self.ctx.wide_prefill(n)
+                && self.ctx.wide_projections(n)
                 && n <= self.ctx.max_batch
                 && self.ctx.dense_f16_route(ssm_in, n)
             {

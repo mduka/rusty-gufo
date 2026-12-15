@@ -151,6 +151,7 @@ impl Model {
         s.anchor_hint = None;
         // The restore rewrites the tokens in place, not through a snapshot.
         s.lookup.clear();
+        s.think_close = ThinkClose::default();
         s.tokens.resize(target as usize, 0);
         s.draft_vocab_stale = true;
         s.logits.resize(self.vocab_size() as usize, 0.0);
@@ -218,6 +219,7 @@ impl Model {
         s.hidden_base = f.hidden_base;
         s.draft_length = policy;
         s.lookup.restore(f.lookup);
+        s.think_close = ThinkClose::default();
         s.draft_token = 0;
         s.stats = SpeculativeStats::default();
         // The drafter restarts at the frontier, from its cached window when
@@ -228,15 +230,16 @@ impl Model {
     }
 
     /// Empties a slot the cache reassigns or invalidates (`ResetImpl`); a
-    /// healthy MTP session keeps its verification scratch and graphs. Waits
+    /// healthy speculative session keeps its verification scratch and
+    /// graphs. Waits
     /// for the queued zero fills, so a failed fill is reported here.
     pub(crate) fn reset_component(
         &mut self,
         s: &mut Session,
-        reuse_mtp: bool,
+        reuse_scratch: bool,
     ) -> Result<(), String> {
-        if reuse_mtp {
-            self.reset_reusing_mtp(s);
+        if reuse_scratch {
+            self.reset_reusing_scratch(s);
         } else {
             self.reset(s);
         }

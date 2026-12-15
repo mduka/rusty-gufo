@@ -2,7 +2,8 @@
 //! the fused MoE combine without the last layer's unused norm writes the same
 //! residual as with it and as the separate epilogue plus combine, and block
 //! selection over bounded score scratch (compact rows, ragged chunks) gives
-//! the masks of one full-stride launch; a wide prefill's BF16 residual
+//! the masks of one full-stride launch, whether passes score on the matrix
+//! cores (more than eight rows) or in F32 (Gufo #1928); a wide prefill's BF16 residual
 //! (Gufo #1754) holds the F32 combine's values rounded to nearest even, and
 //! the norm and a deferring combine read it as those values:
 //! cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu --test prefill_tail
@@ -247,8 +248,11 @@ fn chunked_selection_over_compact_rows_keeps_the_masks() {
         stream.upload_indices(&[start_pos], &mut position).unwrap();
         let select = |chunk: u32, max_blocks: u32| {
             let mut mask = stream.alloc::<u32>(n as usize * mask_words as usize).unwrap();
-            let mut scores =
-                stream.alloc::<f32>(chunk.min(n) as usize * max_blocks as usize).unwrap();
+            let mut scores = stream
+                .alloc::<f32>(
+                    chunk.min(n) as usize * max_blocks as usize + k::SELECT_SCORE_EXTRA_FLOATS,
+                )
+                .unwrap();
             let mut first = 0;
             while first < n {
                 let count = chunk.min(n - first);
@@ -281,6 +285,13 @@ fn chunked_selection_over_compact_rows_keeps_the_masks() {
             select(CHUNK, compact),
             full,
             "start {start_pos} n {n}: chunked selection changed the mask"
+        );
+        // Passes of up to eight rows keep the F32 scorer; wider ones score
+        // on the matrix cores and must select the same blocks (Gufo #1928).
+        assert_eq!(
+            select(8, compact),
+            full,
+            "start {start_pos} n {n}: the F32 scorer's selection differs"
         );
         assert!(full.iter().any(|&w| w != 0 && w != u32::MAX));
     }

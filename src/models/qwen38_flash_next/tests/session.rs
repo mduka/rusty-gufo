@@ -125,12 +125,16 @@ pub fn compare(model: &Model, dir: &Path, i: usize, out: Outcome<'_>) {
         "{label}: cycles, drafted, accepted"
     );
     // After decoding the prompt-lookup state holds the request boundary,
-    // which a later step bounds matches by.
+    // which a later step bounds matches by, and where the source of the
+    // last copy continues when at least half of it was accepted (`Observe`;
+    // none before a copy or after a mostly rejected one). Both lie within
+    // the history; their values are the C++ snapshot's, compared below.
+    let history = out.session.tokens().len();
     let rust = model.save_snapshot(out.session).unwrap();
     let cpp = cpp_snapshot(&name("snapshot"));
     let lookup = LookupState::read(&rust[120..128]);
     assert!(
-        lookup.resume == NO_STATE && lookup.request_start != NO_STATE,
+        lookup.request_start != NO_STATE && lookup.valid(history),
         "{label}: prompt-lookup state after decoding"
     );
     same_bytes(&format!("{label}: snapshot"), &rust, &cpp);

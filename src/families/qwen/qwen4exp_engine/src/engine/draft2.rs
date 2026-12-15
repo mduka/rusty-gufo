@@ -244,6 +244,7 @@ impl Model {
         width: usize,
         stop_at_eos: bool,
     ) -> Result<(), String> {
+        pending.d2_proposed = true;
         pending.d2_drafts = 0;
         for j in 0..width.min(rq.n) {
             let token = rq.tokens[j];

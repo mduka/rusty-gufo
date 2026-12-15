@@ -38,6 +38,13 @@ pub(crate) const ROLLBACK_ROWS: u32 = 7;
 /// Rows of one draft head projection: a batch drafts at most eight
 /// sessions.
 pub(crate) const DRAFT_HEAD_ROWS: u32 = 8;
+
+/// Device logit rows of the scratch: the speculative rows, or a prefill
+/// pass's tail row plus its in-pass checkpoints' (whose heads run with the
+/// tail's, Gufo #1829), whichever is more (`HeadRowCapacity`).
+pub(crate) fn head_row_capacity(max_logit_rows: u32) -> u32 {
+    max_logit_rows.max(1 + k::MAX_PASS_CHECKPOINTS as u32)
+}
 /// K/V rows backed past a frontier (`kKvTileRows`): tile-rounded attention
 /// reads and the next steps' writes; the margin of the session's account.
 pub(crate) const KV_TILE_ROWS: usize = 2048;
@@ -895,11 +902,13 @@ impl Scratch {
             ik,
             mask,
             // Score traffic near the device cache size; captured
-            // verification still needs all its rows at the maximum context
-            //.
+            // verification still needs all its rows at the maximum context.
+            // The matrix-core scorer of wider passes keeps its key
+            // magnitudes behind the rows' scores.
             scores: f32s({
                 let stride = mask_words as usize * 32;
                 (VEC_BATCH as usize * stride).max((5 << 20).min(SELECT_CHUNK as usize * stride))
+                    + k::SELECT_SCORE_EXTRA_FLOATS
             })?,
             ctx,
             attn_partials: f32s(
@@ -935,7 +944,7 @@ impl Scratch {
             shexp_up,
             shexp_out,
             shexp_half,
-            logits: f32s(max_logit_rows as usize * c.vocab_size as usize)?,
+            logits: f32s(head_row_capacity(max_logit_rows) as usize * c.vocab_size as usize)?,
             mtp_argmax: alloc::<u8>(stream, 64 * 8)?,
             mtp_token: alloc::<i32>(stream, 2)?,
             mtp_ids: alloc::<u32>(stream, workspace)?,
@@ -1580,14 +1589,16 @@ impl Session {
     }
 
     /// Drops every token; the next forward starts at position 0. Borrowed
-    /// rows stay until that forward would overwrite them. With `reuse_mtp`
-    /// an MTP session keeps its rollback rows: the next verification
-    /// overwrites them, and their stable addresses keep its graphs, which
-    /// would otherwise be allocated and recorded again (`Reset`).
-    pub fn reset(&mut self, stream: &Stream, reuse_mtp: bool) -> Result<(), HipError> {
+    /// rows stay until that forward would overwrite them. With
+    /// `reuse_scratch` a speculative session (MTP or DFlash2) keeps its
+    /// rollback rows: the next verification overwrites them, and their stable
+    /// addresses keep its graphs, which would otherwise be allocated and
+    /// recorded again (two verifier graphs and their rollback rows per
+    /// request; `Reset`).
+    pub fn reset(&mut self, stream: &Stream, reuse_scratch: bool) -> Result<(), HipError> {
         // The state is cleared below.
         self.chain.discard();
-        if !reuse_mtp || !self.mtp_enabled {
+        if !reuse_scratch {
             self.trim_rollback(0);
         }
         self.position = 0;

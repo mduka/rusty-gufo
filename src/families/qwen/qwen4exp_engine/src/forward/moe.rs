@@ -230,7 +230,8 @@ impl Pass<'_> {
             }
             n_tiles as u32
         };
-        let wide = self.ctx.wide_prefill(n);
+        // Prefill passes of every width (Gufo #1863).
+        let wide = self.ctx.route.prefill;
         let h = &mut self.ctx.route.hints;
         h.max_rows = counts.iter().copied().max().unwrap_or(0).max(1);
         if wide {
@@ -578,6 +579,6 @@ fn fused_down_input(m: &Moe, c: &Config) -> bool {
         && c.num_experts_used > 1
         && c.num_experts_used <= 32
         && d.cols == g.rows
-        && matches!(g.format(), GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q8_0)
+        && matches!(g.format(), GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
         && matches!(d.format(), GgmlType::Q5_1 | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0)
 }

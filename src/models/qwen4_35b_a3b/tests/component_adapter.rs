@@ -16,13 +16,12 @@
 //! (`GUFO_QWEN4_DFLASH_MODEL`, else the pinned one in the Hugging Face
 //! cache).
 //!
-//! Qwen4's prefill depends on where passes split and on the in-pass
-//! checkpoint points, in Gufo's C++ executor as here
-//! (`docs/development/models/qwen4-35b-a3b/CHECKS.md`): Flash-Next's checks
-//! that in-pass checkpoints deep in the prompt equal passes split there do
-//! not hold for Qwen4, in Gufo's own `continuation_adapter_test.cpp` as
-//! here, and are left out; the dynamic YaRN check expects the logit
-//! distance Gufo measures for Qwen4 instead of Flash-Next's bound.
+//! Since Gufo #1863 Qwen4's prefill no longer depends on where passes split
+//! (`docs/development/models/qwen4-35b-a3b/CHECKS.md`), and Flash-Next's
+//! checks hold as they are: in-pass checkpoints equal passes split there,
+//! as Gufo v0.42.0's own `continuation_adapter_test.cpp` gives for Qwen4.
+//! The dynamic YaRN check keeps Flash-Next's bound, within which Gufo
+//! measures Qwen4.
 
 #![cfg(all(feature = "gpu", feature = "models"))]
 #![allow(clippy::unwrap_used)]
@@ -809,16 +808,10 @@ fn split_plan(end: usize, boundaries: &[usize], per_pass: usize) -> (Vec<usize>,
     (passes, splits)
 }
 
-/// `CheckInPassMany` as it holds for Qwen4-35B-A3B: several checkpoints in
-/// prefill passes (five rows into the first pass, four rows later, on a
-/// selection block, off the alignment) are captured in order on the planned
-/// passes, at the positions of a reference split at every point and at the
-/// same pass ends. Their bytes are not the reference's: a pass wider than 8
-/// rows keeps the residual as BF16 (Gufo #1754), the reference's 5-row pass
-/// does not. Gufo v0.41.0's `CheckInPassMany` run on Qwen4-35B-A3B gives the
-/// checkpoint at 5 other bytes than a pass ending there, in the components
-/// this engine's differ in (1, 5 to 10, 12 to 20 and on). The unaligned one
-/// restores byte for byte into both slots and resumes alike in each.
+/// `CheckInPassMany`: several checkpoints in prefill passes (five rows into
+/// the first pass, four rows later, on a selection block, off the
+/// alignment) equal a reference split at every point and at the same pass
+/// ends; the live frontier is unchanged and the unaligned one resumes.
 fn check_in_pass_many(mtp: bool) {
     let name = if mtp { "MTP" } else { "AR" };
     let f = Fixture::new(mtp);
@@ -868,26 +861,32 @@ fn check_in_pass_many(mtp: bool) {
         }
         let reference = f.capture(&mut b);
         let checkpoint = frozen[i].as_ref().unwrap();
+        let differing: Vec<usize> = (0..reference.bytes.len())
+            .filter(|&c| reference.bytes[c] != checkpoint.bytes[c])
+            .collect();
         assert!(
-            reference.positions == checkpoint.positions,
-            "{name}: in-pass checkpoint at {point} holds other rows than a pass ending there"
+            differing.is_empty() && reference.positions == checkpoint.positions,
+            "{name}: in-pass checkpoint at {point} differs from a pass ending there              (components {differing:?})"
         );
     }
-    // The unaligned checkpoint restores into both slots and resumes alike.
+    for s in split {
+        f.runner.prefill(&mut b, &prompt[..s], at, s - at).unwrap();
+        at = s;
+    }
+    same_logits(&a, &b);
+    assert!(
+        f.capture(&mut a) == f.capture(&mut b),
+        "{name}: in-pass checkpoints changed the live frontier"
+    );
+    // The unaligned checkpoint resumes as the split does.
     let unaligned = frozen[3].take().unwrap();
-    for state in [&mut a, &mut b] {
-        f.restore(state, &unaligned);
-        assert!(
-            f.capture(state) == unaligned,
-            "{name}: the unaligned in-pass checkpoint did not restore byte for byte"
-        );
-        f.runner.prefill(state, &prompt[..END], 9001, END - 9001).unwrap();
-    }
+    f.restore(&mut a, &unaligned);
+    f.runner.prefill(&mut a, &prompt[..END], 9001, END - 9001).unwrap();
     same_logits(&a, &b);
     assert_eq!(
         f.decode(&mut a, 24, mtp),
         f.decode(&mut b, 24, mtp),
-        "{name}: a resumed in-pass checkpoint continued differently in another slot"
+        "{name}: a resumed in-pass checkpoint continued differently"
     );
     assert!(adapter.invalidate(&mut a) && adapter.invalidate(&mut b));
     println!("{name},in_pass_many,PASS");
@@ -946,11 +945,11 @@ const YARN_CONTEXT: u32 = 5120;
 /// Mean |logit| distance of forced steps after a restore, which a round trip
 /// of the keys through the native rotation causes, bounded as Flash-Next's
 /// (Gufo measured 0.31 for Flash-Next, 0.72 with keys cached in the scaled
-/// rotation). For Qwen4-35B-A3B Gufo v0.41.0's own check (Flash-Next's
+/// rotation). For Qwen4-35B-A3B Gufo's own check (Flash-Next's
 /// `continuation_adapter_test.cpp --yarn-only` with Qwen4's traits and
-/// operator table) measures 0.453078, as this engine does; v0.40.0's
-/// measured 0.68 and failed the bound. The keys' native rotation is checked
-/// row by row above.
+/// operator table) measures 0.453078 at v0.41.0 and v0.42.0, as this engine
+/// does; v0.40.0's measured 0.68 and failed the bound. The keys' native
+/// rotation is checked row by row above.
 const YARN_LOGIT_BOUND: f64 = 0.5;
 
 /// `CheckDynamicYarn`: cached keys hold the native rotation whatever factor
@@ -1522,14 +1521,14 @@ fn dynamic_yarn_keys_restore_in_the_native_rotation() {
 }
 
 #[test]
-fn autoregressive_in_pass_checkpoints_capture_and_resume() {
+fn autoregressive_in_pass_checkpoints_equal_split_passes() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     check_in_pass(false);
     check_in_pass_many(false);
 }
 
 #[test]
-fn mtp_in_pass_checkpoints_capture_and_resume() {
+fn mtp_in_pass_checkpoints_equal_split_passes() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     check_in_pass(true);
     check_in_pass_many(true);

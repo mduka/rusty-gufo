@@ -69,7 +69,7 @@ Qwen4 ([pass splits](#pass-splits-and-in-pass-checkpoints)):
 ```sh
 cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test upload
 cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu \
-  --test forward --test session -- --test-threads 1
+  --test forward --test session --test split_prefill -- --test-threads 1
 cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu,models \
   --test component_adapter --test conformance -- --test-threads 1
 cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu \
@@ -153,9 +153,15 @@ width. Gufo #1674 routes them through the chunk-invariant `DenseBf16Gemm`
 its place in the batch), and #1712 sends the Q6_K down experts to the 128-row kernel at
 every pass width; Gufo then measured identical logits for passes of 2,048,
 700, 512 and 333 rows. Since #1754 a pass wider than 8 rows keeps the
-residual as BF16 between its combines, so a narrower prompt pass (the
-2-row tail of the 50-token prompt in passes of 16) still rounds otherwise.
-Gufo runs none of the checks below on Qwen4.
+residual as BF16 between its combines, so up to v0.41.0 a narrower prompt
+pass (the 2-row tail of the 50-token prompt in passes of 16) still rounded
+otherwise. Since #1863 every prefill pass, of 8 rows or fewer too, takes
+the BF16 residual, the paired 128-token expert tiles and the last layer's
+final-query attention; only the fused projections stay above 8 rows.
+`split_prefill.rs` (Gufo's `split_prefill_test`) syncs the two lighthouse
+prompts in two passes split at every row and compares the final logits with
+one whole-prompt pass bit for bit. Gufo runs none of the other checks below
+on Qwen4.
 
 The evidence against v0.40.0, which these checks were first written for:
 
@@ -186,8 +192,15 @@ and operator table (`ModelOptions::traits` and `ops`, as its
   which keeps the F32 residual. The 90 components that differ are those
   this engine's differ in (1, 5 to 10, 12 to 20 and on).
 
-So an in-pass checkpoint, or a prompt split elsewhere, can still change
-later tokens against an uncached run, as in Gufo. The checks state what
+Against v0.42.0 the same program, built from Gufo v0.42.0's test, gives:
+
+- `--yarn-only`: a mean logit distance of 0.453078, as with v0.41.0.
+- `--in-pass-only`: every autoregressive and MTP case passes, with and
+  without device headroom; the in-pass checkpoint five rows into the first
+  pass now has the bytes of a 5-row pass ending there.
+
+So an in-pass checkpoint, or a prompt split elsewhere, leaves the state and
+logits of one split there, as Flash-Next's does. The checks state what
 holds:
 
 - `checkpoint.rs`: an in-pass checkpoint has its claimed size, reports its
@@ -197,13 +210,15 @@ holds:
   matches one split there exactly. The deep checkpoints at 32K (ignored)
   are all returned, restore byte for byte and resume alike from either
   form.
-- `component_adapter.rs`: a component checkpoint inside a pass has the
-  bytes of the engine's own in-pass checkpoint and continues as it does;
-  of several points in one prompt, all have the positions of a pass ending
-  there (their bytes are not compared), and the unaligned one restores
-  into two slots and resumes alike. The dynamic YaRN restore keeps the
-  cached keys in the native rotation row by row and stays within
-  Flash-Next's bound of 0.5, as Gufo's does.
+- `component_adapter.rs`, in Flash-Next's form: a component checkpoint
+  inside a pass has the bytes of the engine's own in-pass checkpoint and
+  continues as it does; several points in one prompt (five rows into the
+  first pass, four rows later, on a selection block, off the alignment)
+  equal a reference split at every point and at the same pass ends, byte
+  for byte, the live frontier is unchanged, and the unaligned one resumes
+  as the split does. The dynamic YaRN restore keeps the cached keys in the
+  native rotation row by row and stays within Flash-Next's bound of 0.5,
+  as Gufo's does.
 - `prefill_steps.rs`: capacity-limited steps end on the selection block;
   Flash-Next's comparison with one sync from the frontier is left out.
 - `quality.rs` (ignored): Flash-Next's prefill chunk check is left out,
@@ -214,7 +229,8 @@ holds:
 
 - Flash-Next's forms of `prefill_steps.rs` and `quality.rs` (the
   comparison with one sync from the frontier, the prefill chunk check) have
-  not been tried against v0.41.0; Gufo runs neither on Qwen4.
+  not been tried against v0.42.0, where Qwen4's prefill no longer depends on
+  pass splits; Gufo runs neither on Qwen4.
 - Gufo's operator checks of the WMMA causal attention at 16 heads
   (`attention_ops_test`) and of the routed pass routes at Qwen4's
   2048 x 512, top-8 shape (`routed_wmma_ops_test`) have no Rust counterpart;

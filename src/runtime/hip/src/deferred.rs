@@ -79,6 +79,12 @@ pub(crate) fn capture_guard() -> CaptureGuard {
     CaptureGuard { _guard: guard }
 }
 
+/// Whether this thread holds a capture guard: it must not wait for a
+/// thread that takes [`exclusive`].
+pub(crate) fn capturing_here() -> bool {
+    HELD.with(Cell::get) > 0
+}
+
 /// Blocks until no capture runs, frees the whole queue and keeps new
 /// captures from starting while the guard lives, for rare operations that may
 /// synchronise the device (registering weight files, exact allocations,
@@ -89,7 +95,7 @@ pub(crate) fn capture_guard() -> CaptureGuard {
 pub(crate) fn exclusive(
     operation: &'static str,
 ) -> Result<RwLockWriteGuard<'static, ()>, HipError> {
-    if HELD.with(Cell::get) > 0 {
+    if capturing_here() {
         return Err(HipError::capture_violation(operation));
     }
     let guard = GATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());

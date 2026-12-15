@@ -151,12 +151,13 @@ impl PrefillSteps {
     /// The widest single pass the next prompt step over `remaining` tokens
     /// may take under a scheduler budget of `budget` (`StepThrough`): a wide
     /// pass when the budget allows more than a narrow one (no session
-    /// decodes beside it) and the executor can map the wide scratch now,
-    /// which this asks it to; otherwise the narrow through capacity.
+    /// decodes beside it) and the executor can map a wide set for the
+    /// remaining tokens now, which this asks it to; otherwise the narrow
+    /// through capacity.
     pub fn step_through(&self, remaining: usize, budget: usize) -> usize {
         let narrow = self.through;
         match &self.wide {
-            Some(wide) if budget > narrow && remaining > narrow && wide.acquire() => {
+            Some(wide) if budget > narrow && remaining > narrow && wide.acquire(remaining) => {
                 wide.pass_rows() as usize
             }
             _ => narrow,
@@ -228,6 +229,9 @@ pub struct Model {
     /// Per token: bit 0 a line break in its text, bit 1 only spaces and
     /// tabs ([`token_shapes`]).
     token_shapes: Vec<u8>,
+    /// The tokenizer's `</think>` (`ThinkEndToken`), which closes the
+    /// reasoning a sampled request's prompt lookup may copy from.
+    think_end: Option<i32>,
 }
 
 /// Each token's shape (`TokenShape`): bit 0 when its text contains a line
@@ -299,6 +303,9 @@ pub struct Session {
     draft_vocab_stale: bool,
     /// The committed tokens indexed for prompt lookup.
     lookup: PromptLookup,
+    /// Where the current request closed its reasoning, for a sampled
+    /// request's lookup.
+    think_close: ThinkClose,
     /// DFlash2: the request's recent share of accepted copied tokens
     /// (decayed per copy). Below one half, a new copy source must match as
     /// long as a sampled one before it replaces the drafter's proposal.
@@ -314,6 +321,57 @@ pub struct Session {
     d2_cal_sampled: Calibration,
     d2_rate: Rate,
     d2_rate_sampled: Rate,
+}
+
+/// The first `</think>` the current request committed (Gufo #1814), found
+/// lazily from the session's tokens so snapshots carry none of it
+/// (`think_close_pos_` with `SampledLookupSourceEnd`). Reset wherever the
+/// lookup's request or history changes.
+#[derive(Debug, Default, Clone, Copy)]
+struct ThinkClose {
+    /// The request start the scan below belongs to.
+    request_start: Option<usize>,
+    /// The next token index to scan.
+    scanned: usize,
+    /// The index of the `</think>` found.
+    at: Option<usize>,
+}
+
+impl ThinkClose {
+    /// The end of what a sampled request's lookup indexes: the prompt
+    /// (before `request_start`), and once the request closed its
+    /// reasoning, everything before that `</think>`, so the closed
+    /// reasoning is a copy source while the live answer is not. Without a
+    /// request start, the whole history.
+    fn source_end(
+        &mut self,
+        tokens: &[i32],
+        request_start: Option<usize>,
+        think_end: Option<i32>,
+    ) -> usize {
+        let Some(request_start) = request_start.filter(|&start| start <= tokens.len()) else {
+            return tokens.len();
+        };
+        let Some(think_end) = think_end else {
+            return request_start;
+        };
+        if self.request_start != Some(request_start) || self.scanned > tokens.len() {
+            *self = Self { request_start: Some(request_start), scanned: request_start, at: None };
+        }
+        if self.at.is_none() {
+            while self.scanned < tokens.len() {
+                if tokens[self.scanned] == think_end {
+                    self.at = Some(self.scanned);
+                    break;
+                }
+                self.scanned += 1;
+            }
+        }
+        match self.at {
+            Some(at) if at > request_start => at,
+            _ => request_start,
+        }
+    }
 }
 
 /// Captures idle sessions without the model lock, on a transfer stream of
@@ -409,6 +467,9 @@ struct PendingDecode {
     /// positions' top-candidate probabilities feed the acceptance
     /// calibration.
     d2: bool,
+    /// DFlash2 proposed drafts this cycle, verified or not: a cycle that
+    /// verifies none still moves the long-run rate (Gufo #1836).
+    d2_proposed: bool,
     d2_drafts: usize,
     d2_top: [f32; dflash2::MAX_DRAFT],
     /// The session's first row in a batched pass (`DecodeBatchImpl`).
@@ -442,6 +503,7 @@ impl Default for PendingDecode {
             lookup_start: 0,
             lookup_cap: 0,
             d2: false,
+            d2_proposed: false,
             d2_drafts: 0,
             d2_top: [0.0; dflash2::MAX_DRAFT],
             batch_offset: 0,
@@ -545,6 +607,7 @@ impl Model {
         // The token-shape table decodes the vocabulary once: at load, not
         // inside the first request's prompt lookup (Gufo #1655).
         let token_shapes = token_shapes(&tokenizer, c.vocab_size);
+        let think_end = tokenizer.special("</think>").and_then(|t| i32::try_from(t).ok());
         let name = headers[0].string("general.name").map_or_else(
             || traits.display_name().into(),
             |s| String::from_utf8_lossy(s).into_owned(),
@@ -684,6 +747,7 @@ impl Model {
             expanded_q8_0,
             batch_fallbacks: Arc::default(),
             token_shapes,
+            think_end,
         })
     }
 
@@ -922,5 +986,36 @@ mod tests {
         assert_eq!(wide.pass_chunk(), 4096);
         assert_eq!(prefill_through_capacity(6145), 4224);
         assert_eq!(prefill_through_capacity(2048), 2048);
+    }
+
+    /// A sampled request's lookup source (`SampledLookupSourceEnd`, Gufo
+    /// #1814): the prompt until the request closes its reasoning, then
+    /// everything before that `</think>`; the whole history without a
+    /// request start; the prompt without a `</think>` token; a new request
+    /// scans afresh.
+    #[test]
+    fn closed_reasoning_ends_the_sampled_lookup_source() {
+        const END: i32 = 9;
+        let mut close = ThinkClose::default();
+        let mut tokens = vec![1, 2, 3, 4];
+        assert_eq!(close.source_end(&tokens, None, Some(END)), 4);
+        assert_eq!(close.source_end(&tokens, Some(5), Some(END)), 4);
+        assert_eq!(close.source_end(&tokens, Some(2), None), 2);
+        assert_eq!(close.source_end(&tokens, Some(2), Some(END)), 2);
+        tokens.extend([5, 6]);
+        assert_eq!(close.source_end(&tokens, Some(2), Some(END)), 2);
+        tokens.extend([END, 7, END, 8]);
+        assert_eq!(close.source_end(&tokens, Some(2), Some(END)), 6);
+        tokens.push(10);
+        assert_eq!(close.source_end(&tokens, Some(2), Some(END)), 6);
+        // `</think>` right at the request start closes nothing new.
+        assert_eq!(close.source_end(&tokens, Some(6), Some(END)), 6);
+        // A later request scans from its own start.
+        assert_eq!(close.source_end(&tokens, Some(7), Some(END)), 8);
+        // A history cut below the scan restarts it.
+        tokens.truncate(3);
+        tokens.extend([5, 6, END]);
+        assert_eq!(close.source_end(&tokens, Some(7), Some(END)), 6);
+        assert_eq!(close.source_end(&tokens, Some(1), Some(END)), 5);
     }
 }

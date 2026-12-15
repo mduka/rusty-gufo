@@ -61,6 +61,7 @@ impl Session {
         // A fully reused prompt can start decoding without a sync. It still
         // starts a new request: no copy cursor, and no wider first step.
         self.lookup.begin_request();
+        self.think_close = ThinkClose::default();
         self.begin_d2_request();
     }
 
@@ -130,6 +131,7 @@ impl Model {
             ),
             draft_vocab_stale: false,
             lookup: PromptLookup::default(),
+            think_close: ThinkClose::default(),
             copy_trust: 1.0,
             d2,
             d2_costs,
@@ -184,19 +186,20 @@ impl Model {
     }
 
     /// [`reset`](Self::reset) of a healthy session the continuation cache
-    /// reassigns: an MTP session keeps its verification scratch and graphs
-    /// (`ResetImpl(true)`).
-    pub fn reset_reusing_mtp(&mut self, s: &mut Session) {
+    /// reassigns: a speculative session (MTP or DFlash2) keeps its
+    /// verification scratch and graphs (`ResetImpl(true)`).
+    pub fn reset_reusing_scratch(&mut self, s: &mut Session) {
         self.reset_session(s, true);
     }
 
-    fn reset_session(&mut self, s: &mut Session, reuse_mtp: bool) {
+    fn reset_session(&mut self, s: &mut Session, reuse_scratch: bool) {
         s.valid = false;
         s.anchor_hint = None;
-        let reset = s.native.reset(self.executor.stream(), reuse_mtp);
+        let reset = s.native.reset(self.executor.stream(), reuse_scratch);
         s.tokens.clear();
         s.draft_vocab_stale = true;
         s.lookup.clear();
+        s.think_close = ThinkClose::default();
         s.hidden_base = 0;
         s.draft_length.reset();
         if let Some(st) = s.d2.as_mut() {
@@ -287,8 +290,9 @@ impl Model {
         // A prompt longer than one narrow pass takes wide passes when the
         // host can spare their scratch (the runner already asked when its
         // step allows it).
-        if feed.prefill && feed.tokens.len() > self.executor.narrow_batch() as usize {
-            let _ = self.executor.acquire_wide_passes();
+        let unfed = feed.tokens.len().saturating_sub(feed.off);
+        if feed.prefill && unfed > self.executor.narrow_batch() as usize {
+            let _ = self.executor.acquire_wide_passes(unfed);
         }
         let max_speculative = self.executor.options().max_speculative;
         let ratio = self.config().compress_ratio.max(1) as usize;
@@ -674,6 +678,7 @@ impl Model {
             return Err("prompt exceeds the session context".into());
         }
         s.lookup.begin_request();
+        s.think_close = ThinkClose::default();
         s.begin_d2_request();
         if !s.valid {
             self.reset(s);

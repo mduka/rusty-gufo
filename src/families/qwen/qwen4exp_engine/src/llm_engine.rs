@@ -452,9 +452,9 @@ pub struct Qwen4expSession {
     boundary: Option<usize>,
     /// `Invalidate` resets the session before its next use.
     reset_pending: bool,
-    /// The pending reset keeps the MTP scratch and graphs: the session was
-    /// healthy when invalidated.
-    reuse_mtp: bool,
+    /// The pending reset keeps the speculative scratch and graphs: the
+    /// session was healthy when invalidated.
+    reuse_scratch: bool,
     restore: Option<Restore>,
     /// The DFlash2 window header the current capture writes
     /// ([`EngineState::prepare_capture`]).
@@ -723,7 +723,7 @@ impl EngineState for Qwen4expSession {
         self.paused = None;
         self.session.set_cancellation_check(None);
         if !self.reset_pending {
-            self.reuse_mtp = self.session.is_valid();
+            self.reuse_scratch = self.session.is_valid();
         }
         self.reset_pending = true;
     }
@@ -734,16 +734,16 @@ impl EngineState for Qwen4expSession {
         self.reset_pending || (self.boundary.is_none() && !self.session.is_valid())
     }
 
-    /// Empties the session now (`ResetImpl`): a healthy one keeps its MTP
-    /// scratch and graphs.
+    /// Empties the session now (`ResetImpl`): a healthy one keeps its
+    /// speculative scratch and graphs.
     fn reset(&mut self) -> Result<()> {
         self.boundary = None;
         self.paused = None;
         self.restore = None;
         self.session.set_cancellation_check(None);
-        let reuse = if self.reset_pending { self.reuse_mtp } else { self.session.is_valid() };
+        let reuse = if self.reset_pending { self.reuse_scratch } else { self.session.is_valid() };
         self.reset_pending = false;
-        self.reuse_mtp = false;
+        self.reuse_scratch = false;
         lock(&self.model).reset_component(&mut self.session, reuse).map_err(runtime)
     }
 
@@ -995,8 +995,8 @@ impl EngineState for Qwen4expSession {
         let mut model = lock(&self.model);
         // A reset an invalidation deferred comes first.
         if std::mem::take(&mut self.reset_pending) {
-            if std::mem::take(&mut self.reuse_mtp) {
-                model.reset_reusing_mtp(&mut self.session);
+            if std::mem::take(&mut self.reuse_scratch) {
+                model.reset_reusing_scratch(&mut self.session);
             } else {
                 model.reset(&mut self.session);
             }
@@ -1496,8 +1496,8 @@ impl Qwen4expEngine {
             return Err(Error::logic(format!("{} state has a paused prefill pass", state.name)));
         }
         if std::mem::take(&mut state.reset_pending) {
-            if std::mem::take(&mut state.reuse_mtp) {
-                model.reset_reusing_mtp(&mut state.session);
+            if std::mem::take(&mut state.reuse_scratch) {
+                model.reset_reusing_scratch(&mut state.session);
             } else {
                 model.reset(&mut state.session);
             }
@@ -1666,7 +1666,7 @@ impl Engine for Qwen4expEngine {
             paused: None,
             boundary: None,
             reset_pending: false,
-            reuse_mtp: false,
+            reuse_scratch: false,
             restore: None,
             window: None,
         })

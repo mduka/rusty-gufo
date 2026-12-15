@@ -1,10 +1,21 @@
 //! Hyper-connections: the mixer over the residual streams, its rows, and
 //! the combine after each block.
 
+use std::ops::Range;
+
 use gufo_hip::{Bf16, Stream};
 
 use super::*;
 use crate::routes::Route;
+
+/// The residual rows a mixer reads: `res` from an element offset, or a
+/// phase region the caller gathered them into (the head of a prefill pass
+/// over its tail and its checkpoints' last rows, Gufo #1829).
+#[derive(Clone)]
+pub(crate) enum MixInput {
+    Res(usize),
+    Phase(Range<usize>),
+}
 
 impl Pass<'_> {
     /// The mixer of `m` over the residual rows at element `res_at`
@@ -22,6 +33,21 @@ impl Pass<'_> {
         &mut self,
         m: &Mixer,
         res_at: usize,
+        normed: bool,
+        with_inject: bool,
+        n: u32,
+        half_only: bool,
+        no_f32: bool,
+    ) -> Result<()> {
+        self.hc_mix_from(m, MixInput::Res(res_at), normed, with_inject, n, half_only, no_f32)
+    }
+
+    /// [`Self::hc_mix`] over the rows of `input`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix_from(
+        &mut self,
+        m: &Mixer,
+        input: MixInput,
         normed: bool,
         with_inject: bool,
         n: u32,
@@ -46,7 +72,8 @@ impl Pass<'_> {
             if self.ctx.stage.q8_src[p.xn_slot] != Some(xn_rows) {
                 return Err("the norm's Q8_1 rows of a pending combine were replaced".into());
             }
-            if normed && p.res_at == res_at && p.n == n && !half_only && !no_f32 {
+            let same_rows = matches!(input, MixInput::Res(res_at) if res_at == p.res_at);
+            if normed && same_rows && p.n == n && !half_only && !no_f32 {
                 // The combine, both projections, SiLU and the epilogue in one
                 // launch.
                 self.ctx.route.xn_q8 = None;
@@ -78,9 +105,13 @@ impl Pass<'_> {
         let xn_q8 = self.ctx.route.xn_q8.take();
         if !normed {
             self.ctx.route.xn_half = false;
+            let residual = match &input {
+                MixInput::Res(res_at) => at(&self.s.res, *res_at),
+                MixInput::Phase(rows) => self.s.phase.slice(rows.clone()),
+            };
             k::rms_norm_rows(
                 self.ctx.stream,
-                at(&self.s.res, res_at),
+                residual,
                 m.norm.view(),
                 at_mut(&mut self.s.xn, r * w.hc),
                 n,
@@ -308,9 +339,13 @@ impl Pass<'_> {
             // A quantized inject projection (the draft block's) reads an F32
             // norm; on the wide route the combine only produced F16.
             if xn_half {
+                let residual = match &input {
+                    MixInput::Res(res_at) => at(&self.s.res, *res_at),
+                    MixInput::Phase(rows) => self.s.phase.slice(rows.clone()),
+                };
                 k::rms_norm_rows(
                     stream,
-                    at(&self.s.res, res_at),
+                    residual,
                     m.norm.view(),
                     at_mut(&mut self.s.xn, r * w.hc),
                     n,
