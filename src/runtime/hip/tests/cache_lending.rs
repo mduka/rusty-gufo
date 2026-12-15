@@ -26,7 +26,7 @@ use gufo_hip::lendable::create_state_pages_in;
 use gufo_hip::vmm::{StatePool, StateRegion, lending_supported, state_backend};
 use gufo_mem::{
     LendableRange, PAGE_BYTES, PagePool, RegionShape, RemapBarrier, background_floor_bytes,
-    can_create_pages_without_reclaim, host_available_bytes, host_total_bytes,
+    can_create_pages_without_reclaim, host_available_bytes, host_floor_bytes, host_total_bytes,
 };
 
 const BLOCK: usize = 64 << 10;
@@ -44,10 +44,26 @@ fn stopped_pool() -> Arc<StatePool> {
         Box::new(can_create_pages_without_reclaim),
         Box::new(host_available_bytes),
         background_floor_bytes(host_total_bytes()),
+        None,
     )
     .unwrap();
     pool.stop();
     pool
+}
+
+/// Whether the host lends: lenders get pages from free 2 MiB blocks above
+/// the free floor, else by reclaim above the background floor of
+/// MemAvailable, and a host below both lends nothing, by design
+/// (`region_test.cpp` `Lending`, Gufo #1363).
+fn host_lends() -> bool {
+    let bytes = CAPACITY as u64;
+    if can_create_pages_without_reclaim(bytes)
+        || host_available_bytes() >= host_floor_bytes().saturating_add(bytes)
+    {
+        return true;
+    }
+    eprintln!("host below its floors; lending skipped");
+    false
 }
 
 fn ledger() -> ResourceLedger {
@@ -93,6 +109,9 @@ struct Fixture {
 fn filled() -> Option<Fixture> {
     if !lending_supported() {
         eprintln!("no exportable state pages here; skipped");
+        return None;
+    }
+    if !host_lends() {
         return None;
     }
     let pool = stopped_pool();
@@ -248,6 +267,9 @@ fn surrender_gives_back_free_state_pages_then_pinned_segments() {
     let _serial = serial();
     if !lending_supported() {
         eprintln!("no exportable state pages here; skipped");
+        return;
+    }
+    if !host_lends() {
         return;
     }
     // The cache's allocations settle through this drain and flush.

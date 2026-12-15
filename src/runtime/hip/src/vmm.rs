@@ -32,7 +32,7 @@ use gufo_mem::{
     RegionShape, ReleasedPages, RemapBarrier, SharedRows, StateAccount, StateBackend,
     StateBufferId, StateDeclaration, StateKind, StateLedger, ViewDecommit, ViewMapError,
     background_floor_bytes, can_create_pages_without_reclaim, heap_covers_host,
-    host_available_bytes, host_total_bytes, set_shared_rows_factory,
+    host_available_bytes, host_refaulted_file_bytes, host_total_bytes, set_shared_rows_factory,
 };
 
 use crate::error::{HipError, check};
@@ -934,6 +934,7 @@ pub fn state_pool() -> Option<Arc<StatePool>> {
             Box::new(can_create_pages_without_reclaim),
             Box::new(host_available_bytes),
             background_floor_bytes(host_total_bytes()),
+            Some(Box::new(host_refaulted_file_bytes)),
         )
         .ok()?;
         // Only now may the RAM cache borrow outstanding state, and keep the

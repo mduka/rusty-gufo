@@ -225,7 +225,8 @@ struct Allocation {
     category: AtomicU8,
     /// Created as free pool backing.
     backing: bool,
-    bytes: usize,
+    /// Changes only under the ledger lock ([`ResourceCharge::resize`]).
+    bytes: AtomicUsize,
     admitted: AtomicBool,
     reserved: AtomicBool,
     pins: AtomicUsize,
@@ -247,6 +248,10 @@ impl Allocation {
     fn pins(&self) -> usize {
         self.pins.load(Ordering::Relaxed)
     }
+
+    fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
 }
 
 impl Drop for Allocation {
@@ -257,14 +262,15 @@ impl Drop for Allocation {
         let mut lock = self.ledger.lock(LedgerStep::Release);
         debug_assert_eq!(self.pins(), 0);
         let category = self.category();
+        let bytes = self.bytes();
         let s = &mut lock.snapshot;
-        s.bytes[category.index()] -= self.bytes;
+        s.bytes[category.index()] -= bytes;
         if self.reserved() {
-            s.reserved_bytes[category.index()] -= self.bytes;
+            s.reserved_bytes[category.index()] -= bytes;
         }
-        s.total_bytes -= self.bytes;
+        s.total_bytes -= bytes;
         if category != STAGING {
-            s.ram_bytes -= self.bytes;
+            s.ram_bytes -= bytes;
         }
         drop(lock);
         if category != STAGING && category != METADATA {
@@ -301,11 +307,11 @@ impl Drop for ChargeToken {
             debug_assert!(block.pins() == 0 && block.backing && block.category() != FREE);
             let category = block.category();
             let s = &mut lock.snapshot;
-            s.bytes[category.index()] -= block.bytes;
+            s.bytes[category.index()] -= block.bytes();
             if block.reserved() {
-                s.reserved_bytes[category.index()] -= block.bytes;
+                s.reserved_bytes[category.index()] -= block.bytes();
             }
-            s.bytes[FREE.index()] += block.bytes;
+            s.bytes[FREE.index()] += block.bytes();
             block.set_category(FREE);
             block.reserved.store(false, Ordering::Relaxed);
         }
@@ -330,7 +336,7 @@ impl Drop for PinToken {
         for block in self.charge.each() {
             debug_assert!(block.pins() > 0);
             if block.pins.fetch_sub(1, Ordering::Relaxed) == 1 {
-                lock.snapshot.persistence_pinned_bytes -= block.bytes;
+                lock.snapshot.persistence_pinned_bytes -= block.bytes();
             }
         }
     }
@@ -387,7 +393,7 @@ fn info(token: &Option<Arc<ChargeToken>>) -> Result<ResourceAllocationInfo> {
                 && block.reserved() == a.reserved()
                 && block.backing == a.backing
         );
-        bytes += block.bytes;
+        bytes += block.bytes();
         pinned |= block.pins() != 0;
     }
     Ok(ResourceAllocationInfo {
@@ -423,7 +429,7 @@ fn pin(token: &Option<Arc<ChargeToken>>) -> Result<PersistencePin> {
             return Err(Error::Logic("persistence pin requires owned payload"));
         }
         if block.pins() == 0 {
-            newly_pinned += block.bytes;
+            newly_pinned += block.bytes();
         }
     }
     lock.fail(LedgerStep::Pin)?;
@@ -452,11 +458,11 @@ impl ResourceReservation {
             for block in token.each() {
                 debug_assert!(block.reserved());
                 let category = block.category();
-                s.reserved_bytes[category.index()] -= block.bytes;
+                s.reserved_bytes[category.index()] -= block.bytes();
                 block.reserved.store(false, Ordering::Relaxed);
                 if category == SPILL {
-                    s.bytes[SPILL.index()] -= block.bytes;
-                    s.bytes[CHUNK.index()] += block.bytes;
+                    s.bytes[SPILL.index()] -= block.bytes();
+                    s.bytes[CHUNK.index()] += block.bytes();
                     block.set_category(CHUNK);
                 }
             }
@@ -557,9 +563,9 @@ impl ResourceCharge {
             let s = &mut lock.snapshot;
             for block in assignment.each() {
                 debug_assert!(!block.reserved());
-                s.bytes[FREE.index()] -= block.bytes;
-                s.bytes[category.index()] += block.bytes;
-                s.reserved_bytes[category.index()] += block.bytes;
+                s.bytes[FREE.index()] -= block.bytes();
+                s.bytes[category.index()] += block.bytes();
+                s.reserved_bytes[category.index()] += block.bytes();
                 block.set_category(category);
                 block.reserved.store(true, Ordering::Relaxed);
             }
@@ -622,6 +628,71 @@ impl ResourceCharge {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
+    }
+
+    /// Admits or releases the difference to a new nonzero size of an
+    /// unpinned converted host charge (metadata, staging, private captures
+    /// or shared rows; not pool backing or its assignments), in one step
+    /// under the ledger lock (`Resize`, Gufo #1929). Growth is admitted like
+    /// [`ResourceLedger::reserve`], including its `Reserve` fault injection,
+    /// and the change never appears as reserved bytes. A failed growth
+    /// leaves the charge and snapshots unchanged; shrinking cannot fail.
+    /// Grow before allocating the larger storage and shrink only after
+    /// freeing it. Copies share the new size.
+    pub fn resize(&self, bytes: usize) -> Result<()> {
+        let token = self.token.as_ref().ok_or(Error::Logic("empty ledger charge"))?;
+        let a = &token.allocation;
+        if token.pooled || a.backing || !token.additional.is_empty() {
+            return Err(Error::Logic("resize requires a host charge"));
+        }
+        if bytes == 0 {
+            return Err(Error::InvalidArgument("ledger resize requires nonzero bytes"));
+        }
+        let grow = bytes > a.bytes();
+        let mut lock =
+            token.ledger().lock(if grow { LedgerStep::Reserve } else { LedgerStep::Release });
+        // Pins count the bytes they pinned; only a converted charge resizes.
+        if a.reserved() || a.pins() != 0 {
+            return Err(Error::Logic("resize requires an unpinned converted charge"));
+        }
+        let category = a.category();
+        let ram = category != STAGING;
+        let current = a.bytes();
+        if bytes > current {
+            let delta = bytes - current;
+            let limits = lock.limits;
+            let s = &lock.snapshot;
+            // Subtraction comparisons avoid overflow even for unlimited
+            // budgets.
+            let exceeds = delta > limits.total_bytes - s.total_bytes
+                || if ram {
+                    delta > limits.ram_bytes - s.ram_bytes
+                } else {
+                    delta > limits.staging_bytes - s.bytes[STAGING.index()]
+                };
+            if exceeds {
+                return Err(Error::Exhausted);
+            }
+            lock.fail(LedgerStep::Reserve)?;
+            let s = &mut lock.snapshot;
+            s.bytes[category.index()] += delta;
+            s.total_bytes += delta;
+            if ram {
+                s.ram_bytes += delta;
+            }
+            a.bytes.store(bytes, Ordering::Relaxed);
+            s.peaks();
+            return Ok(());
+        }
+        let delta = current - bytes;
+        let s = &mut lock.snapshot;
+        s.bytes[category.index()] -= delta;
+        s.total_bytes -= delta;
+        if ram {
+            s.ram_bytes -= delta;
+        }
+        a.bytes.store(bytes, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -714,7 +785,7 @@ impl ResourceLedger {
             ledger: self.state.clone(),
             category: AtomicU8::new(category as u8),
             backing: category == FREE,
-            bytes,
+            bytes: AtomicUsize::new(bytes),
             admitted: AtomicBool::new(false),
             reserved: AtomicBool::new(true),
             pins: AtomicUsize::new(0),

@@ -1,8 +1,8 @@
 //! The process's account of demand-mapped state and the host's free-memory
 //! floors (`src/mem/ledger.{hpp,cpp}`).
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// One physical page of demand-mapped state (`kPageBytes`). A single size
 /// keeps the pool free of external fragmentation, and 2 MiB pages read as
@@ -345,30 +345,33 @@ pub fn parse_buddyinfo_page_blocks(buddyinfo: &str) -> Option<u64> {
 /// (`kDefaultHostReserveBytes`).
 pub const DEFAULT_HOST_RESERVE_BYTES: u64 = 4 * GIB;
 
-/// The configured reserve (`detail::ConfiguredHostReserve`); `u64::MAX`
-/// means unset.
-static CONFIGURED_HOST_RESERVE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The configured reserve (`detail::ConfiguredHostReserve`); `None` means
+/// unset. The reserve changes at startup: one lock keeps its presence and
+/// all 64 value bits together, so readers see a coherent setting during
+/// reconfiguration and `u64::MAX` is a value like any other.
+static CONFIGURED_HOST_RESERVE: Mutex<Option<u64>> = Mutex::new(None);
+
+fn configured_host_reserve() -> Option<u64> {
+    *CONFIGURED_HOST_RESERVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Whether `--cache-ram-reserve-bytes` set the reserve
 /// (`HostReserveConfigured`).
 pub fn host_reserve_configured() -> bool {
-    CONFIGURED_HOST_RESERVE.load(Ordering::Relaxed) != u64::MAX
+    configured_host_reserve().is_some()
 }
 
 /// Host RAM the cache leaves to the OS and other processes
 /// (`HostReserveBytes`): `--cache-ram-reserve-bytes`, or
 /// [`DEFAULT_HOST_RESERVE_BYTES`].
 pub fn host_reserve_bytes() -> u64 {
-    match CONFIGURED_HOST_RESERVE.load(Ordering::Relaxed) {
-        u64::MAX => DEFAULT_HOST_RESERVE_BYTES,
-        bytes => bytes,
-    }
+    configured_host_reserve().unwrap_or(DEFAULT_HOST_RESERVE_BYTES)
 }
 
-/// Sets the reserve for the process; call before a model loads
-/// (`SetHostReserveBytes`). `None` restores the default.
+/// Sets the process reserve before a model loads (`SetHostReserveBytes`).
+/// `None` restores the default.
 pub fn set_host_reserve_bytes(bytes: Option<u64>) {
-    CONFIGURED_HOST_RESERVE.store(bytes.unwrap_or(u64::MAX), Ordering::Relaxed);
+    *CONFIGURED_HOST_RESERVE.lock().unwrap_or_else(PoisonError::into_inner) = bytes;
 }
 
 /// Free pages state memory leaves while serving (`HostFreeFloorBytes`): the
@@ -378,10 +381,11 @@ pub fn set_host_reserve_bytes(bytes: Option<u64>) {
 /// cache (7-8 GB in a round of four agents), and with 7-9 GB free the
 /// kernel's page migration evicted the GPU queues for about 1 s per round
 /// (11-15 GB free: none). The background floor is read once per process.
+/// Saturates at `u64::MAX`, which a reserve of `u64::MAX` reaches.
 pub fn host_free_floor_bytes() -> u64 {
     static BACKGROUND: OnceLock<u64> = OnceLock::new();
     let background = *BACKGROUND.get_or_init(host_floor_bytes);
-    background + DEFAULT_HOST_RESERVE_BYTES.max(host_reserve_bytes())
+    DEFAULT_HOST_RESERVE_BYTES.max(host_reserve_bytes()).saturating_add(background)
 }
 
 /// Whether `bytes` of 2 MiB pages can be made from free blocks as they are
@@ -393,13 +397,16 @@ pub fn host_free_floor_bytes() -> u64 {
 pub fn can_create_pages_without_reclaim(bytes: u64) -> bool {
     // Blocks to spare beyond the request: 512 MiB.
     const MARGIN: u64 = 256 * PAGE_BYTES as u64;
-    if host_free_bytes() < host_free_floor_bytes().saturating_add(bytes) {
+    let floor = host_free_floor_bytes();
+    let free = host_free_bytes();
+    if free < floor || free - floor < bytes {
         return false;
     }
     let Ok(text) = std::fs::read_to_string("/proc/buddyinfo") else {
         return true;
     };
-    parse_buddyinfo_page_blocks(&text).is_none_or(|blocks| blocks >= bytes.saturating_add(MARGIN))
+    parse_buddyinfo_page_blocks(&text)
+        .is_none_or(|blocks| blocks >= MARGIN && blocks - MARGIN >= bytes)
 }
 
 /// Host memory the kernel can hand out without reclaiming anything that
@@ -411,6 +418,28 @@ pub fn host_available_bytes() -> u64 {
         let info = rustix::system::sysinfo();
         info.freeram.saturating_mul(u64::from(info.mem_unit))
     })
+}
+
+/// The counter `name` from /proc/vmstat text, e.g.
+/// `workingset_refault_file` (`ParseVmstatCounter`): the first line that
+/// is the name and a space, read as its leading digits. `None` when no line
+/// names it or its value does not parse.
+pub fn parse_vmstat_counter(vmstat: &str, name: &str) -> Option<u64> {
+    let line = vmstat.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))?;
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    line[..digits].parse().ok()
+}
+
+/// Bytes of file pages the kernel read back soon after evicting them
+/// (`workingset_refault_file` times the page size), cumulative since boot
+/// (`HostRefaultedFileBytes`). Reclaim that evicts page cache still in use
+/// shows up here within a second or two; cache no one reads again never
+/// does. `None` without /proc/vmstat.
+pub fn host_refaulted_file_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/vmstat").ok()?;
+    let pages = parse_vmstat_counter(&text, "workingset_refault_file")?;
+    let page = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
+    Some(pages.saturating_mul(page))
 }
 
 /// Physical memory of this host in whole OS pages, as

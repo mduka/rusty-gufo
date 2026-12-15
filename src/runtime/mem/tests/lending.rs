@@ -9,7 +9,7 @@
 //! pages to the pool.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_mem::{
@@ -232,9 +232,14 @@ fn serial() -> MutexGuard<'static, ()> {
 /// calls (as the C++ test stops the process pool). `may_create` answers for
 /// free 2 MiB blocks above the floor.
 fn pool(may_create: bool) -> Arc<PagePool<Fake>> {
-    let pool =
-        PagePool::new(Arc::new(Fake::default()), Box::new(move |_| may_create), Box::new(|| 0), 0)
-            .expect("pool thread");
+    let pool = PagePool::new(
+        Arc::new(Fake::default()),
+        Box::new(move |_| may_create),
+        Box::new(|| 0),
+        0,
+        None,
+    )
+    .expect("pool thread");
     pool.stop();
     pool
 }
@@ -467,6 +472,7 @@ fn the_pool_thread_borrows_below_the_floor() {
         Box::new(move |_| may_create.load(Ordering::SeqCst)),
         Box::new(|| 0),
         0,
+        None,
     )
     .expect("pool thread");
     let range = LendingRange::create(&pool, 4 * PAGE_BYTES).expect("range");
@@ -494,6 +500,78 @@ fn the_pool_thread_borrows_below_the_floor() {
     pool.stop();
     pool.release_free(usize::MAX);
     assert_eq!(range.lent_pages(), 0);
+}
+
+/// A pool without free 2 MiB blocks, with plenty of MemAvailable and the
+/// fake `workingset_refault_file` counter `refaulted`.
+fn reclaiming_pool(refaulted: &Arc<AtomicU64>) -> Arc<PagePool<Fake>> {
+    let counter = refaulted.clone();
+    PagePool::new(
+        Arc::new(Fake::default()),
+        Box::new(|_| false),
+        Box::new(|| 1 << 40),
+        0,
+        Some(Box::new(move || Some(counter.load(Ordering::SeqCst)))),
+    )
+    .expect("pool thread")
+}
+
+/// Reclaim stops once the host reads back the cache it evicted, and goes on
+/// while no one does (`region_test.cpp` `RefaultBrake`, Gufo #1363). Gufo's
+/// pool thread checks the window on a 250 ms timer; this pool checks it at
+/// the wakes it has and before each reclaim, so the reclaim one check
+/// period after the first sees the refaults.
+#[test]
+fn refault_brake() {
+    let _serial = serial();
+    for read_back in [false, true] {
+        let refaulted = Arc::new(AtomicU64::new(1000));
+        let pool = reclaiming_pool(&refaulted);
+        let first = pool.acquire_for_lender(true).expect("a page by reclaim");
+        assert_eq!(pool.stats().created_by_reclaim, 1);
+        if read_back {
+            refaulted.fetch_add(PagePool::<Fake>::REFAULT_MIN_BYTES, Ordering::SeqCst);
+        }
+        std::thread::sleep(PagePool::<Fake>::REFAULT_CHECK);
+        // Paused, reclaim makes no page; without free blocks, none comes
+        // without reclaim either.
+        let second = pool.acquire_for_lender(true);
+        assert_eq!(second.is_some(), !read_back);
+        assert_eq!(pool.stats().reclaim_brakes, usize::from(read_back));
+        assert_eq!(pool.stats().created_by_reclaim, if read_back { 1 } else { 2 });
+        assert!(pool.acquire_for_lender(false).is_none());
+        drop((first, second));
+        pool.stop();
+    }
+}
+
+/// A brake gives the free pages beyond the high watermark back to the
+/// host, at most as many as its window reclaimed (`CheckRefaults`).
+#[test]
+fn refault_brake_gives_back_pages_beyond_the_high_watermark() {
+    let _serial = serial();
+    let ledger = StateLedger::process();
+    let pooled = ledger.totals().pooled_bytes;
+    let refaulted = Arc::new(AtomicU64::new(0));
+    let pool = reclaiming_pool(&refaulted);
+    // Pages move only through this test's calls.
+    pool.stop();
+    let lent: Vec<_> =
+        (0..4).map(|_| pool.acquire_for_lender(true).expect("a page by reclaim")).collect();
+    let high = PagePool::<Fake>::HIGH_PAGES;
+    for _ in 0..high + 10 {
+        pool.recycle(pool.backend().create_page().expect("page"));
+    }
+    refaulted.fetch_add(PagePool::<Fake>::REFAULT_MIN_BYTES, Ordering::SeqCst);
+    std::thread::sleep(PagePool::<Fake>::REFAULT_CHECK);
+    assert!(pool.acquire_for_lender(true).is_none(), "reclaim is paused");
+    let stats = pool.stats();
+    assert_eq!(stats.reclaim_brakes, 1);
+    assert_eq!(stats.free_pages, high + 6, "four reclaimed pages, four given back");
+    assert_eq!(ledger.totals().pooled_bytes, pooled + (high + 6) * PAGE_BYTES);
+    drop(lent);
+    pool.release_free(usize::MAX);
+    assert_eq!(ledger.totals().pooled_bytes, pooled);
 }
 
 /// A page the owner picks that is not committed here goes back to it at

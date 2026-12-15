@@ -224,8 +224,8 @@ impl DiskAvailability {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DiskStartupStats {
     pub manifest_bytes_read: u64,
-    /// Actual dependency `stat` calls; the directory scans stat every file
-    /// independently.
+    /// The dependency observations taken, one per distinct file, all read
+    /// from the one directory listing at open (Gufo #1934).
     pub dependency_stats: u64,
     pub rejected_manifests: u64,
     pub managed_bytes: u64,

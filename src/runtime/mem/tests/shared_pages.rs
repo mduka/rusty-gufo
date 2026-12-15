@@ -402,7 +402,7 @@ struct Pool(Arc<PagePool<Fake>>);
 impl Pool {
     fn new() -> Self {
         Self(
-            PagePool::new(Arc::new(Fake::default()), Box::new(|_| false), Box::new(|| 0), 0)
+            PagePool::new(Arc::new(Fake::default()), Box::new(|_| false), Box::new(|| 0), 0, None)
                 .expect("pool thread"),
         )
     }

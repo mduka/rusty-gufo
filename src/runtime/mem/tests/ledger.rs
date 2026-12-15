@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use gufo_mem::{
     FitKind, PAGE_BYTES, RegionShape, StateAccount, StateLedger, StateReservation,
     background_floor_bytes, fit_sessions, heap_covers_host, less_outstanding,
-    parse_buddyinfo_page_blocks, parse_meminfo_available, parse_meminfo_free, round_up_to_page,
+    parse_buddyinfo_page_blocks, parse_meminfo_available, parse_meminfo_free, parse_vmstat_counter,
+    round_up_to_page,
 };
 
 const GIB: u64 = 1 << 30;
@@ -67,6 +68,35 @@ fn buddyinfo() {
         Some((1 + 3283) * order9 + (2 + 25372) * order10)
     );
     assert_eq!(parse_buddyinfo_page_blocks(""), None);
+}
+
+/// The whole reserve range is a setting, `u64::MAX` included: the floor
+/// saturates instead of wrapping, and nothing fits above it
+/// (`ledger_test.cpp` `main`, Gufo #1894). Nothing else in this binary reads
+/// the process reserve.
+#[test]
+fn vmstat() {
+    let text = "workingset_refault_anon 7\n\
+                workingset_refault_file 1234\n\
+                workingset_refault_file_x 9\n";
+    assert_eq!(parse_vmstat_counter(text, "workingset_refault_file"), Some(1234));
+    assert_eq!(parse_vmstat_counter(text, "workingset_refault_anon"), Some(7));
+    assert_eq!(parse_vmstat_counter(text, "workingset_refault"), None);
+    assert_eq!(
+        parse_vmstat_counter("workingset_refault_file x\n", "workingset_refault_file"),
+        None
+    );
+    assert_eq!(parse_vmstat_counter("", "workingset_refault_file"), None);
+}
+
+#[test]
+fn full_reserve_range() {
+    gufo_mem::set_host_reserve_bytes(Some(u64::MAX));
+    assert!(gufo_mem::host_reserve_configured());
+    assert_eq!(gufo_mem::host_free_floor_bytes(), u64::MAX);
+    assert!(!gufo_mem::can_create_pages_without_reclaim(1));
+    gufo_mem::set_host_reserve_bytes(None);
+    assert!(!gufo_mem::host_reserve_configured());
 }
 
 #[test]

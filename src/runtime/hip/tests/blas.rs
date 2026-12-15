@@ -3,7 +3,7 @@
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
 
-use std::sync::mpsc;
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -771,6 +771,56 @@ fn planning_is_refused_while_a_graph_is_recorded() {
         matches!(error, LaunchError::Hip(HipError { kind: ErrorKind::CaptureViolation, .. })),
         "{error}"
     );
+}
+
+/// rocBLASLt resolves Tensile plans through one lazy map for the whole
+/// process, and two handles that planned at the same instant aborted
+/// Gufo's server, so planning takes one process-wide lock (Gufo #1865).
+/// Handles on their own threads and streams plan distinct shapes at once,
+/// and every product matches the reference.
+#[test]
+fn handles_on_several_threads_plan_at_once() {
+    const THREADS: usize = 4;
+    const SHAPES: usize = 12;
+    let start = Arc::new(Barrier::new(THREADS));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let start = start.clone();
+            thread::spawn(move || {
+                let stream = Stream::new().unwrap();
+                let mut lt = BlasLt::new(&stream, 1 << 20).unwrap();
+                let projections: Vec<_> = (0..SHAPES)
+                    .map(|s| Projection::new(&stream, 4 + t * SHAPES + s, 64, 128))
+                    .collect();
+                let mut outputs: Vec<_> = projections
+                    .iter()
+                    .map(|p| stream.alloc::<f32>(p.batch * p.m).unwrap())
+                    .collect();
+                stream.synchronize().unwrap();
+                start.wait();
+                for (p, output) in projections.iter().zip(&mut outputs) {
+                    let launched = lt
+                        .matmul(
+                            &stream,
+                            &p.shape(),
+                            p.weights.as_slice(),
+                            p.input.as_slice(),
+                            output.as_mut_slice(),
+                            &FirstUsable,
+                        )
+                        .unwrap();
+                    assert_eq!(launched, Launch::Launched);
+                }
+                for (p, output) in projections.iter().zip(&outputs) {
+                    p.check(&host(&stream, output));
+                }
+                lt.plans()
+            })
+        })
+        .collect();
+    for worker in workers {
+        assert_eq!(worker.join().unwrap(), SHAPES);
+    }
 }
 
 /// The Qwen3-ASR choice (src/models/qwen3_asr/hip/blas.cpp): hipBLASLt's

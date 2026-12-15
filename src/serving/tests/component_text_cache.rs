@@ -1633,7 +1633,7 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicUsize;
 
 use component_fixture::{FakeResources, lock};
-use gufo_cache::resources::{CaptureBuffer, CaptureStorage};
+use gufo_cache::resources::{BackingMetrics, CaptureBuffer, CaptureStorage};
 use gufo_cache::testing::FakeSlot;
 use gufo_cache::{
     Payload, PayloadRequest, Region, ResourceCharge, ResourceLedger, ResourceReservation, SlotLease,
@@ -3097,6 +3097,15 @@ impl Hooks for RefusingRunner {
             let region = buffer.region().clone();
             Ok(CaptureBuffer::new(region, Box::new(RefusedStorage(buffer))))
         });
+        // A backing that cannot grow: the refusal names it (Gufo #1903).
+        resources.backing_metrics = Some(Arc::new(|| BackingMetrics {
+            committed_bytes: 4096,
+            ..BackingMetrics::default()
+        }));
+        let refusals = self.0.clone();
+        resources.backing_limit = Some(Arc::new(move || {
+            refusals.allocations.load(Ordering::Relaxed).then_some("host_reserve")
+        }));
         Ok(())
     }
 }
@@ -3273,6 +3282,10 @@ fn ram_refusal_names_ram_or_disk_step() {
                 "event=capture_refused reason=byte_capacity tokens=72 bytes={bytes} \
                  budget_bytes={RAM}{site} ledger_ram_bytes="
             )),
+            "{log}"
+        );
+        assert!(
+            refused[0].contains(" backing_committed_bytes=4096 backing_limited=host_reserve"),
             "{log}"
         );
     }

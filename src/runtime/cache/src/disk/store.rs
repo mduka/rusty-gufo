@@ -673,6 +673,9 @@ pub struct DiskDescription {
     pub(crate) _manifest_metadata: ResourceCharge,
     pub(crate) availability: Arc<DiskAvailability>,
     pub(crate) store: Weak<StoreShared>,
+    /// The entry's position in the index when described: a hint, since
+    /// retirement can move it.
+    pub(crate) entry_index: usize,
     pub(crate) epoch: u64,
     pub(crate) token_count: u64,
     pub(crate) _metadata: ResourceCharge,
@@ -730,6 +733,15 @@ impl DiskDescription {
     pub fn quarantined(&self) -> bool {
         self.availability.quarantined()
     }
+
+    /// [`DiskStore::try_record_use_history`] only while this publication
+    /// remains available: a description of an ID published again records
+    /// nothing. Looks at the entry's described position first.
+    pub fn try_record_use(&self, history: &DiskUseHistory) -> bool {
+        self.store.upgrade().is_some_and(|store| {
+            store.try_record_use_at(self.manifest.checkpoint, history, Some(self))
+        })
+    }
 }
 
 /// The entry's manifest, shared with its charge, plus a dependency pin,
@@ -783,6 +795,137 @@ struct VerifiedFile {
 }
 
 /// State under the I/O lock.
+/// One orphan of the startup listing (`ListedOrphan`).
+struct ListedOrphan {
+    area: Area,
+    file: DiskFileId,
+    bytes: u64,
+}
+
+/// The most orphans the startup listing names; past this the first sweep
+/// lists the cache (`kListedOrphans`).
+const LISTED_ORPHANS: usize = 1 << 16;
+
+/// The sweep's order of the managed directories (`SweepOrder`). Manifests
+/// go first, and that removal is made durable before dependencies: a crash
+/// must never resurrect a manifest with deleted bytes.
+const SWEEP_ORDER: [Area; 5] =
+    [Area::Manifests, Area::Chunks, Area::Private, Area::Uses, Area::Temporary];
+
+/// Names an orphan the startup listing found (`ListOrphan`). Removal skips
+/// anything but a singly linked regular file.
+fn list_orphan(
+    listed: &mut Option<Vec<ListedOrphan>>,
+    area: Area,
+    file: DiskFileId,
+    info: &FileInfo,
+) {
+    let Some(orphans) = listed else {
+        return;
+    };
+    if !info.managed() {
+        return;
+    }
+    if orphans.len() == LISTED_ORPHANS {
+        *listed = None;
+    } else {
+        orphans.push(ListedOrphan { area, file, bytes: info.size });
+    }
+}
+
+/// What recovery knows about one payload file a manifest references: how
+/// the directory listing saw it, and the first complete manifest's claim on
+/// it (`RecoveredClaim`).
+#[derive(Clone, Copy, Default)]
+struct RecoveredClaim<'a> {
+    file: DiskFileId,
+    manifest: Option<&'a DiskManifest>,
+    descriptor: Option<&'a ComponentDescriptor>,
+    payload: Option<&'a DiskPayload>,
+    first: Rows,
+    observed_bytes: u64,
+    used: bool,
+    regular: bool,
+    conflict: bool,
+}
+
+/// One directory's claims in an open-addressing table (`RecoveredClaims`,
+/// Gufo #1934). A node per claim made recovery of a million-file cache
+/// spend most of its time allocating and chasing them. The table's bytes
+/// are charged as it grows, so the charge follows distinct files rather
+/// than a worst case per reference.
+struct RecoveredClaims<'a> {
+    ledger: ResourceLedger,
+    _charge: ResourceReservation,
+    slots: Vec<RecoveredClaim<'a>>,
+    size: usize,
+}
+
+impl<'a> RecoveredClaims<'a> {
+    fn new(ledger: &ResourceLedger) -> Self {
+        Self {
+            ledger: ledger.clone(),
+            _charge: ResourceReservation::default(),
+            slots: Vec::new(),
+            size: 0,
+        }
+    }
+
+    fn insert(&mut self, id: &DiskFileId) -> Result<&mut RecoveredClaim<'a>> {
+        if (self.size + 1) * 4 > self.slots.len() * 3 {
+            self.grow(16usize.max(self.slots.len() * 2))?;
+        }
+        let slot = Self::probe(&self.slots, id);
+        let claim = &mut self.slots[slot];
+        if !claim.used {
+            claim.used = true;
+            claim.file = *id;
+            self.size += 1;
+        }
+        Ok(claim)
+    }
+
+    fn find(&mut self, id: &DiskFileId) -> Option<&mut RecoveredClaim<'a>> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let slot = Self::probe(&self.slots, id);
+        Some(&mut self.slots[slot]).filter(|claim| claim.used)
+    }
+
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The slot holding `id`, or the free slot its probe run ends on. The
+    /// load stays under three quarters, so a run always ends.
+    fn probe(slots: &[RecoveredClaim<'a>], id: &DiskFileId) -> usize {
+        let mask = slots.len() - 1;
+        let mut slot = disk_file_hash(id) as usize & mask;
+        while slots[slot].used && slots[slot].file != *id {
+            slot = (slot + 1) & mask;
+        }
+        slot
+    }
+
+    fn grow(&mut self, wider: usize) -> Result<()> {
+        let bytes =
+            checked_multiply(wider as u64, std::mem::size_of::<RecoveredClaim<'_>>() as u64)?;
+        let charge = self.ledger.reserve(ResourceCategory::Metadata, bytes as usize)?;
+        let mut next = Vec::new();
+        next.try_reserve_exact(wider).map_err(|_| Error::Alloc)?;
+        next.resize(wider, RecoveredClaim::default());
+        for claim in self.slots.iter().filter(|claim| claim.used) {
+            let slot = Self::probe(&next, &claim.file);
+            next[slot] = *claim;
+        }
+        // The old table goes before its charge.
+        self.slots = next;
+        self._charge = charge;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct IoState {
     publication_stats: DiskPublicationStats,
@@ -793,6 +936,14 @@ pub(crate) struct IoState {
     /// than with a writeback error; from then on they fsync each payload
     /// (Gufo #1549).
     syncfs_disabled: bool,
+    /// The orphans the startup listing of the cache found: what the first
+    /// sweep removes, so a restart does not list the cache again. `None`
+    /// (the sweep then lists everything) once it is no longer the whole
+    /// answer: past [`LISTED_ORPHANS`], when recovery rejected a manifest
+    /// whose payload files it does not name, or when a publication or
+    /// retirement ran first and may have changed what is referenced
+    /// (Gufo #1934).
+    listed_orphans: Option<Vec<ListedOrphan>>,
     #[cfg(feature = "testing")]
     crash_hook: Option<Box<dyn Fn(super::DiskPublicationStep) + Send + Sync>>,
 }
@@ -979,6 +1130,82 @@ struct Discovered {
 }
 
 impl StoreShared {
+    /// Records `history` for the available durable publication `id`
+    /// (`TryRecordUseAt`); with a description, only for that publication
+    /// (its epoch), at its described position when retirement has not
+    /// moved it.
+    fn try_record_use_at(
+        &self,
+        id: CheckpointId,
+        history: &DiskUseHistory,
+        description: Option<&DiskDescription>,
+    ) -> bool {
+        if history.reused_at.is_some_and(|at| at > history.admitted_bytes) {
+            return false;
+        }
+        let shared = self;
+        let Some(mut st) = shared.try_lock_io() else {
+            return false;
+        };
+        if st.recovery_required {
+            return false;
+        }
+        let file = {
+            let index = lock(&shared.index);
+            let matches = |e: &&Entry| {
+                e.durable
+                    && e.available
+                    && description.is_none_or(|d| e.epoch == d.epoch)
+                    && e.manifest.checkpoint == id
+            };
+            // Retirement can move the entry: check the remembered position
+            // under the index lock, else look it up as an ID-only caller.
+            let hinted = description.and_then(|d| index.entries.get(d.entry_index));
+            match hinted.filter(matches).or_else(|| index.entries.iter().find(matches)) {
+                Some(entry) => entry.file,
+                None => return false,
+            }
+        };
+        let name = disk_file_name(file);
+        let released = fsio::stat_at(&shared.uses, &name)
+            .ok()
+            .filter(FileInfo::managed)
+            .map_or(0, |info| info.size);
+        {
+            let stats = lock(&shared.stats);
+            let after_removal = stats.managed_bytes - stats.managed_bytes.min(released);
+            if after_removal > shared.budget_bytes || shared.budget_bytes - after_removal < 40 {
+                return false;
+            }
+        }
+        let mut bytes = [0u8; 40];
+        let words = [
+            history.last_used,
+            history.admitted_bytes,
+            u64::from(history.reused_at.is_some()),
+            history.reused_at.unwrap_or(0),
+        ];
+        for (i, word) in words.into_iter().enumerate() {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        let checksum = disk_checksum(&bytes[..32], id.0);
+        bytes[32..].copy_from_slice(&checksum.to_le_bytes());
+        // Use history is advisory: unlinking the old record before its
+        // replacement may lose recency on a crash, never restore
+        // eligibility. A partial file stays an orphan that recovery
+        // reclaims.
+        (|| -> Result<()> {
+            shared.remove(Area::Uses, &name)?;
+            shared.remove(Area::Temporary, &name)?;
+            let target = shared.create(&mut st, &name)?;
+            shared.write_file(&mut st, &target, &bytes)?;
+            shared.sync_file(&mut st, &target)?;
+            shared.rename(&mut st, Area::Uses, &name)?;
+            shared.sync(&mut st, &shared.uses)
+        })()
+        .is_ok()
+    }
+
     /// The I/O lock.
     fn lock_io(&self) -> IoGuard<'_> {
         IoGuard { state: lock(&self.state), _released: IoReleased(&self.io_released) }
@@ -1135,9 +1362,7 @@ impl StoreShared {
     /// progress observed. No path rewrites a file in place (even a `uses/`
     /// record is replaced by unlinking and renaming a new one under the I/O
     /// lock), so a listing's status stays true until the unlink; passing it
-    /// drops the second stat per removal (Gufo #1576). A byte counter fed
-    /// from a listing can drift when a file vanishes or changes underneath
-    /// it; the full-scan recompute after the sweep restores the authority.
+    /// drops the second stat per removal (Gufo #1576).
     fn remove_known(&self, area: Area, name: &str, known: Option<&FileInfo>) -> Result<bool> {
         let info = match known {
             Some(info) => *info,
@@ -1212,45 +1437,64 @@ impl StoreShared {
     }
 
     /// Removes every unreferenced managed file. Manifests go first, durably,
-    /// so that a crash never resurrects a manifest with deleted bytes.
+    /// so that a crash never resurrects a manifest with deleted bytes. The
+    /// first run after opening removes the orphans the startup listing
+    /// found, unless a publication or retirement ran first; other runs list
+    /// every managed directory (Gufo #1934).
     fn reclaim(&self, st: &mut IoState) -> Result<()> {
         // An incomplete cleanup must establish deletion durability before
         // its released capacity can fund another publication.
         st.recovery_required = true;
+        if let Some(listed) = st.listed_orphans.take() {
+            // The startup listing saw the cache and nothing has changed it
+            // since: remove what it found. The managed bytes it counted stay
+            // exact.
+            for area in SWEEP_ORDER {
+                for orphan in listed.iter().filter(|orphan| orphan.area == area) {
+                    let known = FileInfo {
+                        size: orphan.bytes,
+                        regular: true,
+                        links: 1,
+                        ..FileInfo::default()
+                    };
+                    let _ = self.remove_known(area, &disk_file_name(orphan.file), Some(&known))?;
+                }
+                self.sync(st, self.dir(area))?;
+            }
+            st.recovery_required = false;
+            return Ok(());
+        }
         // One pass over the manifests, then every directory sweep below is a
         // lookup. The per-file query was O(entries x references): in Gufo, a
         // 700k-file cache over 1.8k manifests spent ~5e11 comparisons and was
         // still running after 15 minutes, holding the store lock the
         // publisher waits for (Gufo #1472).
         let live = self.live_ids();
-        let sweep = |st: &mut IoState, area: Area, live: Option<&IdSet>| -> Result<()> {
+        // A failed unlink can leave its outcome uncertain. The sweep's own
+        // listing, taken under the store lock, gives the bytes that remain:
+        // everything it visits and does not remove.
+        let mut managed = 0u64;
+        for area in SWEEP_ORDER {
+            // `uses/` is keyed by the manifest file id; no manifest
+            // references a temporary, so each is an orphan and needs no
+            // lookup.
+            let live = match area {
+                Area::Manifests | Area::Uses => Some(&live.manifests),
+                Area::Chunks => Some(&live.chunks),
+                Area::Private => Some(&live.private),
+                Area::Temporary => None,
+            };
             for (name, info) in self.scan(area)? {
-                // No manifest references a temporary: each is a publication
-                // that never renamed, so every one is an orphan and needs no
-                // lookup.
-                if let Some(id) = parse_name(&name)
-                    && live.is_none_or(|live| !live.contains(&id))
-                {
+                let Some(id) = parse_name(&name) else {
+                    continue;
+                };
+                if live.is_some_and(|live| live.contains(&id)) || !info.managed() {
+                    managed = checked_add(managed, info.size)?;
+                } else {
                     let _ = self.remove_known(area, &disk_file_name(id), Some(&info))?;
                 }
             }
-            self.sync(st, self.dir(area))
-        };
-        sweep(st, Area::Manifests, Some(&live.manifests))?;
-        sweep(st, Area::Chunks, Some(&live.chunks))?;
-        sweep(st, Area::Private, Some(&live.private))?;
-        // `uses/` is keyed by the manifest file id.
-        sweep(st, Area::Uses, Some(&live.manifests))?;
-        sweep(st, Area::Temporary, None)?;
-        // A failed unlink can leave its outcome uncertain. Reconcile the
-        // conservative charge with the actual namespace.
-        let mut managed = 0u64;
-        for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary, Area::Uses] {
-            for (name, info) in self.scan(area)? {
-                if parse_name(&name).is_some() {
-                    managed = checked_add(managed, info.size)?;
-                }
-            }
+            self.sync(st, self.dir(area))?;
         }
         lock(&self.stats).managed_bytes = managed;
         st.recovery_required = false;
@@ -1582,6 +1826,8 @@ impl StoreShared {
         access: Option<&DiskStagingAccess<'_>>,
     ) -> Result<()> {
         Self::require_recovered(st)?;
+        // The startup listing no longer knows what is referenced.
+        st.listed_orphans = None;
         // Admission covers encoding, validation and the dependency map before
         // allocating them. Host buffers remain caller-owned.
         let mut estimate = checked_add(
@@ -2134,34 +2380,49 @@ impl StoreShared {
         Ok(Discovered { manifest, availability, pin, metadata, tokens, token_count })
     }
 
+    /// Lists one payload directory at startup (`ListPayloads`): counts
+    /// every managed file and hands each to `referenced`, which says whether
+    /// a manifest names it; the others are orphans.
+    fn list_payloads(
+        &self,
+        private_file: bool,
+        stats: &mut DiskStartupStats,
+        listed: &mut Option<Vec<ListedOrphan>>,
+        mut referenced: impl FnMut(&DiskFileId, &FileInfo) -> bool,
+    ) -> Result<()> {
+        let area = payload_area(private_file);
+        for (name, info) in self.scan(area)? {
+            let Some(id) = parse_name(&name) else {
+                continue;
+            };
+            stats.managed_bytes = checked_add(stats.managed_bytes, info.size)?;
+            if !referenced(&id, &info) {
+                list_orphan(listed, area, id, &info);
+            }
+        }
+        Ok(())
+    }
+
     /// Rejects every side of a conflicting claim at startup: shared files
     /// must describe the same immutable lineage, range and layout; private
-    /// bytes cannot be aliased; a checkpoint ID has one manifest. Each
-    /// distinct dependency is stat'ed once; an owner whose dependency is
-    /// missing, of another type or another size is rejected before the
-    /// conflict checks, which only complete owners take part in.
+    /// bytes cannot be aliased; a checkpoint ID has one manifest. The
+    /// payload directories' listing observes each distinct dependency once,
+    /// with no stat per dependency (Gufo #1934); an owner whose dependency
+    /// the listing does not show as a managed file of its size is rejected
+    /// before the conflict checks, which only complete owners take part in.
     fn validate_references(
         &self,
         entries: &mut Vec<Entry>,
         stats: &mut DiskStartupStats,
+        listed: &mut Option<Vec<ListedOrphan>>,
     ) -> Result<()> {
         if entries.is_empty() {
+            for private_file in [false, true] {
+                self.list_payloads(private_file, stats, listed, |_, _| false)?;
+            }
             return Ok(());
         }
-        /// One distinct dependency: first its filesystem observation, then
-        /// its borrowed canonical claim.
-        #[derive(Default)]
-        struct Claim<'a> {
-            manifest: Option<&'a DiskManifest>,
-            descriptor: Option<&'a ComponentDescriptor>,
-            payload: Option<&'a DiskPayload>,
-            first: Rows,
-            observed_bytes: u64,
-            regular: bool,
-            conflict: bool,
-        }
-        type Key = PayloadKey;
-        let geometry = |c: &Claim<'_>| -> Option<Geometry> {
+        let geometry = |c: &RecoveredClaim<'_>| -> Option<Geometry> {
             Some(Geometry::of(c.manifest?, c.descriptor?, c.payload?, c.first))
         };
         let mut decoded = 0u64;
@@ -2169,67 +2430,53 @@ impl StoreShared {
             decoded = checked_add(decoded, reference_count(&entry.manifest) as u64)?;
         }
         stats.dependency_references = decoded;
-        // One temporary node per distinct dependency, the tree's overhead
-        // and the two compact arrays: working capacity, released when
-        // recovery ends.
+        // One temporary row per distinct dependency: first its filesystem
+        // observation, then its borrowed canonical claim. The tables charge
+        // themselves; this covers the two compact arrays. Working capacity,
+        // released when recovery ends.
         let _working = charge(
             &self.ledger,
             checked_add(
-                checked_add(
-                    checked_multiply(
-                        decoded,
-                        (std::mem::size_of::<Claim<'_>>()
-                            + std::mem::size_of::<Key>()
-                            + 8 * std::mem::size_of::<usize>()) as u64,
-                    )?,
-                    checked_multiply(
-                        entries.len() as u64,
-                        std::mem::size_of::<usize>() as u64 + 1,
-                    )?,
-                )?,
+                checked_multiply(entries.len() as u64, std::mem::size_of::<usize>() as u64 + 1)?,
                 2 * 64,
             )? as usize,
         )?;
         let mut rejected = vec![false; entries.len()];
         {
-            let mut claims: BTreeMap<Key, Claim<'_>> = BTreeMap::new();
-            for (i, entry) in entries.iter().enumerate() {
+            // Chunks, then private files: the two id namespaces.
+            let mut tables =
+                [RecoveredClaims::new(&self.ledger), RecoveredClaims::new(&self.ledger)];
+            for entry in entries.iter() {
                 for (private_file, p) in references(&entry.manifest) {
-                    let observed = match claims.entry(payload_key(private_file, &p.file)) {
-                        std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            stats.dependency_stats += 1;
-                            let mut claim = Claim::default();
-                            match fsio::stat_at(
-                                self.dir(payload_area(private_file)),
-                                &disk_file_name(p.file),
-                            ) {
-                                Ok(info) => {
-                                    claim.regular = info.managed();
-                                    claim.observed_bytes = info.size;
-                                }
-                                // Allocation pressure is not evidence of a
-                                // corrupt dependency: abort recovery and
-                                // relinquish ownership.
-                                Err(error)
-                                    if error.raw_os_error()
-                                        == Some(rustix::io::Errno::NOMEM.raw_os_error()) =>
-                                {
-                                    return Err(Error::Alloc);
-                                }
-                                Err(_) => {}
-                            }
-                            slot.insert(claim)
-                        }
-                    };
-                    // Each reference is compared with the actual size, so a
-                    // bad claim cannot poison later compatible owners.
-                    rejected[i] |= !observed.regular || observed.observed_bytes != p.bytes;
+                    tables[usize::from(private_file)].insert(&p.file)?;
                 }
             }
-            stats.distinct_dependency_files = claims.len() as u64;
+            // The directory listing is the observation: one per file. A
+            // dependency the listing does not show as a regular file stays
+            // unobserved, and rejects its owners below.
+            for private_file in [false, true] {
+                let table = &mut tables[usize::from(private_file)];
+                self.list_payloads(private_file, stats, listed, |file, info| {
+                    let Some(observed) = table.find(file) else {
+                        return false;
+                    };
+                    observed.regular = info.managed();
+                    observed.observed_bytes = info.size;
+                    true
+                })?;
+            }
+            stats.distinct_dependency_files = (tables[0].size() + tables[1].size()) as u64;
+            stats.dependency_stats = stats.distinct_dependency_files;
             let mut checkpoints: Vec<usize> = Vec::with_capacity(entries.len());
             for (i, entry) in entries.iter().enumerate() {
+                // Each reference is compared with the actual size, so a bad
+                // claim cannot poison later compatible owners.
+                for (private_file, p) in references(&entry.manifest) {
+                    let observed = tables[usize::from(private_file)]
+                        .find(&p.file)
+                        .ok_or(Error::Logic("missing dependency observation"))?;
+                    rejected[i] |= !observed.regular || observed.observed_bytes != p.bytes;
+                }
                 if rejected[i] {
                     continue;
                 }
@@ -2242,15 +2489,15 @@ impl StoreShared {
                         [&c.tail, &c.private_state].into_iter().flatten().map(|p| (true, p)),
                     );
                     for (private_file, p) in payloads {
-                        let current = Claim {
+                        let current = RecoveredClaim {
                             manifest: Some(m),
                             descriptor: Some(d),
                             payload: Some(p),
                             first,
-                            ..Claim::default()
+                            ..RecoveredClaim::default()
                         };
-                        let previous = claims
-                            .get_mut(&payload_key(private_file, &p.file))
+                        let previous = tables[usize::from(private_file)]
+                            .find(&p.file)
                             .ok_or(Error::Logic("missing dependency observation"))?;
                         match previous.manifest {
                             None => {
@@ -2278,8 +2525,9 @@ impl StoreShared {
                 if rejected[i] {
                     continue;
                 }
-                rejected[i] = references(&entry.manifest)
-                    .any(|(private_file, p)| claims[&payload_key(private_file, &p.file)].conflict);
+                rejected[i] = references(&entry.manifest).any(|(private_file, p)| {
+                    tables[usize::from(private_file)].find(&p.file).is_some_and(|c| c.conflict)
+                });
             }
             let checkpoint = |i: usize| entries[i].manifest.checkpoint.0;
             checkpoints.sort_by_key(|&i| checkpoint(i));
@@ -2325,6 +2573,8 @@ impl StoreShared {
         epoch: u64,
     ) -> Result<DiskRetireResult> {
         Self::require_recovered(st)?;
+        // The startup listing no longer knows what is referenced.
+        st.listed_orphans = None;
         let (retired, gone) = {
             let mut index = lock(&self.index);
             let Some(position) =
@@ -2631,65 +2881,7 @@ impl DiskStore {
 
     /// [`DiskStore::try_record_use`] with the whole history.
     pub fn try_record_use_history(&self, id: CheckpointId, history: &DiskUseHistory) -> bool {
-        if history.reused_at.is_some_and(|at| at > history.admitted_bytes) {
-            return false;
-        }
-        let shared = &self.shared;
-        let Some(mut st) = shared.try_lock_io() else {
-            return false;
-        };
-        if st.recovery_required {
-            return false;
-        }
-        let file = {
-            let index = lock(&shared.index);
-            match index
-                .entries
-                .iter()
-                .find(|e| e.durable && e.available && e.manifest.checkpoint == id)
-            {
-                Some(entry) => entry.file,
-                None => return false,
-            }
-        };
-        let name = disk_file_name(file);
-        let released = fsio::stat_at(&shared.uses, &name)
-            .ok()
-            .filter(FileInfo::managed)
-            .map_or(0, |info| info.size);
-        {
-            let stats = lock(&shared.stats);
-            let after_removal = stats.managed_bytes - stats.managed_bytes.min(released);
-            if after_removal > shared.budget_bytes || shared.budget_bytes - after_removal < 40 {
-                return false;
-            }
-        }
-        let mut bytes = [0u8; 40];
-        let words = [
-            history.last_used,
-            history.admitted_bytes,
-            u64::from(history.reused_at.is_some()),
-            history.reused_at.unwrap_or(0),
-        ];
-        for (i, word) in words.into_iter().enumerate() {
-            bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
-        }
-        let checksum = disk_checksum(&bytes[..32], id.0);
-        bytes[32..].copy_from_slice(&checksum.to_le_bytes());
-        // Use history is advisory: unlinking the old record before its
-        // replacement may lose recency on a crash, never restore
-        // eligibility. A partial file stays an orphan that recovery
-        // reclaims.
-        (|| -> Result<()> {
-            shared.remove(Area::Uses, &name)?;
-            shared.remove(Area::Temporary, &name)?;
-            let target = shared.create(&mut st, &name)?;
-            shared.write_file(&mut st, &target, &bytes)?;
-            shared.sync_file(&mut st, &target)?;
-            shared.rename(&mut st, Area::Uses, &name)?;
-            shared.sync(&mut st, &shared.uses)
-        })()
-        .is_ok()
+        self.shared.try_record_use_at(id, history, None)
     }
 
     /// Initialized, retained manifest storage the RAM ledger holds (inputs,
@@ -2828,17 +3020,19 @@ impl DiskStore {
     /// Admitted metadata of an available durable checkpoint, without a pin.
     pub fn describe(&self, checkpoint: CheckpointId) -> Result<Option<Arc<DiskDescription>>> {
         let index = lock(&self.shared.index);
-        let Some(entry) = index.entries.iter().find(|entry| {
+        let Some(entry_index) = index.entries.iter().position(|entry| {
             entry.durable && entry.available && entry.manifest.checkpoint == checkpoint
         }) else {
             return Ok(None);
         };
+        let entry = &index.entries[entry_index];
         let metadata = charge(&self.shared.ledger, std::mem::size_of::<DiskDescription>() + 64)?;
         Ok(Some(Arc::new(DiskDescription {
             manifest: entry.manifest.clone(),
             _manifest_metadata: entry.metadata.clone(),
             availability: entry.availability.clone(),
             store: Arc::downgrade(&self.shared),
+            entry_index,
             epoch: entry.epoch,
             token_count: entry.token_count,
             _metadata: metadata,
@@ -3227,31 +3421,39 @@ impl Drop for DiskStore {
 
 impl StoreShared {
     /// Startup discovery: managed bytes, manifests and their dependency
-    /// sizes, reference conflicts, then a namespace barrier.
+    /// sizes, reference conflicts, then a namespace barrier. Every managed
+    /// directory is listed once: the listing gives the managed bytes, each
+    /// dependency's size for [`Self::validate_references`] and the orphans
+    /// for the first sweep, so a file is stat'ed once per start
+    /// (Gufo #1934).
     fn discover(&self, mut recovered: Option<&mut DiskRecoveredTokens<'_>>) -> Result<()> {
         let mut stats = DiskStartupStats::default();
-        let mut manifest_count = 0usize;
-        for area in [Area::Manifests, Area::Chunks, Area::Private, Area::Temporary, Area::Uses] {
+        let mut listed = Some(Vec::new());
+        let list = |area: Area, stats: &mut DiskStartupStats| -> Result<_> {
+            let mut files = Vec::new();
             for (name, info) in self.scan(area)? {
-                if parse_name(&name).is_some() {
+                if let Some(id) = parse_name(&name) {
                     stats.managed_bytes = checked_add(stats.managed_bytes, info.size)?;
-                    if area == Area::Manifests {
-                        manifest_count += 1;
-                    }
+                    files.push((id, info));
                 }
             }
+            Ok(files)
+        };
+        let manifest_files = list(Area::Manifests, &mut stats)?;
+        let use_files = list(Area::Uses, &mut stats)?;
+        // No manifest references a temporary: each is a publication that
+        // never renamed.
+        for (id, info) in list(Area::Temporary, &mut stats)? {
+            list_orphan(&mut listed, Area::Temporary, id, &info);
         }
         let mut capacity = ResourceCharge::default();
         let mut entries: Vec<Entry> = Vec::new();
-        if manifest_count != 0 {
-            capacity = charge(&self.ledger, manifest_count * ENTRY_SLOT_BYTES)?;
-            entries.reserve_exact(manifest_count);
+        if !manifest_files.is_empty() {
+            capacity = charge(&self.ledger, manifest_files.len() * ENTRY_SLOT_BYTES)?;
+            entries.reserve_exact(manifest_files.len());
         }
         let mut next_epoch = 1;
-        for (name, info) in self.scan(Area::Manifests)? {
-            let Some(id) = parse_name(&name) else {
-                continue;
-            };
+        for &(id, info) in &manifest_files {
             let name = disk_file_name(id);
             match self.read_manifest(&name, &info, &mut stats) {
                 Ok(discovered) => {
@@ -3284,7 +3486,30 @@ impl StoreShared {
                 Err(error) => return Err(error),
             }
         }
-        self.validate_references(&mut entries, &mut stats)?;
+        let undecoded = stats.rejected_manifests;
+        self.validate_references(&mut entries, &mut stats, &mut listed)?;
+        // A manifest that did not decode names no payload, so the listing
+        // already knows its orphans. One rejected for its references leaves
+        // payload files only it named: the full sweep finds those.
+        if stats.rejected_manifests != undecoded {
+            listed = None;
+        }
+        if listed.is_some() {
+            let mut live = IdSet::new();
+            live.reserve(entries.len());
+            for entry in &entries {
+                live.insert(&entry.file);
+            }
+            // `uses/` is keyed by the manifest file id.
+            for (area, files) in [(Area::Manifests, &manifest_files), (Area::Uses, &use_files)] {
+                for (id, info) in files {
+                    if !live.contains(id) {
+                        list_orphan(&mut listed, area, *id, info);
+                    }
+                }
+            }
+        }
+
         // The claim index holds the surviving entries only: validation saw
         // every entry, rejected ones included, and a rejected first claim
         // must not become the row later publications agree with. Its
@@ -3297,7 +3522,11 @@ impl StoreShared {
         // Rejected manifests still own on-disk claims until durably
         // reclaimed; a new write could otherwise fill their missing
         // dependencies and resurrect conflicting checkpoints on restart.
-        self.lock_io().recovery_required = stats.rejected_manifests != 0;
+        {
+            let mut st = self.lock_io();
+            st.recovery_required = stats.rejected_manifests != 0;
+            st.listed_orphans = listed;
+        }
         // A process abort can leave unsynced renames or deletions in any
         // managed namespace. Persist it before exposing entries or spending
         // deletion credits.

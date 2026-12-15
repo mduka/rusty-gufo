@@ -786,6 +786,7 @@ pub(crate) fn cache_resources<E: TextEmbed>(
         pinned_bytes: None,
         copy_observed_rows: None,
         backing_metrics: None,
+        backing_limit: None,
         transfer_batch_size: 1,
         reassignment_batch_size: 1,
         release_host: None,

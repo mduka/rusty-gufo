@@ -228,7 +228,7 @@ struct Pool(Arc<PagePool<Fake>>);
 impl Pool {
     fn new(fake: Fake) -> Self {
         Self(
-            PagePool::new(Arc::new(fake), Box::new(|_| true), Box::new(|| u64::MAX), 0)
+            PagePool::new(Arc::new(fake), Box::new(|_| true), Box::new(|| u64::MAX), 0, None)
                 .expect("pool thread"),
         )
     }
@@ -237,7 +237,7 @@ impl Pool {
     /// demand, and released pages stay recycled while regions promise them.
     fn on_demand(fake: Fake) -> Self {
         Self(
-            PagePool::new(Arc::new(fake), Box::new(|_| false), Box::new(|| 0), 0)
+            PagePool::new(Arc::new(fake), Box::new(|_| false), Box::new(|| 0), 0, None)
                 .expect("pool thread"),
         )
     }

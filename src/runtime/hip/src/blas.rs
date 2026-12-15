@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::marker::PhantomData;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::deferred;
 use crate::error::{HipError, LaunchError};
@@ -1535,6 +1536,20 @@ impl Hasher for WordHasher {
 
 type PlanMap = HashMap<PlanKey, Option<Plan>, BuildHasherDefault<WordHasher>>;
 
+/// rocBLASLt keeps one lazy Tensile plan map, and the host allocations
+/// under it, for the whole process: two handles that resolve shapes at the
+/// same instant enter it concurrently, which aborted Gufo's server
+/// (`free(): unaligned chunk detected in tcache 2`, Gufo #1865). Planning on
+/// any [`BlasLt`] (heuristics, support checks, trial and timed launches,
+/// kernel names) holds this lock; launches of planned shapes take none.
+/// Each handle's own plans need no lock: `matmul` takes `&mut self` and a
+/// handle is not `Sync`, which also serializes its launches (Gufo #1899).
+static PLANNING: Mutex<()> = Mutex::new(());
+
+fn planning() -> MutexGuard<'static, ()> {
+    PLANNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// A hipBLASLt handle with a per-shape plan cache and a workspace on one
 /// stream. `Send`, not `Sync`.
 pub struct BlasLt {
@@ -1644,6 +1659,7 @@ impl BlasLt {
             if stream.is_recording() {
                 return Err(HipError::capture_violation("hipBLASLt planning").into());
             }
+            let _planning = planning();
             let plan = match self.describe(&key, policy) {
                 Some(draft)
                     if policy.trial_order(&draft.ranked, draft.capacity).is_some()
@@ -1674,6 +1690,8 @@ impl BlasLt {
         let Some(plan) = self.plans.get(&key).and_then(Option::as_ref) else {
             return Ok(None);
         };
+        // The lookup initialises the solution library: planning.
+        let _planning = planning();
         let mut name = vec![0u8; 256];
         loop {
             let mut length = 0u64;
@@ -1723,6 +1741,7 @@ impl BlasLt {
             if stream.is_recording() {
                 return Err(HipError::capture_violation("hipBLASLt planning").into());
             }
+            let _planning = planning();
             let plan = match self.describe(&key, policy) {
                 Some(draft) => match policy.trial_order(&draft.ranked, draft.capacity) {
                     Some(order) => {
@@ -1828,6 +1847,7 @@ impl BlasLt {
         if stream.is_recording() {
             return Err(HipError::capture_violation("hipBLASLt planning").into());
         }
+        let _planning = planning();
         let accumulate = key.1;
         let beta = if accumulate { 1.0f32 } else { 0.0 };
         let representative_key = ((*representative, A::TYPE, B::TYPE, C::TYPE), accumulate);

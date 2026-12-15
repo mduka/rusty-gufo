@@ -452,11 +452,12 @@ publication that fails before its manifest rename is attempted removes the
 payloads and temporary manifest it created, so a later write of the same
 shared chunk, as the persistence queue hands to a dependent, does not find
 the file taken; once the manifest may be durable, every byte stays an
-orphan as before. Recovery stats each distinct
-dependency file once and rejects owners with a missing, foreign-type or
-wrong-size dependency before the geometry, alias and duplicate-ID checks,
-which only complete owners take part in; an allocation failure aborts
-recovery (Gufo #1196). The startup RAM sizing counts the initialized vectors
+orphan as before. Opening the store lists each managed directory once:
+that listing counts the managed bytes, observes each distinct dependency
+file (no stat per dependency) and names the orphans (Gufo #1934). Recovery
+rejects owners with a missing, foreign-type or wrong-size dependency before
+the geometry, alias and duplicate-ID checks, which only complete owners
+take part in; an allocation failure aborts recovery (Gufo #1196). The startup RAM sizing counts the initialized vectors
 of recovered manifests once inside the budget (`owned_manifest_bytes`,
 `event=ram_admission`, Gufo #1194). Disk eviction is lineage-aware: superseded
 generated history first, then conversations not reused within one disk
@@ -490,8 +491,12 @@ directory with a lookup per file: manifests first, durably, then chunks,
 private files, use history (keyed by the manifest's file id) and
 temporaries, which no manifest references. A sweep removes each orphan with
 the status its directory listing observed instead of a second stat, since
-no path rewrites a file in place; the full scan after the sweeps sets the
-managed byte count again (Gufo #1576). Asking every manifest per file was
+no path rewrites a file in place, and the files it keeps set the managed
+byte count again (Gufo #1576, #1934). The first sweep after opening only
+removes the orphans the startup listing named; it lists the cache again
+when a publication or retirement ran first, recovery rejected a manifest
+for its references, or the listing found more than 65,536 orphans
+(Gufo #1934). Asking every manifest per file was
 O(files x references): in Gufo a 700k-file cache over 1.8k manifests held
 the store lock for over 15 minutes (Gufo #1472). The sets are an
 open-addressing `IdSet` hashed with `disk_file_hash`, one probe per

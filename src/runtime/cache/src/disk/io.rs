@@ -25,7 +25,7 @@ const F2FS: u32 = 0xF2F5_2010;
 const TMPFS: u32 = 0x0102_1994;
 
 /// What a file's status says about its identity (C++ `FileInfo`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FileInfo {
     pub(crate) device: u64,
     pub(crate) inode: u64,

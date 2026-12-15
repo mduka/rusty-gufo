@@ -253,9 +253,12 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             StopSequenceFilter::new(metadata.stop_sequences).map_err(Error::invalid)?;
         let client_id =
             if metadata.client_id.is_empty() { "anonymous".to_owned() } else { metadata.client_id };
+        // A timeout past the clock's range is no deadline, as Gufo
+        // saturates it at the clock's end (Gufo #1889).
         let deadline = metadata.deadline.or_else(|| {
             (!self.policy.request_timeout.is_zero())
-                .then(|| metadata.request_start + self.policy.request_timeout)
+                .then(|| metadata.request_start.checked_add(self.policy.request_timeout))
+                .flatten()
         });
         let shared = Arc::new(RequestShared {
             id: self.next_request_id.fetch_add(1, Ordering::Relaxed),

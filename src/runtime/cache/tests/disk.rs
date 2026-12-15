@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use gufo_cache::disk::{
     DISK_FORMAT_VERSION, DISK_WINDOW_FORMAT_VERSION, DiskComponent, DiskDescription, DiskFileId,
     DiskManifest, DiskPayload, DiskPublicationStats, DiskPublicationStep, DiskRetireResult,
-    DiskStagingAccess, DiskStore, DiskTokenStorage, DiskWriteBuffer, DiskWriteSource, DurableEntry,
-    IoFaults, MAX_MANIFEST_BYTES, decode_manifest, disk_checksum, disk_file_hash, disk_file_key,
-    disk_file_name, encode_manifest,
+    DiskStagingAccess, DiskStore, DiskTokenStorage, DiskUseHistory, DiskWriteBuffer,
+    DiskWriteSource, DurableEntry, IoFaults, MAX_MANIFEST_BYTES, decode_manifest, disk_checksum,
+    disk_file_hash, disk_file_key, disk_file_name, encode_manifest,
 };
 use gufo_cache::{
     CheckpointId, ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error,
@@ -1219,7 +1219,9 @@ fn verified_dependencies() {
 
 /// A descendant inherits its ancestor's chunk id, so one payload file has
 /// two owners. Retiring either owner must keep the file, and retiring the
-/// last must remove it (Gufo #1472).
+/// last must remove it (Gufo #1472). A description records use history at
+/// its entry's new position after a retirement moved it, and never for a
+/// retired publication or a new one with the same ID (Gufo #1886).
 #[test]
 fn retire_keeps_inherited_payload() {
     let ledger = ledger();
@@ -1248,15 +1250,119 @@ fn retire_keeps_inherited_payload() {
     let chunk_path = path.join("v2/chunks").join(disk_file_name(id(20)));
     let private_path =
         |checkpoint: u32| path.join("v2/private").join(disk_file_name(id(checkpoint + 100)));
+    let used = |last_used| DiskUseHistory { last_used, ..DiskUseHistory::default() };
     publish(7, true);
     publish(8, false);
+    let seven = store.describe(CheckpointId(7)).expect("describe").expect("seven");
+    let eight = store.describe(CheckpointId(8)).expect("describe").expect("eight");
     assert_eq!(store.try_retire(CheckpointId(7), 0).expect("retire"), DiskRetireResult::Retired);
+    // Retirement shifted its position.
+    assert!(eight.try_record_use(&used(42)));
+    assert_eq!(store.use_history(CheckpointId(8)).last_used, 42);
+    assert!(!seven.try_record_use(&used(43)));
     assert!(chunk_path.exists() && private_path(8).exists());
     assert!(!private_path(7).exists());
     assert_eq!(store.try_retire(CheckpointId(8), 0).expect("retire"), DiskRetireResult::Retired);
     assert!(!chunk_path.exists() && !private_path(8).exists());
+    publish(7, true);
+    // Same ID, new publication.
+    assert!(!seven.try_record_use(&used(44)));
+    assert_eq!(store.try_retire(CheckpointId(7), 0).expect("retire"), DiskRetireResult::Retired);
     store.check_claims_for_testing().expect("claims");
     assert_eq!(store.stats().managed_bytes, 0);
+}
+
+/// The first sweep after opening removes the orphans the startup listing
+/// found and does not list the cache again; anything that may have changed
+/// what is referenced sends it back to the full sweep
+/// (`FirstSweepUsesTheOpenListing`, Gufo #1934).
+#[test]
+fn first_sweep_uses_the_open_listing() {
+    let ledger = ledger();
+    let (_dir, path) = temp();
+    let chunk = vec![0x33u8; 8];
+    let mut private = [0u8; 16];
+    private[0] = 7;
+    let publish = |store: &DiskStore, checkpoint: u32| {
+        let mut m = manifest();
+        m.checkpoint = CheckpointId(u64::from(checkpoint));
+        m.tokens.resize(2, 0);
+        m.components[0].chunks[0] =
+            payload(id(checkpoint + 1), chunk.len() as u64, disk_checksum(&chunk, 0));
+        m.components[0].tail = None;
+        m.components[0].position.valid_rows = 2;
+        m.components[1].position.valid_rows = 2;
+        m.components[1].private_state =
+            Some(payload(id(checkpoint + 2), private.len() as u64, disk_checksum(&private, 0)));
+        let buffers = [
+            DiskWriteBuffer { private_file: false, file: id(checkpoint + 1), bytes: &chunk },
+            DiskWriteBuffer { private_file: true, file: id(checkpoint + 2), bytes: &private },
+        ];
+        store.publish(id(checkpoint), &m, &buffers).expect("publish");
+    };
+    let file = |name: &str, n: u32| path.join("v2").join(name).join(disk_file_name(id(n)));
+    let orphan = |name: &str, n: u32, bytes: usize| write(&file(name, n), &vec![b'x'; bytes]);
+    let live_bytes = {
+        let store = open(&ledger, &path, 1 << 30);
+        publish(&store, 400);
+        store.stats().managed_bytes
+    };
+    // One orphan per managed directory; the manifest does not decode.
+    orphan("manifests", 500, 64);
+    orphan("chunks", 501, 10);
+    orphan("private", 502, 11);
+    orphan("uses", 503, 12);
+    orphan("tmp", 504, 13);
+    let orphan_bytes = 64 + 10 + 11 + 12 + 13;
+    let live_bytes = {
+        let store = open(&ledger, &path, 1 << 30);
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(store.stats().rejected_manifests, 1);
+        assert_eq!(store.stats().managed_bytes, live_bytes + orphan_bytes);
+        // Not in the listing: only a sweep that lists the cache can see it.
+        orphan("chunks", 505, 14);
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclamation");
+        for (name, n) in
+            [("manifests", 500), ("chunks", 501), ("private", 502), ("uses", 503), ("tmp", 504)]
+        {
+            assert!(!file(name, n).exists(), "{name} {n}");
+        }
+        assert!(file("chunks", 505).exists());
+        assert!(
+            file("manifests", 400).exists()
+                && file("chunks", 401).exists()
+                && file("private", 402).exists()
+        );
+        assert_eq!(store.stats().managed_bytes, live_bytes);
+        // Recovery is complete: the rejected manifest no longer gates
+        // writes.
+        publish(&store, 410);
+        let two = store.stats().managed_bytes;
+        // Every later sweep lists the cache.
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclamation");
+        assert!(!file("chunks", 505).exists());
+        assert_eq!(store.stats().managed_bytes, two);
+        assert_eq!(store.entries().len(), 2);
+        two
+    };
+    // A retirement before the first sweep drops the listing: what it
+    // retired is gone, and the sweep sees files the listing never did.
+    orphan("chunks", 506, 15);
+    {
+        let store = open(&ledger, &path, 1 << 30);
+        assert_eq!(store.stats().managed_bytes, live_bytes + 15);
+        assert!(store.retire(CheckpointId(410)).expect("retire"));
+        orphan("private", 507, 16);
+        store.reclaim_orphans().expect("reclaim");
+        store.wait_for_reclamation().expect("reclamation");
+        assert!(!file("chunks", 506).exists() && !file("private", 507).exists());
+        assert!(file("chunks", 401).exists() && !file("chunks", 411).exists());
+        assert_eq!(store.entries().len(), 1);
+        let _ = store.retire(CheckpointId(400));
+        assert_eq!(store.stats().managed_bytes, 0);
+    }
 }
 
 /// Checkpoint `checkpoint` over chunk 20 (`chunk`) and private state

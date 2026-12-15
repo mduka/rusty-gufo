@@ -814,6 +814,114 @@ fn admission_race() {
     }
 }
 
+/// Resize admits or releases the difference of a converted host charge in
+/// one step: growth meets the same limits and `Reserve` faults as reserve
+/// and never shows as reserved bytes; a failure, injected or real, changes
+/// nothing (`ResizeAdmitsAndReleasesTheDifference`, Gufo #1929).
+#[test]
+fn resize_admits_and_releases_the_difference() {
+    let ledger = ResourceLedger::new(limits(256, 160, 64, 128));
+    let mut charge = charge(&ledger, METADATA, 40);
+    let copy = charge.clone();
+    charge.resize(100).unwrap();
+    let snapshot = ledger.snapshot();
+    assert_eq!(snapshot.bytes[METADATA.index()], 100);
+    assert_eq!(snapshot.reserved_bytes[METADATA.index()], 0);
+    assert!(snapshot.total_bytes == 100 && snapshot.ram_bytes == 100);
+    assert_eq!(snapshot.peak_bytes[METADATA.index()], 100);
+    assert_eq!(snapshot.peak_ram_bytes, 100);
+    // Copies share the accounting, so either one sees the new size.
+    let info = copy.info().unwrap();
+    assert!(info.bytes == 100 && !info.reserved);
+    // RAM is the binding limit here: 60 more fit, 61 do not.
+    let unchanged = ledger.snapshot();
+    exhausted(charge.resize(161));
+    assert!(ledger.snapshot() == unchanged && charge.info().unwrap().bytes == 100);
+    // An injected growth failure counts Reserve attempts, like reserve.
+    ledger.fail_after(LedgerStep::Reserve, 1).unwrap();
+    charge.resize(120).unwrap();
+    let unchanged = ledger.snapshot();
+    alloc(charge.resize(130));
+    assert!(ledger.snapshot() == unchanged && charge.info().unwrap().bytes == 120);
+    // Convert faults do not reach it, and shrinking cannot fail.
+    ledger.fail_after(LedgerStep::Convert, 0).unwrap();
+    ledger.fail_after(LedgerStep::Reserve, 0).unwrap();
+    charge.resize(30).unwrap();
+    let snapshot = ledger.snapshot();
+    assert!(snapshot.bytes[METADATA.index()] == 30 && snapshot.total_bytes == 30);
+    assert!(snapshot.ram_bytes == 30 && snapshot.peak_ram_bytes == 120);
+    alloc(charge.resize(31));
+    charge.resize(160).unwrap();
+    ledger.clear_faults();
+    assert_eq!(ledger.snapshot().ram_bytes, 160);
+    // The copy still holds the resized charge after this handle drops.
+    charge = ResourceCharge::default();
+    assert_eq!(ledger.snapshot().ram_bytes, 160);
+    drop(copy);
+    empty(&ledger);
+}
+
+/// A resized charge releases its current size, once, with its last copy
+/// (`ResizeReleasesWithTheLastCopy`).
+#[test]
+fn resize_releases_with_the_last_copy() {
+    let ledger = ResourceLedger::new(limits(256, 160, 64, 128));
+    {
+        let mut charge = charge(&ledger, METADATA, 40);
+        let copy = charge.clone();
+        charge.resize(100).unwrap();
+        charge = ResourceCharge::default();
+        assert_eq!(ledger.snapshot().ram_bytes, 100);
+        copy.resize(8).unwrap();
+        assert_eq!(ledger.snapshot().ram_bytes, 8);
+        drop(charge);
+    }
+    empty(&ledger);
+    // Staging grows against the staging limit and outside RAM.
+    {
+        let staging = charge(&ledger, STAGING, 16);
+        staging.resize(64).unwrap();
+        let snapshot = ledger.snapshot();
+        assert!(snapshot.bytes[STAGING.index()] == 64 && snapshot.ram_bytes == 0);
+        assert_eq!(snapshot.total_bytes, 64);
+        exhausted(staging.resize(65));
+        staging.resize(1).unwrap();
+        assert_eq!(ledger.snapshot().total_bytes, 1);
+    }
+    empty(&ledger);
+}
+
+/// Only an unpinned converted host charge resizes
+/// (`ResizeRejectsOtherHandles`).
+#[test]
+fn resize_rejects_other_handles() {
+    let ledger = ResourceLedger::new(limits(256, 256, 64, 128));
+    logic(ResourceCharge::default().resize(8));
+    let mut metadata = charge(&ledger, METADATA, 8);
+    invalid(metadata.resize(0));
+    // Pool backing and its assignments keep their block sizes.
+    let mut pool = charge(&ledger, FREE, 64);
+    logic(pool.resize(32));
+    let mut tail = pool.reserve_backing(TAIL).unwrap().convert().unwrap();
+    logic(tail.resize(32));
+    tail = ResourceCharge::default();
+    // A pin holds the bytes it pinned until it releases them.
+    let mut shared = ledger.reserve_shared(16).unwrap().convert().unwrap();
+    {
+        let _pin = shared.pin_persistence().unwrap();
+        logic(shared.resize(32));
+    }
+    shared.resize(32).unwrap();
+    assert_eq!(ledger.snapshot().bytes[CHUNK.index()], 32);
+    let unchanged = ledger.snapshot();
+    assert!(unchanged.bytes[METADATA.index()] == 8 && pool.info().unwrap().bytes == 64);
+    shared = ResourceCharge::default();
+    metadata = ResourceCharge::default();
+    pool = ResourceCharge::default();
+    drop((tail, shared, metadata, pool));
+    empty(&ledger);
+}
+
 /// A capture waiting for staged backing sleeps until backing comes back to
 /// the pool (`ComponentTextCache`'s staging wait with the RAM cache off),
 /// where Gufo polls every 20 ms. Metadata releases do not wake it.

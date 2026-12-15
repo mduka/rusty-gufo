@@ -478,13 +478,30 @@ pub struct DiskCatalogRankForTesting {
 }
 
 struct Bucket {
-    checkpoints: BTreeMap<u64, ResourceCharge>,
+    /// The referencing checkpoints, sorted. A flat array instead of a tree:
+    /// the bucket is probed and changed once per reference during recovery,
+    /// publication and every retirement, and a node per reference made each
+    /// of those an allocation and a cache miss (Gufo #1840). Declared before
+    /// `metadata`, so a dropped bucket frees its array before the charge
+    /// releases.
+    checkpoints: Vec<u64>,
     /// Payload bytes of the file, recorded with the first reference. The
     /// store's shared-geometry rule pins every reference's declared bytes
     /// across manifests, and recovery compares a declared size against the
     /// file, so the first value is true for every later sole owner.
     bytes: u64,
-    _metadata: ResourceCharge,
+    /// One charge for the bucket and its array: [`bucket_bytes`] of its
+    /// capacity (Gufo #1929). It follows the array's capacity, so the array
+    /// grows only after its charge does and the charge shrinks only after
+    /// the array frees.
+    metadata: ResourceCharge,
+}
+
+impl Bucket {
+    /// The position of `id` in the sorted references, or where it goes.
+    fn find(&self, id: u64) -> std::result::Result<usize, usize> {
+        self.checkpoints.binary_search(&id)
+    }
 }
 
 pub struct DiskCatalog {
@@ -510,10 +527,59 @@ pub struct DiskCatalog {
 
 const RECORD_BYTES: usize = size_of::<(u64, Record)>() + size_of::<((u64, u64), u64)>() + 128;
 const BUCKET_BYTES: usize = size_of::<(Key, Bucket)>() + 64;
-const REFERENCE_BYTES: usize = size_of::<(u64, ResourceCharge)>() + 64;
+/// One slot of a bucket's array. The bucket's own charge holds every slot,
+/// so a reference costs no allocation or charge of its own (Gufo #1929).
+const REFERENCE_BYTES: usize = size_of::<u64>();
+
+/// A bucket's charge for an array of `capacity` slots (`BucketBytes`).
+const fn bucket_bytes(capacity: usize) -> usize {
+    BUCKET_BYTES + capacity * REFERENCE_BYTES
+}
+
+/// The capacity a full array of `capacity` slots grows to (`Grown`).
+const fn grown(capacity: usize) -> usize {
+    if capacity == 0 { 1 } else { capacity * 2 }
+}
 
 fn charge(ledger: &ResourceLedger, size: usize) -> Result<ResourceCharge> {
     ledger.reserve(ResourceCategory::Metadata, size)?.convert()
+}
+
+/// Admits a full bucket's doubled array, then allocates it (`Grow`), and
+/// returns the bytes it added. A failed allocation returns the charge to
+/// the array the bucket keeps.
+fn grow(bucket: &mut Bucket) -> Result<usize> {
+    let references = &mut bucket.checkpoints;
+    let capacity = references.capacity();
+    let grown = grown(capacity);
+    bucket.metadata.resize(bucket_bytes(grown))?;
+    if references.try_reserve_exact(grown - references.len()).is_err() {
+        bucket.metadata.resize(bucket_bytes(capacity))?;
+        return Err(Error::Alloc);
+    }
+    debug_assert_eq!(references.capacity(), grown);
+    Ok((grown - capacity) * REFERENCE_BYTES)
+}
+
+/// Moves the references of a bucket that fills less than half its array
+/// into one of their own size, then releases the slots it freed (`Shrink`),
+/// and returns the bytes released. Removal must not fail: a bucket whose
+/// smaller array cannot be allocated keeps its array and its charge.
+fn shrink(bucket: &mut Bucket) -> usize {
+    let references = &mut bucket.checkpoints;
+    let capacity = references.capacity();
+    if references.len() * 2 >= capacity {
+        return 0;
+    }
+    let mut fitted = Vec::new();
+    if fitted.try_reserve_exact(references.len()).is_err() {
+        return 0;
+    }
+    fitted.extend_from_slice(references);
+    *references = fitted;
+    // Shrinking a converted metadata charge cannot fail.
+    let _ = bucket.metadata.resize(bucket_bytes(references.capacity()));
+    (capacity - references.capacity()) * REFERENCE_BYTES
 }
 
 impl DiskCatalog {
@@ -635,18 +701,15 @@ impl DiskCatalog {
         let _ = self.store.wait_for_reclamation();
         let admitted_bytes = self.admitted_bytes;
         let mut skipped = 0;
-        for (&id, record) in &mut self.records {
+        for record in self.records.values_mut() {
             if !record.use_dirty {
                 continue;
             }
-            if self.store.try_record_use_history(
-                CheckpointId(id),
-                &DiskUseHistory {
-                    last_used: record.used,
-                    admitted_bytes,
-                    reused_at: record.reused_at,
-                },
-            ) {
+            if record.description.try_record_use(&DiskUseHistory {
+                last_used: record.used,
+                admitted_bytes,
+                reused_at: record.reused_at,
+            }) {
                 record.use_dirty = false;
             } else {
                 skipped += 1;
@@ -869,47 +932,43 @@ impl DiskCatalog {
     fn add_dependency(&mut self, key: Key, id: u64, payload_bytes: u64) -> Result<()> {
         let key = ReverseKey(key);
         if !self.reverse.contains_key(&key) {
-            let metadata = charge(&self.ledger, BUCKET_BYTES)?;
-            self.reverse.insert(
-                key,
-                Bucket { checkpoints: BTreeMap::new(), bytes: 0, _metadata: metadata },
-            );
-            self.metadata_bytes += BUCKET_BYTES;
+            // A new bucket is admitted with the slot of its first reference.
+            let metadata = charge(&self.ledger, bucket_bytes(1))?;
+            let mut checkpoints = Vec::new();
+            checkpoints.try_reserve_exact(1).map_err(|_| Error::Alloc)?;
+            debug_assert_eq!(checkpoints.capacity(), 1);
+            self.reverse.insert(key, Bucket { checkpoints, bytes: 0, metadata });
+            self.metadata_bytes += bucket_bytes(1);
         }
-        if self.reverse.get(&key).is_some_and(|bucket| bucket.checkpoints.contains_key(&id)) {
-            return Ok(());
-        }
-        let reference = charge(&self.ledger, REFERENCE_BYTES);
         let bucket = self.reverse.get_mut(&key).ok_or(Error::Logic("dependency bucket"))?;
-        match reference {
-            Ok(reference) => {
-                bucket.checkpoints.insert(id, reference);
-                self.metadata_bytes += REFERENCE_BYTES;
-                match bucket.checkpoints.len() {
-                    1 => {
-                        bucket.bytes = payload_bytes;
-                        if let Some(record) = self.records.get_mut(&id) {
-                            record.unique_bytes += payload_bytes;
-                        }
-                    }
-                    2 => {
-                        let other = bucket.checkpoints.keys().copied().find(|&owner| owner != id);
-                        if let Some(record) = other.and_then(|other| self.records.get_mut(&other)) {
-                            record.unique_bytes -= bucket.bytes;
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            Err(error) => {
-                if bucket.checkpoints.is_empty() {
-                    self.reverse.remove(&key);
-                    self.metadata_bytes -= BUCKET_BYTES;
-                }
-                Err(error)
-            }
+        let Err(at) = bucket.find(id) else {
+            return Ok(());
+        };
+        // Admission stays per reference: a reference that finds its bucket
+        // full grows it, and a failure leaves the references before it
+        // admitted for the caller's erase to release. Within the capacity
+        // the insertion neither allocates nor fails.
+        if bucket.checkpoints.len() == bucket.checkpoints.capacity() {
+            self.metadata_bytes += grow(bucket)?;
         }
+        bucket.checkpoints.insert(at, id);
+        match bucket.checkpoints.len() {
+            1 => {
+                bucket.bytes = payload_bytes;
+                if let Some(record) = self.records.get_mut(&id) {
+                    record.unique_bytes += payload_bytes;
+                }
+            }
+            2 => {
+                let first = bucket.checkpoints[0];
+                let other = if first == id { bucket.checkpoints[1] } else { first };
+                if let Some(record) = self.records.get_mut(&other) {
+                    record.unique_bytes -= bucket.bytes;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The reverse of [`Self::add_dependency`]: the departing sole owner
@@ -921,12 +980,12 @@ impl DiskCatalog {
         let Some(bucket) = self.reverse.get_mut(&key) else {
             return;
         };
-        let was = bucket.checkpoints.len();
-        if bucket.checkpoints.remove(&id).is_some() {
-            self.metadata_bytes -= REFERENCE_BYTES;
+        if let Ok(at) = bucket.find(id) {
+            let was = bucket.checkpoints.len();
+            bucket.checkpoints.remove(at);
             let owner = match was {
                 1 => Some(id),
-                2 => bucket.checkpoints.keys().next().copied(),
+                2 => bucket.checkpoints.first().copied(),
                 _ => None,
             };
             if let Some(record) = owner.and_then(|owner| self.records.get_mut(&owner)) {
@@ -938,8 +997,11 @@ impl DiskCatalog {
             }
         }
         if bucket.checkpoints.is_empty() {
+            self.metadata_bytes -= bucket_bytes(bucket.checkpoints.capacity());
+            // The removed bucket frees its array before the charge releases.
             self.reverse.remove(&key);
-            self.metadata_bytes -= BUCKET_BYTES;
+        } else {
+            self.metadata_bytes -= shrink(bucket);
         }
     }
 
@@ -966,9 +1028,15 @@ impl DiskCatalog {
         let manifest = description.manifest();
         let mut bytes = store_bytes(manifest) + RECORD_BYTES;
         let _ = dependencies(manifest, |private, file, _| {
-            bytes += REFERENCE_BYTES;
-            if !self.reverse.contains_key(&ReverseKey((private, file))) {
-                bytes += BUCKET_BYTES;
+            match self.reverse.get(&ReverseKey((private, file))) {
+                None => bytes += bucket_bytes(1),
+                // A full bucket grows for the new reference.
+                Some(bucket) => {
+                    let capacity = bucket.checkpoints.capacity();
+                    if bucket.checkpoints.len() == capacity {
+                        bytes += (grown(capacity) - capacity) * REFERENCE_BYTES;
+                    }
+                }
             }
             Ok(())
         });
@@ -1320,7 +1388,7 @@ impl DiskCatalog {
         let Some(bucket) = self.reverse.get(&ReverseKey((private_file, file))) else {
             return;
         };
-        let ids: Vec<u64> = bucket.checkpoints.keys().copied().collect();
+        let ids = bucket.checkpoints.clone();
         for id in ids {
             let Some(record) = self.records.get_mut(&id) else {
                 continue;
@@ -1461,6 +1529,24 @@ impl DiskCatalog {
     /// catalog has already seen.
     #[cfg(feature = "testing")]
     pub fn records_for_testing(&self) -> Vec<DiskCatalogRankForTesting> {
+        // Each bucket's charge holds its array's capacity, and the ids are
+        // sorted for the binary search. The catalog counts exactly what its
+        // buckets and records charge.
+        let mut counted = self.tries.bytes;
+        for bucket in self.reverse.values() {
+            let charged = bucket.metadata.info().expect("bucket charge");
+            assert!(
+                !bucket.checkpoints.is_empty()
+                    && charged.category == ResourceCategory::Metadata
+                    && !charged.reserved
+                    && charged.bytes == bucket_bytes(bucket.checkpoints.capacity())
+                    && bucket.checkpoints.windows(2).all(|pair| pair[0] < pair[1]),
+                "catalog bucket diverged from its references"
+            );
+            counted += charged.bytes;
+        }
+        counted += self.records.values().map(|record| record.footprint).sum::<usize>();
+        assert_eq!(counted, self.metadata(), "catalog metadata diverged from its charges");
         self.records
             .iter()
             .map(|(&id, record)| {

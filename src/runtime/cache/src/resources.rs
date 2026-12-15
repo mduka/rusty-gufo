@@ -114,6 +114,9 @@ pub type CommitBacking = Arc<dyn Fn(usize) -> Result<()> + Send + Sync>;
 pub type PinnedBytes = Arc<dyn Fn() -> usize + Send + Sync>;
 pub type ReleaseHost = Arc<dyn Fn(usize) -> usize + Send + Sync>;
 pub type BackingMetricsFn = Arc<dyn Fn() -> BackingMetrics + Send + Sync>;
+/// The reserve that stops the backing from growing now (`host_reserve`,
+/// `own_share` or `device_heap_reserve`), or `None`.
+pub type BackingLimit = Arc<dyn Fn() -> Option<&'static str> + Send + Sync>;
 /// Installs (`Some`) or removes (`None`) the serving layer's eviction for
 /// pages sessions borrow back.
 pub type SetShed = Arc<dyn Fn(Option<Shed>) + Send + Sync>;
@@ -216,6 +219,10 @@ pub struct ComponentCacheResources<A: Adapter + ?Sized> {
     pub pinned_bytes: Option<PinnedBytes>,
     pub copy_observed_rows: Option<CopyRows>,
     pub backing_metrics: Option<BackingMetricsFn>,
+    /// Optional: the reserve that stops the backing from growing now. A
+    /// capture refused below the budget names it (`backing_limit`,
+    /// Gufo #1903).
+    pub backing_limit: Option<BackingLimit>,
     /// At most this many transfers of one capture or restore are in flight
     /// before waiting (16 at most).
     pub transfer_batch_size: usize,
@@ -418,6 +425,8 @@ impl<A: Adapter + ?Sized> CaptureStorage<A> for BlockStorage {
 struct Limited {
     refused: Option<Instant>,
     active: bool,
+    /// The reserve that refused growth while `active`.
+    kind: &'static str,
     /// A registration was charged to the device heap; later segments are
     /// checked against the reserve before they commit.
     charged: bool,
@@ -518,11 +527,12 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
             let floor = gufo_mem::host_free_floor_bytes();
             let refuse = {
                 let warn = hooks.warn.clone();
-                move |limited: &mut Limited, reason: String| {
+                move |limited: &mut Limited, kind: &'static str, detail: String| {
                     if !limited.active {
-                        warn(&format!("{SCHEMA} event=backing_limited reason={reason}"));
+                        warn(&format!("{SCHEMA} event=backing_limited reason={kind} {detail}"));
                     }
                     limited.active = true;
+                    limited.kind = kind;
                     limited.refused = Some(Instant::now());
                     false
                 }
@@ -570,9 +580,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     if ceiling < bytes {
                         return refuse(
                             &mut limited,
-                            format!(
-                                "host_reserve segment_bytes={bytes} host_headroom_bytes={ceiling}"
-                            ),
+                            "host_reserve",
+                            format!("segment_bytes={bytes} host_headroom_bytes={ceiling}"),
                         );
                     }
                     // Host pages beside state pages: within the cache's own
@@ -583,7 +592,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     {
                         return refuse(
                             &mut limited,
-                            format!("own_share segment_bytes={bytes} committed_bytes={committed}"),
+                            "own_share",
+                            format!("segment_bytes={bytes} committed_bytes={committed}"),
                         );
                     }
                     if !limited.charged {
@@ -597,8 +607,9 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     }
                     refuse(
                         &mut limited,
+                        "device_heap_reserve",
                         format!(
-                            "device_heap_reserve segment_bytes={bytes} device_heap_free_bytes={}",
+                            "segment_bytes={bytes} device_heap_free_bytes={}",
                             free.unwrap_or(0)
                         ),
                     )
@@ -622,8 +633,9 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                     }
                     refuse(
                         &mut limited,
+                        "device_heap_reserve",
                         format!(
-                            "device_heap_reserve segment_bytes={bytes} device_heap_free_bytes={before} device_heap_after_bytes={after}"
+                            "segment_bytes={bytes} device_heap_free_bytes={before} device_heap_after_bytes={after}"
                         ),
                     )
                 }) as crate::backing::KeepSegment
@@ -670,7 +682,8 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
                             } else {
                                 gufo_mem::host_available_bytes()
                             };
-                            free >= floor.saturating_add(bytes as u64)
+                            free >= floor
+                                && free - floor >= bytes as u64
                                 && (!loaded
                                     || gufo_mem::can_create_pages_without_reclaim(bytes as u64))
                                 && (ceiling >= bytes || state.outstanding_bytes() >= bytes)
@@ -928,6 +941,11 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         })
     };
 
+    let backing_limit: BackingLimit = Arc::new(move || {
+        let limited = lock(&limited);
+        limited.active.then_some(limited.kind)
+    });
+
     let report = BarrierReport { info: hooks.info.clone() };
     let owner: Arc<dyn Any + Send + Sync> = Arc::new((pool, backing.owner, report));
     Ok(ComponentCacheResources {
@@ -950,6 +968,7 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
         pinned_bytes: None,
         copy_observed_rows: backing.copy_observed_rows,
         backing_metrics: Some(backing_metrics),
+        backing_limit: Some(backing_limit),
         transfer_batch_size: 16,
         reassignment_batch_size: 16,
         release_host: Some(release_host),

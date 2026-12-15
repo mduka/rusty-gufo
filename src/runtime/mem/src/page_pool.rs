@@ -11,7 +11,11 @@
 //! region that unmaps pages cancels the work into them that a settle took,
 //! waiting only for work that settle launched; a settle waits for another
 //! thread's only where that one may run its work; and the barrier alone
-//! serves maps, parks and captures ([`PagePool::settle_barrier`]).
+//! serves maps, parks and captures ([`PagePool::settle_barrier`]). As of
+//! gufo-org/gufo#1363, reclaim stops while the page cache it evicted is
+//! read back, and warm-up pages past the high watermark need twice the free
+//! floor; the refault window is checked at the pool's existing wakes, not
+//! on a timer of its own.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -22,7 +26,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::backend::{PageFixup, StateBackend};
-use crate::ledger::{PAGE_BYTES, StateLedger};
+use crate::ledger::{PAGE_BYTES, StateLedger, host_free_floor_bytes};
 use crate::region::Region;
 use crate::remap_barrier::RemapBarrier;
 
@@ -32,6 +36,11 @@ pub type MayCreate = Box<dyn Fn(u64) -> bool + Send + Sync>;
 
 /// MemAvailable ([`crate::host_available_bytes`] on a real host).
 pub type HostAvailable = Box<dyn Fn() -> u64 + Send + Sync>;
+
+/// The host's cumulative refaulted file bytes
+/// ([`crate::host_refaulted_file_bytes`] on a real host); `None` means no
+/// counter, and so no brake on reclaim.
+pub type Refaulted = Box<dyn Fn() -> Option<u64> + Send + Sync>;
 
 /// Something that holds pool pages it can give up: the RAM cache, whose
 /// payloads live in pool pages (`PageLender`). [`PageLender::lend`] frees up
@@ -59,6 +68,10 @@ pub struct PagePoolStats {
     pub created_ahead: usize,
     /// Background creations skipped because the host was below its floor.
     pub skipped_below_floor: usize,
+    /// Pages created beyond the free 2 MiB blocks, by reclaim.
+    pub created_by_reclaim: usize,
+    /// Times reclaim stopped because the page cache it evicted was read back.
+    pub reclaim_brakes: usize,
     /// Pages the RAM cache lent to regions, and pages back with it.
     pub lent: usize,
     pub returned: usize,
@@ -359,6 +372,20 @@ struct PoolState<B: StateBackend> {
     created_on_demand: usize,
     created_ahead: usize,
     skipped_below_floor: usize,
+    created_by_reclaim: usize,
+    reclaim_brakes: usize,
+    /// The open refault window: bytes reclaimed in it (zero: none open),
+    /// the refault counter at its start, when it opened and when it was
+    /// last checked.
+    window_reclaimed: u64,
+    window_refault_base: u64,
+    window_start: Instant,
+    window_checked: Instant,
+    reclaim_paused_until: Option<Instant>,
+    /// Pages a refault brake outside the pool thread took from the free
+    /// pages; the pool thread gives them back (a release may wait for the
+    /// device). Not pooled any more.
+    surplus: Vec<B::Page>,
     lent: usize,
     returned: usize,
 }
@@ -395,10 +422,13 @@ impl<B: StateBackend> PoolState<B> {
 /// background floor, and maps rows ahead of each region's frontier, so the
 /// scheduler normally finds its rows mapped and makes no device call. Below
 /// the floor it takes pages the RAM cache lends ([`PageLender`]) before it
-/// creates any: a new page then comes from reclaim and compaction. The pool
-/// never holds more free pages than regions have promised but not mapped:
-/// with demand mapping, the host never commits more than it did with all
-/// state allocated up front.
+/// creates any: a new page then comes from reclaim and compaction. Reclaim
+/// stops for a while once the cache it evicted is read back (workingset
+/// refaults): that cache held files in use, and the pool then gives back its
+/// pages beyond the high watermark. Cache no one reads again stays evicted.
+/// The pool never holds more free pages than regions have promised but not
+/// mapped: with demand mapping, the host never commits more than it did
+/// with all state allocated up front.
 ///
 /// The thread holds the pool: [`PagePool::stop`] ends it, after which the
 /// pool drops with its last holder.
@@ -407,6 +437,7 @@ pub struct PagePool<B: StateBackend> {
     may_create: MayCreate,
     host_available: HostAvailable,
     floor_bytes: u64,
+    refaulted: Option<Refaulted>,
     state: Mutex<PoolState<B>>,
     wake: Condvar,
     idle: Condvar,
@@ -575,7 +606,9 @@ impl<B: StateBackend> PagePool<B> {
     /// Free pages kept for map-ahead and first writes.
     pub const LOW_PAGES: usize = 256;
     pub const HIGH_PAGES: usize = 512;
-    /// The working set created at load: 8 GiB, about 200 ms.
+    /// The working set created at load: 8 GiB, about 200 ms. Pages beyond
+    /// the high watermark are made only while the host keeps twice its free
+    /// floor: a 100+ GiB model on a 128 GiB host leaves too little.
     pub const WARM_CAP_BYTES: usize = 8 << 30;
     /// Pages taken from lenders per pass: 128 MiB, a bounded eviction.
     pub const BORROW_BATCH_PAGES: usize = 64;
@@ -586,22 +619,39 @@ impl<B: StateBackend> PagePool<B> {
     /// queue them once their unmap returned, which waits for the device's
     /// work in flight.
     pub const ALIAS_WAIT: Duration = Duration::from_millis(250);
+    /// Refaults are checked at most this often while pages made by reclaim
+    /// may still be given back, for at most [`Self::REFAULT_WINDOW`] after
+    /// the first of them (`kRefaultCheck`, `kRefaultWindow`). Gufo checks
+    /// on a timer of this period; here the pool checks at the wakes it
+    /// already has (see [`PagePool::check_refaults`]).
+    pub const REFAULT_CHECK: Duration = Duration::from_millis(250);
+    pub const REFAULT_WINDOW: Duration = Duration::from_secs(600);
+    /// Reclaim stops once the refaulted bytes reach a quarter of the bytes
+    /// reclaimed (at least [`Self::REFAULT_MIN_BYTES`], at most
+    /// [`Self::REFAULT_CAP_BYTES`]), for [`Self::RECLAIM_PAUSE`].
+    pub const REFAULT_MIN_BYTES: u64 = 32 << 20;
+    pub const REFAULT_CAP_BYTES: u64 = 512 << 20;
+    pub const RECLAIM_PAUSE: Duration = Duration::from_secs(60);
 
     /// A pool over `backend` and its thread. `may_create(bytes)`: pages can
     /// be made from free 2 MiB blocks without reclaim; `host_available`
     /// reads MemAvailable; below `floor_bytes` of it no page comes from
-    /// reclaim.
+    /// reclaim. `refaulted` reads the host's cumulative refaulted file
+    /// bytes; `None`, or one returning nothing, means no brake on reclaim.
     pub fn new(
         backend: Arc<B>,
         may_create: MayCreate,
         host_available: HostAvailable,
         floor_bytes: u64,
+        refaulted: Option<Refaulted>,
     ) -> std::io::Result<Arc<Self>> {
+        let now = Instant::now();
         let pool = Arc::new(Self {
             backend,
             may_create,
             host_available,
             floor_bytes,
+            refaulted,
             state: Mutex::new(PoolState {
                 free: Vec::new(),
                 recycled: Vec::new(),
@@ -614,6 +664,14 @@ impl<B: StateBackend> PagePool<B> {
                 created_on_demand: 0,
                 created_ahead: 0,
                 skipped_below_floor: 0,
+                created_by_reclaim: 0,
+                reclaim_brakes: 0,
+                window_reclaimed: 0,
+                window_refault_base: 0,
+                window_start: now,
+                window_checked: now,
+                reclaim_paused_until: None,
+                surplus: Vec::new(),
                 lent: 0,
                 returned: 0,
             }),
@@ -804,6 +862,8 @@ impl<B: StateBackend> PagePool<B> {
             created_on_demand: state.created_on_demand,
             created_ahead: state.created_ahead,
             skipped_below_floor: state.skipped_below_floor,
+            created_by_reclaim: state.created_by_reclaim,
+            reclaim_brakes: state.reclaim_brakes,
             lent: state.lent,
             returned: state.returned,
             fixups,
@@ -815,18 +875,115 @@ impl<B: StateBackend> PagePool<B> {
 
     /// A new page for a lender, never one of the free pages (the regions'
     /// working set; a restore right after load that found them gone made
-    /// its pages on the scheduler thread). Made only from free 2 MiB blocks
-    /// above the free floor, or, with `may_reclaim` (while loading, when a
-    /// compaction stall costs nothing), while MemAvailable stays above the
-    /// background floor (`AcquireForLender`).
+    /// its pages on the scheduler thread). Made from free 2 MiB blocks above
+    /// the free floor, or, with `may_reclaim` (while loading, when a
+    /// compaction stall costs nothing), by reclaim while MemAvailable stays
+    /// above the background floor and reclaim is not paused by refaults
+    /// (`AcquireForLender`).
     pub fn acquire_for_lender(&self, may_reclaim: bool) -> Option<B::Page> {
-        if !(self.may_create)(PAGE_BYTES as u64)
-            && !(may_reclaim
-                && (self.host_available)() >= self.floor_bytes.saturating_add(PAGE_BYTES as u64))
-        {
+        if (self.may_create)(PAGE_BYTES as u64) {
+            return self.backend.create_page();
+        }
+        if !may_reclaim {
             return None;
         }
-        self.backend.create_page()
+        {
+            let mut state = self.lock();
+            // Each reclaim evaluates the open refault window first (Gufo
+            // leaves this to its pool thread's timer): a page is never made
+            // by reclaim once its refaults are due to stop it.
+            let now = Instant::now();
+            let surplus = self.check_refaults(&mut state, now);
+            if !surplus.is_empty() {
+                state.surplus.extend(surplus);
+                self.wake.notify_one();
+            }
+            if !self.may_reclaim(&state, now) {
+                return None;
+            }
+        }
+        let page = self.backend.create_page()?;
+        self.note_reclaimed(&mut self.lock(), Instant::now());
+        Some(page)
+    }
+
+    /// Whether a page may be made by reclaim now: MemAvailable above the
+    /// floor and no refault pause (`MayReclaim`). With the pool lock.
+    fn may_reclaim(&self, state: &PoolState<B>, now: Instant) -> bool {
+        state.reclaim_paused_until.is_none_or(|until| now >= until)
+            && (self.host_available)() >= self.floor_bytes.saturating_add(PAGE_BYTES as u64)
+    }
+
+    /// Counts a page made by reclaim, opening a refault window
+    /// (`NoteReclaimed`). With the pool lock.
+    fn note_reclaimed(&self, state: &mut PoolState<B>, now: Instant) {
+        state.created_by_reclaim += 1;
+        let Some(refaulted) = &self.refaulted else {
+            return;
+        };
+        if state.window_reclaimed == 0 {
+            let Some(base) = refaulted() else {
+                return;
+            };
+            state.window_refault_base = base;
+            state.window_start = now;
+            state.window_checked = now;
+        }
+        state.window_reclaimed += PAGE_BYTES as u64;
+    }
+
+    /// Closes or brakes the open refault window, at most once per
+    /// [`Self::REFAULT_CHECK`], and returns the pages beyond the high
+    /// watermark to give back after a brake (`CheckRefaults`). With the
+    /// pool lock. Gufo checks on a 250 ms timer for the window's ten
+    /// minutes; here every wake the pool already has checks it (its thread's
+    /// loop: each job, each page it makes, its one-second idle wait and its
+    /// waits below the floor) and each reclaim for a lender, so a brake
+    /// comes within a second instead of 250 ms, and no timer wakes the CPU
+    /// for it.
+    fn check_refaults(&self, state: &mut PoolState<B>, now: Instant) -> Vec<B::Page> {
+        let mut surplus = Vec::new();
+        let Some(refaulted) = &self.refaulted else {
+            return surplus;
+        };
+        if state.window_reclaimed == 0
+            || now.saturating_duration_since(state.window_checked) < Self::REFAULT_CHECK
+        {
+            return surplus;
+        }
+        state.window_checked = now;
+        let total = refaulted();
+        let read_back = total.map_or(0, |total| total.saturating_sub(state.window_refault_base));
+        if read_back
+            < (state.window_reclaimed / 4).clamp(Self::REFAULT_MIN_BYTES, Self::REFAULT_CAP_BYTES)
+        {
+            // Cache not read back within the window was cold: its pages
+            // stay.
+            if total.is_none()
+                || now.saturating_duration_since(state.window_start) >= Self::REFAULT_WINDOW
+            {
+                state.window_reclaimed = 0;
+            }
+            return surplus;
+        }
+        // The evicted cache held files in use: stop evicting more, and give
+        // back the pages made from it beyond the high watermark so they can
+        // return.
+        state.reclaim_brakes += 1;
+        state.reclaim_paused_until = Some(now + Self::RECLAIM_PAUSE);
+        state.warm_bytes = 0;
+        let mut pages = state.window_reclaimed / PAGE_BYTES as u64;
+        while pages > 0 && state.pooled() > Self::HIGH_PAGES {
+            let page =
+                if state.recycled.is_empty() { state.free.pop() } else { state.recycled.pop() };
+            if let Some(page) = page {
+                StateLedger::process().remove_pooled(PAGE_BYTES);
+                surplus.push(page);
+            }
+            pages -= 1;
+        }
+        state.window_reclaimed = 0;
+        surplus
     }
 
     /// Takes back a page that is mapped nowhere (any more) and was not
@@ -1630,6 +1787,20 @@ impl<B: StateBackend> PagePool<B> {
         let ledger = StateLedger::process();
         let mut state = self.lock();
         while !state.stop {
+            let mut surplus = std::mem::take(&mut state.surplus);
+            surplus.extend(self.check_refaults(&mut state, Instant::now()));
+            if !surplus.is_empty() {
+                drop(state);
+                // A page the cache lent goes back to it; the others to the
+                // driver.
+                for page in surplus {
+                    if let Err(page) = self.return_home(page) {
+                        drop(page);
+                    }
+                }
+                state = self.lock();
+                continue;
+            }
             if let Some((_, job)) = state.jobs.pop_first() {
                 state.busy = true;
                 drop(state);
@@ -1670,11 +1841,16 @@ impl<B: StateBackend> PagePool<B> {
             let free = state.pooled();
             if free < state.target_free_pages() {
                 // Free 2 MiB blocks first: a page made from them costs no
-                // reclaim. Pages from reclaim (possibly compaction) only for
-                // the warm-up at load, or when writers would otherwise make
-                // them on their own threads, and never below the floor of
-                // MemAvailable.
-                let mut create = (self.may_create)(PAGE_BYTES as u64);
+                // reclaim. Warm-up pages past the high watermark also leave
+                // the free floor free a second time: on a 128 GiB host whose
+                // model left 25 GB free, an 8 GiB warm-up from free blocks
+                // alone brought memory pressure (PSI full 28%) and compaction
+                // stalls into serving.
+                let mut create = (self.may_create)(if free >= Self::HIGH_PAGES {
+                    (PAGE_BYTES as u64).saturating_add(host_free_floor_bytes())
+                } else {
+                    PAGE_BYTES as u64
+                });
                 if !create && free < Self::LOW_PAGES {
                     // Otherwise take pages the RAM cache borrowed from the
                     // promised state: a map, no new memory. Only up to the
@@ -1688,15 +1864,28 @@ impl<B: StateBackend> PagePool<B> {
                         continue;
                     }
                 }
-                create = create
-                    || ((state.warm_bytes > 0 || free < Self::LOW_PAGES)
-                        && (self.host_available)()
-                            >= self.floor_bytes.saturating_add(PAGE_BYTES as u64));
+                // Pages from reclaim (possibly compaction) only for the
+                // warm-up at load, or when writers would otherwise make them
+                // on their own threads, never below the floor of
+                // MemAvailable, and not while the cache evicted last is
+                // being read back (check_refaults).
+                let mut by_reclaim = false;
+                if !create
+                    && (state.warm_bytes > 0 || free < Self::LOW_PAGES)
+                    && self.may_reclaim(&state, Instant::now())
+                {
+                    create = true;
+                    by_reclaim = true;
+                }
                 if !create {
                     // Writers take pooled or on-demand pages. Look again
                     // once memory may have freed.
                     state.skipped_below_floor += 1;
                     state.warm_bytes = 0;
+                    // Nothing more this thread can do until memory frees:
+                    // drain() must not wait for a refill that may never
+                    // come.
+                    self.idle.notify_all();
                     state = self
                         .wake
                         .wait_timeout_while(state, Duration::from_millis(250), |state| {
@@ -1711,6 +1900,7 @@ impl<B: StateBackend> PagePool<B> {
                 state = self.lock();
                 let Some(page) = page else {
                     state.warm_bytes = 0;
+                    self.idle.notify_all();
                     state = self
                         .wake
                         .wait_timeout_while(state, Duration::from_millis(250), |state| {
@@ -1723,6 +1913,9 @@ impl<B: StateBackend> PagePool<B> {
                 state.free.push(page);
                 ledger.add_pooled(PAGE_BYTES);
                 state.created_ahead += 1;
+                if by_reclaim {
+                    self.note_reclaimed(&mut state, Instant::now());
+                }
                 state.warm_bytes = state.warm_bytes.saturating_sub(PAGE_BYTES);
                 continue;
             }
@@ -1751,6 +1944,11 @@ impl<B: StateBackend> PagePool<B> {
             self.idle.notify_all();
             // Regions notify when they reserve or release; the timeout covers
             // mapped bytes that change the target without a notification.
+            // Gufo shortens this wait to its 250 ms refault check while a
+            // refault window is open, and wakes it when one opens; this pool
+            // keeps its one-second wait and checks the window when it ends,
+            // as at every other wake (check_refaults): no timer of its own,
+            // since CPU wakeups cost the GPU clock on gfx1151.
             state = self
                 .wake
                 .wait_timeout_while(state, Duration::from_secs(1), |state| {

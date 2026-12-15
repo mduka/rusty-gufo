@@ -1505,6 +1505,202 @@ fn catalog_admission_failures() {
     }
 }
 
+/// A reference joining a file another record already holds grows that
+/// file's array. A failure anywhere in tracking leaves the first record's
+/// references as they were; the shared bucket may keep the slot it grew,
+/// half full, and then the ledger holds exactly the slot the catalog counts
+/// (`CatalogSharedReferenceAllocationFailures`, Gufo #1840, #1929). Gufo
+/// fails allocations; Rust cannot inject those without a global allocator,
+/// so this fails the ledger's admissions, the bucket growth's included.
+#[test]
+fn catalog_shared_reference_admission_failures() {
+    let mut f = Tiered::new();
+    f.append(8, 4);
+    let first = f.capture();
+    let a = f.publish(&first, true, None);
+    f.append(8, 8);
+    let second = f.capture();
+    let b = f.publish(&second, false, None);
+    assert_eq!(a.manifest().components[0].chunks[0], b.manifest().components[0].chunks[0]);
+    let baseline = f.ledger.snapshot().total_bytes;
+    let metadata = f.catalog().metadata_bytes();
+    // Each shared bucket holds one reference in one slot and grows to two.
+    let shared: usize = a
+        .manifest()
+        .components
+        .iter()
+        .flat_map(|component| &component.chunks)
+        .map(|chunk| {
+            b.manifest()
+                .components
+                .iter()
+                .flat_map(|other| &other.chunks)
+                .filter(|other| other.file == chunk.file)
+                .count()
+        })
+        .sum();
+    assert!(shared > 0);
+    let slot = shared * size_of::<u64>();
+    let mut completed = false;
+    let mut failure = 0;
+    while failure < 512 && !completed {
+        f.ledger.fail_after(LedgerStep::Reserve, failure).expect("fault");
+        let tracked = {
+            let mut index = lock(&f.index);
+            f.catalog().track(second.id(), &mut index, &mut |_| Ok(()))
+        };
+        f.ledger.clear_faults();
+        match tracked {
+            Ok(()) => completed = true,
+            Err(error) => {
+                assert!(error.is_alloc(), "{error}");
+                let catalog = f.catalog();
+                let bytes = catalog.metadata_bytes();
+                assert!(catalog.size() == 1 && bytes >= metadata && bytes <= metadata + slot);
+                assert_eq!(f.ledger.snapshot().total_bytes - baseline, bytes - metadata);
+                catalog.records_for_testing();
+            }
+        }
+        failure += 1;
+    }
+    assert!(completed && f.catalog().size() == 2);
+    f.catalog().records_for_testing();
+    // Retiring the leaf frees its reference to the shared file; the bucket,
+    // half full, keeps the slot and its charge.
+    assert!(evict_one(&f));
+    assert!(f.catalog().size() == 1 && f.catalog().metadata_bytes() == metadata + slot);
+    f.catalog().records_for_testing();
+}
+
+/// One conversation's nested checkpoints share its first chunk files while
+/// the earlier checkpoints stay alive: their buckets hold every checkpoint,
+/// growing their arrays and charges by doubling, and shrink with
+/// retirements (`PublishNested`). Returns the first checkpoint's
+/// description.
+fn publish_nested(
+    f: &mut Tiered,
+    history: &mut Vec<Arc<Checkpoint>>,
+    checkpoints: usize,
+    track: bool,
+) -> Option<Arc<DiskDescription>> {
+    let mut first = None;
+    for _ in 0..checkpoints {
+        f.append(8, 4);
+        history.push(f.capture());
+        let description = f.publish(history.last().expect("checkpoint"), track, None);
+        first.get_or_insert(description);
+    }
+    first
+}
+
+/// The number of buckets a record's manifest references (`BucketsOf`).
+fn buckets_of(manifest: &DiskManifest) -> usize {
+    manifest
+        .components
+        .iter()
+        .map(|component| {
+            component.chunks.len()
+                + usize::from(component.tail.is_some())
+                + usize::from(component.private_state.is_some())
+        })
+        .sum()
+}
+
+/// A bucket is charged for its array's capacity, not its references: the
+/// shared buckets of 17 references hold 32 slots, and retiring all but the
+/// first checkpoint shrinks them back to one or two
+/// (`CatalogBucketChargeFollowsCapacity`, Gufo #1929).
+#[test]
+fn catalog_bucket_charge_follows_capacity() {
+    let slot = size_of::<u64>();
+    let mut f = Tiered::new();
+    let mut history = Vec::new();
+    let first = publish_nested(&mut f, &mut history, 1, true).expect("first");
+    let alone = f.catalog().metadata_bytes();
+    publish_nested(&mut f, &mut history, 16, true);
+    assert_eq!(f.catalog().size(), 17);
+    f.catalog().records_for_testing();
+    let _pin = first.pin().expect("pin");
+    while f.catalog().size() > 1 {
+        assert!(evict_one(&f));
+    }
+    f.catalog().records_for_testing();
+    // Every bucket left holds the first checkpoint alone, in at most two
+    // slots; a bucket that kept its peak array would hold 32.
+    let buckets = buckets_of(first.manifest());
+    let bytes = f.catalog().metadata_bytes();
+    assert!(bytes >= alone && bytes <= alone + buckets * slot);
+}
+
+/// Recovery admits each bucket's growth where a reference finds it full. A
+/// failure at any admission leaves the ledger as it was, and the catalog
+/// that recovers counts what a catalog that tracked the same checkpoints
+/// counts (`CatalogRecoveryAdmitsBucketGrowth`, Gufo #1929).
+#[test]
+fn catalog_recovery_admits_bucket_growth() {
+    let mut f = Tiered::new();
+    let mut history = Vec::new();
+    publish_nested(&mut f, &mut history, 17, true);
+    let tracked = f.catalog().metadata_bytes();
+    let baseline = f.ledger.snapshot().total_bytes;
+    let mut completed = false;
+    let mut failures = 0;
+    while failures < 4096 && !completed {
+        {
+            let mut index = PrefixIndex::new(&f.ledger).expect("index");
+            f.ledger.fail_after(LedgerStep::Reserve, failures).expect("fault");
+            let recovered =
+                DiskCatalog::new(&f.ledger, f.disk.clone(), &mut index, u64::MAX, usize::MAX);
+            f.ledger.clear_faults();
+            match recovered {
+                Ok(recovered) => {
+                    completed = true;
+                    assert!(recovered.size() == 17 && recovered.metadata_bytes() == tracked);
+                    recovered.records_for_testing();
+                }
+                Err(error) => assert!(error.is_alloc(), "{error}"),
+            }
+        }
+        assert_eq!(f.ledger.snapshot().total_bytes, baseline);
+        failures += 1;
+    }
+    // 17 records, their buckets, and the growth of the shared buckets.
+    assert!(completed && failures > 17);
+}
+
+/// The allowance pass counts the growth of full shared buckets in what a
+/// publication adds. The third nested checkpoint doubles its shared buckets
+/// from two slots to four; an allowance one byte short of the result fits
+/// everything else that publication adds, so only that growth starts the
+/// pass (`CatalogAllowanceCountsBucketGrowth`, Gufo #1929).
+#[test]
+fn catalog_allowance_counts_bucket_growth() {
+    let mut history = Vec::new();
+    let mut unbounded = Tiered::new();
+    publish_nested(&mut unbounded, &mut history, 2, true);
+    let before = unbounded.catalog().metadata_bytes();
+    publish_nested(&mut unbounded, &mut history, 1, true);
+    let after = unbounded.catalog().metadata_bytes();
+    assert!(after > before);
+    let mut f = Tiered::new();
+    publish_nested(&mut f, &mut history, 2, false);
+    let mut index = PrefixIndex::new(&f.ledger).expect("index");
+    let mut catalog = DiskCatalog::new(&f.ledger, f.disk.clone(), &mut index, u64::MAX, after - 1)
+        .expect("catalog");
+    assert!(catalog.size() == 2 && catalog.metadata_bytes() == before);
+    publish_nested(&mut f, &mut history, 1, false);
+    let id = history.last().expect("checkpoint").id();
+    let mut retired = 0;
+    catalog
+        .track(id, &mut index, &mut |_| {
+            retired += 1;
+            Ok(())
+        })
+        .expect("track");
+    assert!(retired > 0 && catalog.find(id).is_some());
+    assert!(catalog.metadata_bytes() <= catalog.metadata_allowance());
+}
+
 const METADATA_STATE: ComponentDescriptor = ComponentDescriptor::private(1, 1, 32);
 
 /// Publishes a checkpoint that holds only its token list and one private

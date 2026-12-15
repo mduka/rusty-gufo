@@ -343,12 +343,19 @@ matching input identities, not a client-supplied conversation ID.
 
 When the byte budget is short, RAM retention removes, in order:
 
-1. Retry copies of a complete prompt.
+1. Retry copies of a complete prompt, unless a request restored that exact
+   prompt, from RAM or disk, within the last turnover of the RAM budget.
 2. Cheap checkpoints, whose private state exceeds eight times the rows they
    restore, once a sixteenth of the RAM budget was admitted after their
    conversation's last use. Until then a cheap checkpoint competes by
-   recency, so the next unrelated request evicts a stale conversation instead
-   of the newest one, and that conversation's follow-up still reuses it.
+   recency with other cheap checkpoints and with deep conversations that no
+   turn has continued from the cache, so the next unrelated request evicts a
+   stale conversation instead of the newest one, and that conversation's
+   follow-up still reuses it. A deep conversation that a turn continued from
+   the cache always outlives it, since its next turn would otherwise prefill
+   its whole history again; several such conversations still leave least
+   recently used first. A restore alone, such as of a shared system prompt
+   another conversation starts from, does not count.
 3. Conversations not reused within one turnover of the RAM budget, least
    recently used first. Such a conversation gives up covered near-duplicates,
    then its leaf, then its shallowest history boundary, which other prompts
@@ -855,7 +862,7 @@ Cache lines start with `schema=component-cache-v1`:
 | `event=remap_barrier` | at shutdown, once a remap barrier ran: `settles`, those that gave up waiting for a quiet device (`unquiet`), those whose translation flush failed (`unflushed`), and `total_us` |
 | `event=cost_estimate` | Qwen 27B and dense Qwen3.5, Flash-Next and DeepSeek V4 Flash: the fixed calibration's estimated `prefill_ms` for the prompt rows after `from` and `restore_ms` for the restored bytes, beside the measured times; it changes no retention or capture policy (Gufo #1183), and the same calibration bounds the wait for an in-place disk write (Gufo #1480) |
 | `event=captured`, `event=capture_failed` | a checkpoint was captured (`capture_ms`) or failed |
-| `event=capture_refused` | a checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged). `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see [KV cache internals](development/KV-CACHE-INTERNALS.md#generated-frontiers-and-retention)), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
+| `event=capture_refused` | a checkpoint capture found no room. `reason` says where it was meant to go: `byte_capacity` (its new payload fit the RAM budget, but RAM had no room after eviction), `over_budget` (its new payload is larger than the RAM budget, so disk only) or `ram_off` (`--cache-ram-bytes off`, disk only). Then `tokens`, `bytes` (the capture's payload), `budget_bytes` (the RAM budget), `site`, `requested_bytes` (what that site asked for) and `ledger_ram_bytes` (RAM the cache had charged); where the backing is committed as captures need it, also `backing_committed_bytes` (backing committed so far) and `backing_limited` (the reserve that stops it growing now: `host_reserve`, `own_share`, `device_heap_reserve`, or `none`). `byte_capacity` with `ledger_ram_bytes` far below `budget_bytes` and a `backing_limited` reserve means the host, not the budget, ran out: the budget is measured once at startup, while the backing grows only while the host keeps its reserve (`event=backing_limited`). `site` is where it stopped: `ram` (no disk fallback: no disk cache, or a grid kept in RAM only), `disk_step` (the disk fallback already holds a checkpoint within its step, so only RAM was refused), `not_persisted` (no disk cache, with `over_budget` or `ram_off` only; the request is not persisted; the runner cannot lend rows to a disk write; or a grid is not the request's disk grid), `metadata` (the disk capture's metadata admission), `pending_full` (the metadata or staging admission found no room while every pending-write slot was taken, so it evicted nothing; defensive, see [KV cache internals](development/KV-CACHE-INTERNALS.md#generated-frontiers-and-retention)), `staging` (staging private states and tails, after eviction and, with the RAM cache off, after waiting) or `other` (any other resource refusal) |
 | `event=snapshot_skipped` | a request did not keep a checkpoint at `tokens`: `reason=0` byte capacity, `1` capture failure (including a refused capture), `2` a payload that does not match its reservation; `bytes` is the capture's payload |
 | `event=retention` | a record admitted, refused, removed or touched, with numeric `action`, `reason` and `purpose`, its `tokens` and the bytes freed |
 | `event=disk_restore` | a disk restore's bytes and pieces with its stream, filesystem, checksum and staging times; `filesystem_ms` and `checksum_ms` add up the parallel readers' time, so they can exceed the restore's wall time, and `stream_wait_ms` is the restoring thread's wait for copies |

@@ -5424,11 +5424,24 @@ impl<R: TextModelRunner> ComponentLease<R> {
         bytes: usize,
         requested: usize,
     ) -> CaptureError {
+        // The backing the refused capture had and what stopped it growing: a
+        // refusal far below the budget is the host's reserve, not the budget
+        // (Gufo #1903).
+        let resources = &self.shared.resources;
+        let backing = resources.backing_metrics.as_ref().map_or_else(String::new, |metrics| {
+            let limit = resources.backing_limit.as_ref().and_then(|limit| limit());
+            format!(
+                " backing_committed_bytes={} backing_limited={}",
+                metrics().committed_bytes,
+                limit.unwrap_or("none")
+            )
+        });
         logging::info(
             "cache",
             &format!(
                 "{SCHEMA} event=capture_refused reason={reason} tokens={} bytes={bytes} \
-                 budget_bytes={} site={site} requested_bytes={requested} ledger_ram_bytes={}",
+                 budget_bytes={} site={site} requested_bytes={requested} \
+                 ledger_ram_bytes={}{backing}",
                 self.capture_tokens.len(),
                 self.shared.budget,
                 self.shared.ledger.snapshot().ram_bytes

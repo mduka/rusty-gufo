@@ -218,6 +218,7 @@ pub fn make_fake_cache_resources<A: Adapter>(
         pinned_bytes: None,
         copy_observed_rows: Some(copy_observed_rows),
         backing_metrics: None,
+        backing_limit: None,
         transfer_batch_size: 4,
         reassignment_batch_size: 1,
         release_host: None,

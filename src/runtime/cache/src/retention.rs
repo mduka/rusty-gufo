@@ -360,6 +360,10 @@ struct Record {
     persistable: bool,
     /// A generated copy was restored at least once.
     frontier_used: bool,
+    /// Admitted by a turn that reused a cached prefix. Unlike `reused`, a
+    /// restore of this record by another request (`touch`) does not set it
+    /// (Gufo #1938).
+    turn_reused: bool,
     /// The serving turn that captured it.
     turn: u64,
     /// Retained records extending this one, by slot.
@@ -540,8 +544,12 @@ impl RetentionPolicy {
         // disposable retry copy: unrelated cold retries must not evict it
         // because its earlier stable prefix is also retained. Advancing the
         // same history above still replaces it; the protection ages by
-        // bytes.
+        // bytes. A warm turn marks its new copy reused too, but only a
+        // restore (`touch`) sets `frontier_used`: an unrestored copy still
+        // yields to its stable boundary, which the conversation's next turn
+        // resumes from (Gufo #1938).
         if e.purpose == RetentionPurpose::Retry
+            && e.frontier_used
             && e.reused_at()
                 .is_some_and(|at| self.admitted_bytes - at < self.ledger.limits().ram_bytes as u64)
         {
@@ -633,14 +641,12 @@ impl RetentionPolicy {
         self.admitted_bytes - record.used_bytes < turnover / CHEAP_GRACE
     }
 
-    fn pressure_order(&self, i: usize, r: &RetentionRequest<'_>, priority: u32) -> [u64; 5] {
-        let e = &self.records[i];
-        let checkpoint = self.checkpoint(i);
-        if priority == 0 {
-            let used =
-                u64::from(checkpoint.purpose() != CheckpointPurpose::Generated || e.frontier_used);
-            return [0, used, e.last_used, 0, 0];
-        }
+    /// Whether a record's fixed state costs more than eight times the rows
+    /// it restores: a short checkpoint, cheap to prefill again.
+    fn small(&self, record: &Record) -> bool {
+        let Some(checkpoint) = &record.checkpoint else {
+            return false;
+        };
         let (mut rows, mut state) = (0usize, 0usize);
         for c in checkpoint.components() {
             match c.descriptor.kind {
@@ -657,31 +663,60 @@ impl RetentionPolicy {
                 }
             }
         }
+        rows * 8 < state
+    }
+
+    /// A conversation's recency: its own last use or that of its newest
+    /// retained descendant.
+    fn recency_of(&self, record: &Record) -> u64 {
+        (0..self.limit)
+            .filter(|&j| record.below.get(j))
+            .map(|j| self.records[j].last_used)
+            .fold(record.last_used, u64::max)
+    }
+
+    /// Whether a cheap, unreused checkpoint is still within its grace
+    /// window: it or a retained descendant was used or admitted lately.
+    fn graced(&self, record: &Record, turnover: u64) -> bool {
+        self.young(record, turnover)
+            || (0..self.limit)
+                .any(|j| record.below.get(j) && self.young(&self.records[j], turnover))
+    }
+
+    fn pressure_order(&self, i: usize, r: &RetentionRequest<'_>, priority: u32) -> [u64; 6] {
+        let e = &self.records[i];
+        let checkpoint = self.checkpoint(i);
+        if priority == 0 {
+            let used =
+                u64::from(checkpoint.purpose() != CheckpointPurpose::Generated || e.frontier_used);
+            return [0, used, e.last_used, 0, 0, 0];
+        }
         // A short prompt is cheap to prefill again. Once reused it competes
         // by recency with unreused conversations instead. A shared
-        // system/tools prefix of the incoming prompt is not cheap either.
+        // system/tools prefix of the incoming prompt is not cheap either:
+        // removing it to admit the new conversation leaves the next one with
+        // no checkpoint at the prefix they share (tool-agent peers).
         let turnover = self.ledger.limits().ram_bytes as u64;
-        let shared_prefix = Self::covers(checkpoint, r);
-        let cheap = rows * 8 < state && !shared_prefix;
+        // Compares tokens: callers test it last.
+        let shared_prefix =
+            |x: &Record| x.checkpoint.as_deref().is_some_and(|c| Self::covers(c, r));
         // A new short conversation keeps its recency for a sixteenth of the
         // budget: otherwise the next unrelated request evicts it ahead of
         // stale ones, and its follow-up misses. Older ones still give way
         // before deep idle ones.
-        if cheap
-            && !self.fresh(e, turnover)
-            && !self.young(e, turnover)
-            && !(0..self.limit).any(|j| e.below.get(j) && self.young(&self.records[j], turnover))
-        {
-            return [1, 0, e.last_used, 0, 0];
+        let cheap = self.small(e) && !shared_prefix(e);
+        if cheap && !self.fresh(e, turnover) && !self.graced(e, turnover) {
+            return [1, 0, e.last_used, 0, 0, 0];
         }
         let mut rooted = false;
         let mut reused = self.fresh(e, turnover);
-        let mut recency = e.last_used;
+        let mut ever_reused = e.turn_reused;
+        let recency = self.recency_of(e);
         let covered = e.below.any();
         for j in 0..self.limit {
             if e.below.get(j) {
-                recency = recency.max(self.records[j].last_used);
                 reused |= self.fresh(&self.records[j], turnover);
+                ever_reused |= self.records[j].turn_reused;
             }
             rooted |= self.records[j].below.get(i);
         }
@@ -728,11 +763,37 @@ impl RetentionPolicy {
                 },
                 recency,
                 depth,
+                0,
             ];
+        }
+        // The grace protects a short checkpoint against other short
+        // checkpoints and deep conversations no turn continued from cache,
+        // never against a deep one a turn did: its next turn would prefill
+        // the whole history again (Gufo #1938). A restore alone (`touch`),
+        // such as of a shared system prompt that another conversation starts
+        // from, does not count. Such a conversation keeps at least the
+        // recency of the newest graced short checkpoint, and outlives it on
+        // equal recency. Its own recency still orders it against other
+        // lifted ones, so they leave least recently used first, not deepest
+        // first.
+        let mut order = 2 * recency;
+        if !cheap && ever_reused {
+            for (j, peer) in self.records.iter().enumerate() {
+                if j != i
+                    && peer.checkpoint.is_some()
+                    && self.small(peer)
+                    && !self.fresh(peer, turnover)
+                    && self.graced(peer, turnover)
+                    && !shared_prefix(peer)
+                {
+                    order = order.max(2 * self.recency_of(peer) + 1);
+                }
+            }
         }
         [
             2,
             durable,
+            order,
             recency,
             if shared {
                 2
@@ -1027,7 +1088,7 @@ impl RetentionPolicy {
             self.clock - recency >= limit as u64
         };
         let mut target = limit;
-        let mut order = [0u64; 5];
+        let mut order = [0u64; 6];
         // Byte pressure may select a last copy while covered records remain.
         // The redundant source still advances only when every candidate is a
         // last copy.
@@ -1305,9 +1366,11 @@ impl RetentionPolicy {
         // An exact replacement keeps its conversation's reuse.
         let mut reused_at = None;
         let mut frontier_used = false;
+        let mut turn_reused = false;
         if exact != limit {
             reused_at = self.records[exact].reused_at();
             frontier_used = self.records[exact].frontier_used;
+            turn_reused = self.records[exact].turn_reused;
         }
         loop {
             if r.stop.stop_requested() {
@@ -1362,6 +1425,7 @@ impl RetentionPolicy {
             if exact != limit && self.records[exact].checkpoint.is_some() {
                 reused_at = self.records[exact].reused_at();
                 frontier_used = self.records[exact].frontier_used;
+                turn_reused = self.records[exact].turn_reused;
                 let rank = self.priority(exact, Some(r));
                 self.erase(exact, RetentionReason::ExactReplacement, rank);
             } else if self.size == limit {
@@ -1394,7 +1458,12 @@ impl RetentionPolicy {
                 stable: r.stable,
                 last_used: self.clock,
                 persistable: r.persistable,
-                frontier_used,
+                // A checkpoint at the frontier this turn restored was used
+                // by that restore, also when it came from disk, which no RAM
+                // touch records (Gufo #1938).
+                frontier_used: frontier_used
+                    || (r.reused && r.reused_tokens as usize == r.tokens.len()),
+                turn_reused: turn_reused || r.reused,
                 turn: if r.turn != 0 { r.turn } else { self.clock },
                 ..Record::default()
             };

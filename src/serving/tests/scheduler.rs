@@ -687,6 +687,22 @@ fn pending_clients_are_round_robin_and_individually_bounded() {
     );
 }
 
+/// A request timeout past the clock's range saturates instead of
+/// overflowing the deadline (`text_generation_scheduler_test.cpp` `main`,
+/// Gufo #1889).
+#[test]
+fn unrepresentable_request_timeout_saturates() {
+    let control = FakeControl::new(Config::default());
+    let scheduler = make_scheduler(
+        &control,
+        1,
+        0,
+        TextSchedulerPolicy { request_timeout: Duration::MAX, ..TextSchedulerPolicy::default() },
+    );
+    let mut request = submit(&scheduler, &[1], 1);
+    assert_eq!(wait(&mut request).tokens, expected_tokens(1, 1));
+}
+
 #[test]
 fn expired_queued_request_never_consumes_state() {
     let control = FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));

@@ -324,6 +324,95 @@ fn reused_exact_retry_yields_to_its_own_continuation() {
     assert_eq!(f.cached(&[1, 2, 3, 4]), 3);
 }
 
+/// A resumed turn admits its stable boundary and a full-prompt retry copy,
+/// both marked reused. Only a restore protects the retry: otherwise the
+/// next pressure evicts the boundary the conversation's next turn resumes
+/// from and keeps the copy only an unchanged retry can use
+/// (`WarmTurnRetryCopyYieldsToItsStableBoundary`, Gufo #1938).
+#[test]
+fn warm_turn_retry_copy_yields_to_its_stable_boundary() {
+    let mut f = Fixture::new(3);
+    let stable = [1, 2, 3, 4];
+    let prompt = [1, 2, 3, 4, 5, 6];
+    for (tokens, purpose) in [(&stable[..], Continuation), (&prompt[..], Retry)] {
+        let mut r = request(tokens, purpose);
+        r.stable = 4;
+        r.reused = true;
+        r.reused_tokens = 3;
+        let ledger = f.ledger.clone();
+        assert!(f.policy.admit(&r, &mut || try_index_checkpoint(
+            &ledger,
+            tokens,
+            &[1],
+            &[],
+            &INDEX_COMPONENTS,
+            None
+        )));
+    }
+    let retry = f.log.last().checkpoint;
+    assert_eq!(f.rank(retry), 0);
+    f.add(&[9, 9]);
+    f.add(&[8, 8]);
+    assert_eq!(f.log.previous().checkpoint, retry);
+    assert_eq!(f.cached(&[1, 2, 3, 4, 7]), 4);
+    // Restoring the copy still protects it, as for an unrelated cold retry.
+    let mut g = Fixture::new(128);
+    g.add(&stable);
+    let mut r = request(&prompt, Retry);
+    r.stable = 4;
+    r.reused = true;
+    let ledger = g.ledger.clone();
+    assert!(g.policy.admit(&r, &mut || try_index_checkpoint(
+        &ledger,
+        &prompt,
+        &[1],
+        &[],
+        &INDEX_COMPONENTS,
+        None
+    )));
+    let restored = g.log.last().checkpoint;
+    assert_eq!(g.rank(restored), 0);
+    g.policy.touch(restored).expect("touch");
+    assert_eq!(g.rank(restored), 3);
+}
+
+/// A later capture of the same prompt keeps the protection a restore gave
+/// it: exact replacement carries the restore over. A retry restored from
+/// disk has no RAM record to touch; its new RAM copy at the restored
+/// frontier is protected like one restored from RAM
+/// (`RestoredRetryKeepsItsProtection`, Gufo #1938).
+#[test]
+fn restored_retry_keeps_its_protection() {
+    let prompt = [1, 2, 3, 4];
+    let admit = |f: &mut Fixture, reused_tokens: Rows| {
+        let mut r = request(&prompt, Retry);
+        r.stable = 3;
+        r.reused = true;
+        r.reused_tokens = reused_tokens;
+        let ledger = f.ledger.clone();
+        assert!(f.policy.admit(&r, &mut || try_index_checkpoint(
+            &ledger,
+            &prompt,
+            &[1],
+            &[],
+            &INDEX_COMPONENTS,
+            None
+        )));
+        f.log.last().checkpoint
+    };
+    let mut f = Fixture::new(128);
+    f.add(&[1, 2, 3]);
+    let retry = f.add_with(&prompt, Retry, 3, CheckpointId::default(), true, &[]);
+    f.policy.touch(retry).expect("touch");
+    let copy = admit(&mut f, 3);
+    assert_ne!(copy, retry);
+    assert_eq!(f.rank(copy), 3);
+    let mut g = Fixture::new(128);
+    g.add(&[1, 2, 3]);
+    let copy = admit(&mut g, prompt.len() as Rows);
+    assert_eq!(g.rank(copy), 3);
+}
+
 #[test]
 fn shared_grid_before_the_actual_divergence_is_a_fork() {
     let mut f = Fixture::new(128);
@@ -497,8 +586,20 @@ impl PressureFixture {
         reused: bool,
         turn: u64,
     ) -> CheckpointId {
+        self.add_reused(tokens, purpose, reused, turn, 0)
+    }
+
+    fn add_reused(
+        &mut self,
+        tokens: &[Token],
+        purpose: RetentionPurpose,
+        reused: bool,
+        turn: u64,
+        reused_tokens: Rows,
+    ) -> CheckpointId {
         let mut r = request(tokens, purpose);
         r.reused = reused;
+        r.reused_tokens = reused_tokens;
         r.turn = turn;
         let ledger = self.ledger.clone();
         assert!(self.policy.admit(&r, &mut || try_index_checkpoint(
@@ -517,9 +618,28 @@ impl PressureFixture {
     }
 
     fn reclaim(&mut self) -> CheckpointId {
+        self.reclaim_keeping(&[])
+    }
+
+    fn reclaim_keeping(&mut self, keep: &[CheckpointId]) -> CheckpointId {
         let incoming = [99; 9];
-        assert!(self.policy.reclaim(&request(&incoming, Continuation)));
+        let mut r = request(&incoming, Continuation);
+        r.protected_checkpoints = keep;
+        assert!(self.policy.reclaim(&r));
         self.log.last().checkpoint
+    }
+
+    /// Admits and retires more than one RAM-budget turnover of deep
+    /// conversations: earlier reuse ages out, nothing retained is evicted
+    /// (`Turnover`).
+    fn turnover(&mut self, mut first: Token) {
+        let mut admitted = 0;
+        while admitted <= self.ledger.limits().ram_bytes {
+            let id = self.add_plain(&conversation(first, 16));
+            self.policy.remove(id).expect("remove");
+            first += 1;
+            admitted += 4096 + 16 * 64;
+        }
     }
 
     fn cached(&self, tokens: &[Token]) -> Rows {
@@ -577,6 +697,126 @@ fn new_short_conversation_keeps_recency() {
     assert_eq!(f.cached(&conversation(3, 7)), 7);
     assert_eq!(f.reclaim(), other);
     assert_eq!(f.reclaim(), fresh);
+}
+
+/// The grace protects a new short conversation against other short ones and
+/// against deep conversations no request reused, never against a deep one a
+/// request reused once its reuse aged out: that conversation's next turn
+/// would prefill its whole history again
+/// (`NewShortConversationYieldsToAReusedDeepOne`, Gufo #1938).
+#[test]
+fn new_short_conversation_yields_to_a_reused_deep_one() {
+    // A sixteenth of this budget is under one short checkpoint, and the
+    // short conversations below admit more than the budget after the resumed
+    // one.
+    let mut f = PressureFixture::new(16 * 4096);
+    let resumed = f.add(&conversation(1, 16), Continuation, true);
+    let idle = f.add_plain(&conversation(2, 16));
+    let mut newest = CheckpointId::default();
+    for first in 10..26 {
+        newest = f.add_plain(&conversation(first, 7));
+    }
+    let mut victim = f.reclaim();
+    while victim != idle {
+        assert!(victim != resumed && victim != newest);
+        victim = f.reclaim();
+    }
+    assert_eq!(f.cached(&conversation(10, 7)), 0);
+    assert_eq!(f.cached(&conversation(25, 7)), 7);
+    assert_eq!(f.reclaim(), newest);
+    assert_eq!(f.reclaim(), resumed);
+}
+
+/// The lift keeps each conversation's own recency as a tiebreak: two reused
+/// conversations both kept above a protected short checkpoint still leave
+/// least recently used first, not deepest first
+/// (`LiftedConversationsKeepTheirOrder`).
+#[test]
+fn lifted_conversations_keep_their_order() {
+    let mut f = PressureFixture::new(16 * 4096);
+    let older = f.add(&conversation(1, 16), Continuation, true);
+    let deeper = f.add(&conversation(2, 24), Continuation, true);
+    f.turnover(100);
+    let shorter = f.add_plain(&conversation(3, 7));
+    assert_eq!(f.reclaim_keeping(&[shorter]), older);
+    assert_eq!(f.reclaim_keeping(&[shorter]), deeper);
+}
+
+/// Only a short checkpoint within its grace window, which no request
+/// reused, lifts a reused conversation; an unreused deep one newer than it
+/// then leaves first. A cheap reused conversation is not lifted itself
+/// (`OnlyAGracedUnreusedShortPeerLifts`).
+#[test]
+fn only_a_graced_unreused_short_peer_lifts() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Peer {
+        Graced,
+        Aged,
+        Restored,
+    }
+    for peer in [Peer::Graced, Peer::Aged, Peer::Restored] {
+        let mut f = PressureFixture::new(16 * 4096);
+        let resumed = f.add(&conversation(1, 16), Continuation, true);
+        f.turnover(100);
+        let idle = f.add_plain(&conversation(2, 16));
+        let shorter = f.add_plain(&conversation(3, 7));
+        if peer == Peer::Aged {
+            let id = f.add_plain(&conversation(4, 16));
+            f.policy.remove(id).expect("remove");
+        }
+        if peer == Peer::Restored {
+            f.policy.touch(shorter).expect("touch");
+        }
+        let graced = peer == Peer::Graced;
+        assert_eq!(f.reclaim_keeping(&[shorter]), if graced { idle } else { resumed });
+        assert_eq!(f.reclaim_keeping(&[shorter]), if graced { resumed } else { idle });
+    }
+    let mut f = PressureFixture::new(16 * 4096);
+    let resumed = f.add(&conversation(1, 7), Continuation, true);
+    let idle = f.add_plain(&conversation(2, 16));
+    let shorter = f.add_plain(&conversation(3, 7));
+    assert_eq!(f.reclaim_keeping(&[shorter]), resumed);
+    assert_eq!(f.reclaim_keeping(&[shorter]), idle);
+}
+
+/// Only a turn that continued from the cache lifts a conversation. A
+/// restore alone, such as of a shared system prompt by another
+/// conversation, keeps the restored checkpoint's own recency; exact
+/// replacement keeps the flag of the turn that continued from cache
+/// (`RestoreAloneDoesNotLift`).
+#[test]
+fn restore_alone_does_not_lift() {
+    let mut f = PressureFixture::new(16 * 4096);
+    let restored = f.add_plain(&conversation(1, 16));
+    f.policy.touch(restored).expect("touch");
+    f.turnover(100);
+    let idle = f.add_plain(&conversation(2, 16));
+    let shorter = f.add_plain(&conversation(3, 7));
+    assert_eq!(f.reclaim_keeping(&[shorter]), restored);
+    assert_eq!(f.reclaim_keeping(&[shorter]), idle);
+    let mut g = PressureFixture::new(16 * 4096);
+    g.add(&conversation(1, 16), Continuation, true);
+    let replaced = g.add_plain(&conversation(1, 16));
+    g.turnover(100);
+    let other = g.add_plain(&conversation(2, 16));
+    let newest = g.add_plain(&conversation(3, 7));
+    assert_eq!(g.reclaim_keeping(&[newest]), other);
+    assert_eq!(g.reclaim_keeping(&[newest]), replaced);
+}
+
+/// Reuse counts for the conversation's whole chain: a reused turn that
+/// extends an earlier checkpoint lifts that checkpoint too
+/// (`ReusedTurnLiftsItsCoveredHistory`).
+#[test]
+fn reused_turn_lifts_its_covered_history() {
+    let mut f = PressureFixture::new(16 * 4096);
+    let stem = f.add_plain(&conversation(1, 16));
+    let turn = f.add_reused(&conversation(1, 24), Continuation, true, 0, 16);
+    f.turnover(100);
+    let idle = f.add_plain(&conversation(2, 16));
+    let shorter = f.add_plain(&conversation(3, 7));
+    assert_eq!(f.reclaim_keeping(&[shorter, turn]), idle);
+    assert_eq!(f.reclaim_keeping(&[shorter, turn]), stem);
 }
 
 /// Committed opaque payloads, as the C++ tests' `make_shared<int>(0)` owners.

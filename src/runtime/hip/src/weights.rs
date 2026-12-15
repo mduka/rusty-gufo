@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{JoinHandle, ScopedJoinHandle};
 
-use crate::error::{HipError, check};
+use crate::error::{ErrorKind, HipError, check};
 use crate::mapped::MappedFile;
 use crate::memory::{DeviceBuffer, DeviceCopy, DeviceTensor, Owner, PinnedBuffer};
 use crate::stream::{Stream, heap_fits_above_reserve};
@@ -66,6 +66,19 @@ const UPLOADERS: usize = 16;
 /// Chunk and worker count of a device image (`CopyMappedRegion`).
 const IMAGE_CHUNK: usize = 64 << 20;
 const IMAGE_WORKERS: usize = 8;
+// The staging failures below spell these sizes out.
+const _: () = assert!(CHUNK + DIRECT_ALIGNMENT == 16_781_312 && IMAGE_CHUNK == 67_108_864);
+
+/// A staging allocation's HIP failure renamed after the call that failed:
+/// the host buffer of its size, or the stream (Gufo #1844). Gufo also names
+/// the staging slot; a [`HipError`] carries a static operation, so the slot
+/// is left out. Refusals keep their own message.
+fn staging_failure(error: HipError, what: &'static str) -> HipError {
+    match error.kind {
+        ErrorKind::Runtime => HipError::new(error.code, what),
+        _ => error,
+    }
+}
 
 static NEXT_LOADER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -599,8 +612,21 @@ impl<'s> WeightLoader<'s> {
                 return fail(HipError::refused("weight staging lock poisoned"));
             };
             if slot.is_none() {
-                match Stream::new().and_then(|s| Ok((s, PinnedBuffer::<u8>::zeroed(IMAGE_CHUNK)?)))
-                {
+                let made = Stream::new()
+                    .map_err(|error| {
+                        staging_failure(error, "weight image staging allocation failed: stream")
+                    })
+                    .and_then(|stream| {
+                        let buffer = PinnedBuffer::<u8>::zeroed(IMAGE_CHUNK).map_err(|error| {
+                            staging_failure(
+                                error,
+                                "weight image staging allocation failed: host buffer of \
+                                 67108864 bytes",
+                            )
+                        })?;
+                        Ok((stream, buffer))
+                    });
+                match made {
                     Ok(pair) => *slot = Some(pair),
                     Err(error) => return fail(error),
                 }
@@ -961,9 +987,18 @@ impl Drop for FileUpload {
 
 /// A [`FileUpload`] reader (`WeightUpload::State::Run`).
 fn file_reader(shared: &FileShared) {
-    let made = Stream::new().and_then(|stream| {
-        PinnedBuffer::<u8>::zeroed(CHUNK + DIRECT_ALIGNMENT).map(|staging| (stream, staging))
-    });
+    let made = Stream::new()
+        .map_err(|error| staging_failure(error, "weight upload staging allocation failed: stream"))
+        .and_then(|stream| {
+            PinnedBuffer::<u8>::zeroed(CHUNK + DIRECT_ALIGNMENT)
+                .map_err(|error| {
+                    staging_failure(
+                        error,
+                        "weight upload staging allocation failed: host buffer of 16781312 bytes",
+                    )
+                })
+                .map(|staging| (stream, staging))
+        });
     let Ok(mut queue) = shared.lock() else {
         return;
     };
