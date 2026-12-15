@@ -5,14 +5,22 @@ Flash-Next's ([experiments](../qwen3.8-flash-next/EXPERIMENTS.md)); what
 applies to Flash-Next's kernels and scheduling applies here at Qwen4's
 widths.
 
-Gufo's experiments on its C++ engine (December 8, 2026,
-[Gufo's record](https://github.com/gufo-org/gufo/blob/v0.41.0/docs/internal/models/qwen4-35b-a3b/EXPERIMENTS.md)).
+Gufo's experiments on its C++ engine (as of Gufo v0.42.0,
+[Gufo's record](https://github.com/gufo-org/gufo/blob/v0.42.0/docs/internal/models/qwen4-35b-a3b/EXPERIMENTS.md)).
 The retained changes are in this port; the rejected and untried variants
 are Gufo's measurements, not repeated here. The rows of UD-Q8_K_XL's F16
 projection routes (Gufo #1679, #1702) are left out with that model's code.
 
 | Change | Outcome in Gufo |
 | --- | --- |
+| Grammar-forced tokens verified in the pass that checks the next token: after the MTP and DFlash2 drafts (#1780), and without a drafter up to 8 rows per pass for a greedy constrained request decoding alone (#1855) | **Retained**: UD-Q8_K_XL, greedy, `reasoning_effort: "none"`: a 34-token router reply decodes in 447 ms instead of 969 (AR) and 337 ms instead of 393 (MTP); DFlash2 unchanged. Output tokens equal one-token steps |
+| MTP draft table extended by the scripts a request writes (#1872: twelve script groups, 148,649 tokens above the 98,304-token prefix, their head rows held once on the device) | **Retained**: against `main` at 8 sessions, 22 languages with 2 prompts each, legs alternated: greedy decode at one session +8.2% [7.3, 9.2] over the 20 languages other than English (each +3% to +14%), English and code unchanged, every greedy reply byte-identical; seeded sampling at one session +3.3% [2.6, 4.0] (400 request pairs); eight concurrent seeded requests in mixed languages +3.3% [2.7, 3.9]. Gufo gives the shared rows as about 163 MiB |
+| Draft-table groups from k-means clusters of the `output.weight` rows (256–1,024 clusters) or from per-language token lists of the model's own replies (with #1872) | Rejected offline: `DraftVocab` replayed over 408 traced requests in 17 languages; neither came close, as the clusters group tokens by meaning across languages and lists from 16 replies per language were too small |
+| DFlash2 sampled prior measured at the default sampling (temperature 1, top-k 20, top-p 0.95), December 9 (#1833) | **Retained**: the former prior, measured at temperature 0.7 and top-p 0.8, said 0.34 where 0.50–0.72 of drafts are kept and 0.79 in the last bin (91% kept), so sampled widths stayed too short. 12 evaluation prompts × 3 seeds × 768 tokens, alternating builds: C1 decode 101.3 → 109.3 tok/s (+7.9%, 32 of 36 requests faster), C4 173.7 → 174.5 tok/s. Greedy is unchanged: only sampled widths read this prior |
+| DFlash2 sampled proposals at half the request's temperature (with #1833) | Rejected: exact, and +6.8% on Qwen4, but only because sharper proposals hid the miscalibrated prior; Flash-Next −4.0%. With the prior fixed, it brings nothing. Identical-row replay: +1.0% expected tokens per cycle |
+| Loom's Gumbel-coupled MTP proposals (loom-skills#2220; with #1833) | Rejected: Gufo verifies sampled drafts by rejection sampling, already the maximal coupling. Identical-row replay of 2,342 MTP cycles: −0.6% to −1.3% tokens per cycle at alpha 0.4–1.2; tempering or retruncating the MTP proposal ±0.1%; two drafts at the first position +2.0% for one more verify row |
+| Cooperative 4 KB LDS wave-per-token F16 `SmallGemm` (`m >= 512`, `k % 2048 == 0`, `n = 1..8`, plus the `n = 1` `SmallGemmPair`; #1937, in this port with its kernel, though no shape of the pinned UD-Q4_K_XL reaches it) | **Retained**: Windows gfx1151 UD-Q8_K_XL AR 32.04 → 37.86 tok/s (+18.2%), DFlash2 65.53 → 77.22 tok/s (+17.8%), 44–55 VGPRs and 16 waves per SIMD without spills, bit-identical to `SmallGemmRow<kWhole=true>` for `n = 1..8` |
+| The same cooperative `SmallGemm` in 512-element chunks for `k = 2560` (Flash-Next's 16384 × 2560; with #1937) | Rejected: 0.97–1.04× (slower at `n = 2, 4, 7`: nine barriers per row, 64 of 256 loader lanes busy); the dispatch keeps `k % 2048 == 0` |
 | WMMA causal attention for 16 heads (packed sparse rows: 4 queries × 8 heads) | pp2048 +10%, +18% at d8192 |
 | Fused attention, SSM+conv, HC down and HC mix prefill GEMMs at Qwen4 widths | pp +7% |
 | Q5_K in the 128-row routed down kernel (layers 0–15 left MMQ) | pp +15%; KL to F32 0.0348 → 0.0289 |
@@ -65,5 +73,10 @@ projection routes (Gufo #1679, #1702) are left out with that model's code.
 
 ## Not tried yet
 
-- The A/B comparison against Gufo v0.41.0's C++ build
-  ([performance against Gufo](../../PARITY.md#performance-against-gufo)).
+- The A/B comparison against Gufo v0.42.0's C++ build
+  ([performance against Gufo](../../PARITY.md#against-gufo-v0420)).
+- The memory of the MTP script extension (#1872), an estimate so far: the
+  load gathers the 148,649 rows as Q4_K from the Q8_0 head copy, as the
+  draft prefix is and as Gufo does, about 148,649 × 1,152 B = 163 MiB of
+  device memory, not the 238 MiB that the model file's Q6_K head rows would
+  take. The A/B's memory against Gufo v0.42.0 is to confirm it.

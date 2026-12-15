@@ -65,6 +65,18 @@ the restore's copies into one transfer (no gain: the pageable transfer
 dominates, not its 87 synchronisations). Matching C++ needs pinned memory held
 from load, which this engine does not reserve.
 
+Gufo rejected two ideas on its own engine (December 2026, recorded with
+#1833 and #1937):
+
+- **Sampled DFlash2 proposals at half the request's temperature** (exact):
+  C1 61.9 → 59.5 tok/s (−4.0%) with the incoai drafter: sharper proposals
+  make the width policy verify more drafts than survive. On Qwen4 it gained
+  only because it hid a miscalibrated prior.
+- **Cooperative F16 `SmallGemm` for `k = 2560`** (Flash-Next's 16384 × 2560
+  shape, 512-element chunks): 0.97–1.04×, slower at `n = 2, 4, 7` (nine
+  barriers per row, 64 of 256 loader lanes busy), so the cooperative path
+  takes only `k % 2048 == 0` and this shape keeps the earlier one.
+
 ## In the code
 
 - **F8 and F9** (fewer and latency-bound decode kernels): Gufo's #518, in
@@ -154,6 +166,21 @@ from load, which this engine does not reserve.
   measured MTP 70.61–70.68 → 71.23–71.28 tok/s for the deferred rollback,
   and AR 31.38–31.55 → 31.76–31.98 and MTP 72.02–72.27 → 72.96–73.45 for
   the chain. Not measured on this engine yet.
+- **DFlash2 sampled prior** (Gufo's #1833; sampled widths only, greedy
+  unchanged): Gufo measured the prior again at the default sampling with
+  every draft verified (incoai drafter Q4_K_M, UD-Q4_K_XL, 12 calibration
+  prompts with thinking on and off, 8,563 drafts). The last bin, where most
+  sampled positions fall, keeps 88% of drafts, against the former prior's
+  0.96. Upstream measured C1 decode 62.0 → 63.1 tok/s (+1.7%) and C4 97.7 →
+  99.5 tok/s (+1.8%) over 12 prompts × 3 seeds × 768 tokens in alternating
+  builds. Not measured on this engine yet.
+- **Grammar-forced drafts** (Gufo's #1780 and #1855; exact for greedy
+  requests): a constrained request's MTP chain or DFlash2 cycle appends the
+  tokens its grammar forces, a greedy MTP chain puts them in place of a
+  draft the grammar refuses, and without a drafter a greedy constrained
+  request decoding alone verifies up to 8 of them per pass. Upstream
+  measured them on Qwen4 ([its record](../qwen4-35b-a3b/EXPERIMENTS.md)).
+  Not measured on this engine yet.
 - **Kept the n-gram reads buffered** (Gufo's #1459 `NgramTable::KeepWarm`
   not taken): upstream reads one page every 10 ms while decode gathers
   arrive, to keep the SSD out of its idle power state, but only for its

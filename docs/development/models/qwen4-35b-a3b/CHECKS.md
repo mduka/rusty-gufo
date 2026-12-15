@@ -59,7 +59,7 @@ cargo test --profile gpu-test -p gufo-qwen4-35b-a3b-kernels --features gpu
 On the artifact: the upload (`upload.rs`: weights kept as stored byte for
 byte, the re-encoded ones at their Q8_0 size, the Q6_K head, the F16
 stacks, the split MTP projection, and the Q8_0 embedding and head a DFlash2
-drafter reads), the forward and session dumps of Gufo v0.41.0's C++ build
+drafter reads), the forward and session dumps of Gufo v0.42.0's C++ build
 (`forward.rs`, `session.rs`, MTP and DFlash2 sessions), and Flash-Next's
 model tests (`quality.rs`,
 `serving.rs`, `snapshot.rs`, `checkpoint.rs`, `batch.rs`,
@@ -94,11 +94,32 @@ cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib invalid_rout
 cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test batch
 ```
 
+`conformance.rs` also holds a greedy request under a JSON schema to the
+tokens of one-token steps in wide steps, autoregressive (the grammar's
+forced tokens), with MTP and with DFlash2 (`check_constrained_steps`, Gufo
+#1780, #1855), as Flash-Next's does. `draft_vocab.rs` checks the MTP draft
+table's script extensions (Gufo #1872): English text stays on the small
+head while Thai text takes its script's extension rows, sampled
+continuations replay exactly after a snapshot, whose table and extension
+rebuild from the restored tokens, and a batch that mixes English and Thai
+tables decodes, greedy and seeded sampled, what each session decodes alone.
+The grouping and triggers (`script_extension.rs`, Gufo's
+`script_extension_test`) and the table's extension groups
+(`gufo-qwen`'s `draft_vocab.rs`, `CheckExtension`) have unit tests:
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu,models \
+  --test conformance -- --test-threads 1
+cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test draft_vocab
+cargo test -p gufo-qwen4exp --lib script_extension
+cargo test -p gufo-qwen --lib draft_vocab
+```
+
 The forward and session tests read the C++ dumps from `GUFO_QWEN4_FIXTURES`
 (default `target/qwen4-35b-a3b`; [local fixtures](../../TESTING.md#local-fixtures)):
 the prompts from `tests/prompt_fixtures.rs`, then
 `src/models/qwen4_35b_a3b/tests/reference/cpp_*.cpp` built against Gufo
-v0.41.0 (`tests/reference/build.sh`), run in that directory with `$M` the
+v0.42.0 (`tests/reference/build.sh`), run in that directory with `$M` the
 first trunk shard and `$MTP` the MTP file:
 
 ```sh

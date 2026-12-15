@@ -5,6 +5,179 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* **Breaking:** `gufo` links libopus, as Gufo does: building needs its
+  development files (`libopus-dev`) and running needs the library
+  (`libopus0`; the container image ships it). Audio inputs decode as in
+  Gufo 0.42.0 (#1118, #1419, #1966): Ogg, WebM and MP4/M4A Opus through
+  libopus, and AAC-LC, ALAC and raw AAC (ADTS) in MP4/M4A through symphonia,
+  for `gufo serve asr`, `gufo transcribe` (also `--live`) and EmbeddingGemma
+  2's audio, to Gufo's samples bit for bit. M4A plays its edit list, so the
+  encoder's priming and padding are dropped; HE-AAC decodes its AAC-LC core,
+  and AAC with more than two channels isn't supported. Opus, M4A and AAC
+  were refused before.
+* **Breaking:** Qwen3.8 27B decodes and verifies drafts on the matrix cores
+  from 128 positions on, as in Gufo 0.42.0 (#1912): the logits of those
+  steps change as Gufo's do, while the recorded prompts keep their tokens.
+  The disk cache's compatibility identity gains a `decode_attention` line,
+  so disk checkpoints stored by earlier versions for Qwen3.8 27B and the
+  dense Qwen3.5 no longer restore and are computed again; the dense Qwen3.5
+  models compute as before.
+* **Breaking:** a text request's `lora` list is decoded as in Gufo 0.42.0
+  (#1536) instead of being ignored. No model of this build applies text LoRA
+  adapters, so a nonempty one is refused with 400 `invalid_lora` on chat
+  completions, responses, token counts, apply-template, `/v1/completions`
+  and `/completion`, as Gufo answers with no adapter registered;
+  `GET /lora-adapters` lists none and `POST` accepts only `[]`. `--lora`,
+  `--lora-scaled` and `--lora-init-without-apply` parse as Gufo's on
+  `prompt`, `chat`, `bench` and `serve llm`, and a command line that names
+  an adapter file stops with `runner does not support text LoRA` (exit
+  status 1) before the model loads.
+* Qwen3-TTS synthesizes up to 8 requests at once on the GPU (half of
+  `--context` when that is smaller), as in Gufo 0.42.0 (#1808): they advance
+  one codec frame per step together, and each gets the audio it would get
+  alone, streamed or buffered. Up to 16 more wait for a slot; beyond that a
+  request fails with 500 `generation_failed` (`audio request queue is
+  full`). The caches of the extra requests are freed when the server is
+  idle, and a waiting or running request whose client disconnects leaves at
+  its next frame. Under `--arbiter`, each streamed request keeps a playback
+  buffer of its own and the least of them sets the pressure on text
+  generation, so one stream that lags throttles it while others are ahead.
+* Qwen3-TTS predicts each frame's codes in one captured graph, with
+  precomputed projected embeddings and a sampler on the device, runs its
+  talker's decode steps as graphs, and takes Gufo 0.42.0's fused and
+  incremental kernels (#1783, #1794). The device sampler draws for every
+  predictor head of a frame, also one with a single candidate left, so
+  seeded requests whose `subtalker_top_k` or `subtalker_top_p` leaves one
+  code get other codes than before, as with Gufo 0.42.0; at the default
+  sampling the codes and audio are unchanged.
+* Qwen3-ASR transcribes live and in batches, as in Gufo 0.42.0 (#1812):
+  realtime transcription sessions without a prompt, in English or with
+  automatic detection, send each word as a delta while audio arrives, once
+  two decodes agree on it, so deltas can come before the commit; `gufo
+  transcribe --live` streams Qwen3-ASR too, with its `--language`,
+  `--prompt` and `--max-tokens` (per piece). The pieces of concurrent
+  requests and of one long recording decode together in up to eight slots,
+  each to the text it has alone; every extra slot holds up to 224 MiB of
+  GPU memory at the default `--context`, freed when the server is idle. Up
+  to four requests prepare their audio at once instead of two.
+* Qwen4 35B-A3B and Qwen3.8 Flash-Next run their shared engine's kernels of
+  Gufo 0.42.0 (#1822, #1829, #1928, #1937, #1954). Every Qwen4 prefill pass,
+  also one of 8 rows or fewer, takes the wide passes' arithmetic, so a
+  prompt gives the same logits however its passes split, and the logits of
+  short prompts and resumed tails change as Gufo's do (#1863). Sampled
+  DFlash2 widths read priors measured at the default sampling, a cycle that
+  verified no draft counts in the long-run rate, and the drafter's context
+  rows round as Gufo's, so seeded sampled DFlash2 text changes as Gufo's
+  does (#1833, #1836, #1928, #1954). Once a sampled request closed its
+  reasoning, prompt lookup copies from that reasoning (#1814). Wide prefill
+  scratch maps only the width a pass needs (#1928).
+* Constrained requests (a `json_schema` response format or a tool grammar)
+  draft the tokens their grammar forces, as in Gufo 0.42.0 (#1780, #1855):
+  Qwen4 35B-A3B and Qwen3.8 Flash-Next verify them after their MTP or
+  DFlash2 drafts, a greedy MTP chain also puts them in place of a draft the
+  grammar refuses, Qwen3.8 27B's DFlash2 proposes them too, and without a
+  drafter a greedy constrained request decoding alone verifies up to 8 of
+  them in one pass. Greedy output is unchanged; seeded sampled constrained
+  text with MTP or DFlash2 can change as Gufo's does, since the grammar's
+  tokens become proposals of their own. Flash-Next and Qwen4 sessions
+  without a drafter count 7 rollback rows at admission, allocated with
+  their first forced span, and the load logs
+  `event=runner_capability constrained_multi_token_decode=on`.
+* Qwen4 35B-A3B's MTP drafts score the tokens of the scripts a request
+  writes, as in Gufo 0.42.0 (#1872): once a reply writes a letter of a
+  script (for Latin, one outside ASCII), its draft table takes that
+  script's tokens above the 98,304-token prefix, from 148,649 head rows the
+  load gathers once on the GPU (an estimated 163 MiB). Greedy output is
+  unchanged; seeded sampled MTP text in such languages can change as
+  Gufo's does.
+* `--speculative mtp` without `--mtp-model` drafts from the `--model` GGUF's
+  own MTP block when it carries one, as Qwen3.6 35B-A3B's and Qwen4
+  35B-A3B's do, in `prompt`, `chat`, `bench` and `serve llm`, as in Gufo
+  0.42.0 (#1853); it was refused before. Qwen3.8 27B's MTP drafter refuses
+  a block with Q8_0 attention, which Unsloth's UD-Q4_K_XL carries
+  (`Unsupported Qwen MTP tensor type for blk.64.attn_k.weight: Q8_0`), as
+  Gufo 0.42.0's does.
+* `cache_capture: false` on chat completions, responses, `/v1/completions`
+  and `/completion` reuses matching RAM and disk checkpoints but keeps
+  nothing new from the request and no live frontier, as in Gufo 0.42.0
+  (#1773) ([what invalidates reuse](docs/KV-CACHE.md#what-invalidates-reuse));
+  a value that is not a boolean is refused with 400 `invalid_cache_capture`
+  (`invalid_request` on the completion endpoints).
+* Concurrent prompts prefill shortest remaining first, as in Gufo 0.42.0
+  (#1861): a prompt one 512-token unit finishes goes first, then one that
+  has waited while others prefilled twice its remaining tokens, then the
+  shortest, ties to the earlier arrival. On models whose prefill depends on
+  how passes split, concurrent requests' outputs may differ as arrival
+  timing already let them.
+* `serve image --steps-default N` (2 to 100) gives image generations, edits
+  and sdapi requests without `steps` that many denoising steps, reported in
+  the sdapi info, as in Gufo 0.42.0 (#1860); Turbo accepts only 8.
+* `gufo diagnose` reports the Strix Halo card when another AMD GPU is
+  enumerated first, with its PCI ids in lower case and the HIP device
+  matched by PCI slot as `hipDeviceIndex`, warning when inference would open
+  another device; help, banner and video texts say "AMD RDNA 3.5", as in
+  Gufo 0.42.0 (#682). This build still targets gfx1151 only.
+* A health poll (`GET /`, `/health`, `/v1/health`, `/healthz`) is answered
+  while every connection lane is busy (#1791), and a CORS preflight allows
+  the headers its `Access-Control-Request-Headers` names (#1837), as in
+  Gufo 0.42.0. `gufo serve` prints its banner after its options parse, so
+  help and usage errors come without it (#1891).
+* Tool calls and reasoning follow Gufo 0.42.0: in tool-only mode a run of
+  client tool envelopes streams as content as the final reply keeps it
+  (#1838), and the stream parser does less work per byte (#1884, #1885); a
+  reasoning block the prompt already closed no longer seeds the reasoning
+  budget (#1876); historical tool and parameter names that spell a control
+  token reach the model as text (#1881); a raw-string delimiter longer than
+  256 bytes no longer wraps its match count (#1882); and tokenizer.json
+  files whose ByteLevel stages are wrapped in a `Sequence` load (#1777).
+* The prompt cache and memory follow Gufo 0.42.0: a conversation a turn
+  continued from the cache outlives newer short checkpoints under RAM
+  pressure, and a retry copy keeps its protection only once a restore used
+  it (#1938); opening a disk cache lists its directories once and the first
+  sweep removes only the orphans that listing found (#1934); a stale
+  use-history flush no longer writes onto a republished checkpoint (#1886);
+  `event=capture_refused` names the backing committed and the reserve that
+  stopped it (#1903); reclaiming state pages stops for 60 s once the host
+  reads back a quarter of the page cache it evicted (#1363); and
+  `--cache-ram-reserve-bytes` takes its whole range without wrapping the
+  free floor (#1894). The cache identity names the GPU architecture on any
+  device but gfx1151, where stored checkpoints keep restoring, and startup
+  logs it as `event=device_identity` (#1854).
+* Fixes from Gufo 0.42.0: an empty `GPU_MAX_HW_QUEUES` no longer counts as
+  set (#1893); a request timeout past the clock's range sets no deadline
+  instead of overflowing (#1889); hipBLASLt planning on several threads at
+  once no longer races in rocBLASLt's shared plan map (#1865); a failed
+  weight upload staging allocation names the call and the HIP error
+  (#1844); GGUF header rejections name the tensor at fault (#1535);
+  `transcribe --live` reads every container offline transcription reads
+  (#1890); a video job with keyframes records them in `parameters.json`
+  (#1944).
+* `gufo model` follows Gufo 0.42.0: a Hugging Face cache blob is staged
+  beside the partial download and replaces it only when complete, so a
+  failed reuse keeps the part and its progress (#1883), a symlinked blob is
+  linked through its target (#1908), and lock file sizes are read exactly
+  (#1880).
+* Loom packages follow Gufo 0.42.0: an explicit `--speculative off` decodes
+  a package without its drafter (#1907), a card without a `chat` preset
+  serves its first preset that is not another GPU's (#1906), and the
+  runtime is to be built from Gufo 0.42.0's embed sources, which keep a
+  preset's penalties and min-p when a request needs logits (#1606). Inkling
+  2 Mini GGUFs whose looped layers take the generic expert kernels mix the
+  next layer's loop messages as the fast kernels do, and their output
+  changes as Gufo's does (#1534); Unsloth's GGUF is unchanged.
+* The serving benchmarks follow Gufo 0.42.0 (#1878, #1887, #1892), and the
+  functional suites take its changes to `cache_rotation.py` (#1863),
+  `tts_service.py` (#1799), `service_phases.py` (#1812) and, for
+  grammar-forced tokens, `logprobs.py`, `metrics.py`, `openai_sdk.py`,
+  `run.py` and `test_runner.py` (#1855): a drafterless run accepts drafts
+  only from a server whose load logged `constrained_multi_token_decode=on`.
+  The runner's own tests expect `cache_depth.py`'s prompts as Gufo 0.41.0's
+  do, which the 0.41.0 sync had missed.
+* Qwen3.8 27B, Qwen3.8 Flash-Next, Qwen4 35B-A3B, Qwen3-TTS and Qwen3-ASR
+  take Gufo 0.42.0's C++ build as their reference; Gufo 0.42.0's
+  per-request text LoRA engine, experimental media capabilities, two-device
+  weight uploads and Strix Point (gfx1150) builds are not ported
+  ([relation to Gufo](docs/development/PARITY.md)).
 * `serve llm --cache-ram-reserve-bytes N` is Gufo 0.41.0's (#1736): the RAM
   the cache leaves to the OS and other processes (default 4 GiB). When it is
   given, the automatic RAM-cache budget takes all free RAM above it instead
@@ -122,13 +295,14 @@ Notable user-facing changes are recorded here. Versions follow
   and a greedy copy continues past the committed history (#1601). A
   Flash-Next or Qwen4 load is reported on standard error as Gufo does
   (`Model loaded in N ms (success).`), not among the generated text.
-* Every command line is parsed as in Gufo 0.41.0 (#1580, #1585, #1590): help
+* Every command line is parsed as in Gufo 0.42.0 (#1580, #1585, #1590): help
   comes from clap (an about line, usage, then the options under their
   headings) on standard output, and an unknown or invalid option is a usage
   error that names it and exits with status 2. Gufo's commands and options
   rusty-gufo does not implement (`speak`, `decide`, `extension`,
-  `serve decision`, `--cpu`, `bench --enable-yarn`, `serve llm --trace`)
-  parse as Gufo's and are then refused with status 2.
+  `serve decision`, `serve audio-generation`, `serve frame-postprocess`,
+  `serve object-generation`, `--cpu`, `bench --enable-yarn`,
+  `serve llm --trace`) parse as Gufo's and are then refused with status 2.
 * The Loom runtime is hrx-system v0.3.0, as in Gufo 0.40.0 (#1588): packages
   built for Loom SDK 0.3 serve, those of the 0.2 series are refused (install
   the package again for the new runtime), and loading no longer needs a

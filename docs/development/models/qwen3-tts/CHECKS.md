@@ -14,11 +14,12 @@ Base requires a reference WAV and its complete matching transcript.
 Streamed requests emit chunks on Gufo v0.41.0's schedule (#1782: 2, 2, 4, 6
 and 10 frames, then 16; before, 4 and then 16). The decoder's chunk
 boundaries move with it, so the streamed chunks of the four `*_streamed`
-cases change while their codes and every buffered case stay as they are. The
-fixture's chunks are to be recorded again with `record_fixture` and checked
-against the C++ build of v0.41.0 by the A/B workloads `tts-customvoice` and
-`tts-voicedesign` (`tools/bench/ab-upstream.sh`), whose streamed PCM must be
-identical on both sides.
+cases changed while their codes and every buffered case stayed as they were,
+and `record_fixture` recorded the chunks again. Recorded again with Gufo
+v0.42.0's kernels, only the seeded instruct case changes (see below). The A/B
+workloads `tts-customvoice` and `tts-voicedesign`
+(`tools/bench/ab-upstream.sh`), whose streamed PCM must be identical on both
+sides, are to check this against the C++ build of v0.42.0.
 
 The device code predictor and the talker's decode graphs (Gufo v0.42.0,
 #1783) have the kernel equality tests of `gufo-qwen3-tts-kernels`

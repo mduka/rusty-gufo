@@ -1,5 +1,5 @@
 //! The serving side of a decode: the `Host` trait the decoders call (Gufo
-//! 0.39.0's `host.rs` without its implementation over the C callbacks of
+//! 0.42.0's `host.rs` without its implementation over the C callbacks of
 //! `GufoChatHost`).
 
 use crate::error::Outcome;

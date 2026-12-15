@@ -1,5 +1,5 @@
 //! Chat Completions, Responses and Messages request bodies decoded into the
-//! request the server builds: Gufo 0.39.0's `src/protocol/chat_request`,
+//! request the server builds: Gufo 0.42.0's `src/protocol/chat_request`,
 //! whose decoders (`anthropic.rs`, `chat.rs`, `content.rs`, `draft.rs`,
 //! `error.rs`, `fields.rs`, `message.rs`, `reasoning.rs`, `responses.rs`,
 //! `tool_choice.rs`, `tools.rs`) are taken verbatim with the checks, check

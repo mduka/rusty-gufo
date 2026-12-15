@@ -29,7 +29,7 @@ quality report](https://github.com/gufo-extensions/nemotron_asr/blob/c256b69/doc
 
 | Model ID | Files | Inputs |
 | --- | --- | --- |
-| `nemotron-3.5-asr-streaming-0.6b` | The Hugging Face directory [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e) | WAV, FLAC, MP3 and Ogg Vorbis uploads, PCM from the realtime WebSocket |
+| `nemotron-3.5-asr-streaming-0.6b` | The Hugging Face directory [`nvidia/nemotron-3.5-asr-streaming-0.6b`](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b/tree/ea30d66debe3740a08b573244286791d423d6b3e) | WAV, FLAC, MP3, Ogg, WebM and M4A uploads, PCM from the realtime WebSocket |
 
 | File | Repository | Size | Checked |
 | --- | --- | --- | --- |

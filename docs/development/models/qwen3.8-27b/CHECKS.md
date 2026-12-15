@@ -18,9 +18,13 @@ since replaced by `ce331efc` (Gufo #1167). The Rust engine reproduces the C++
 logits bit for bit, so the recorded result stands for those files.
 
 The 27B's decode, prefill, session, MTP and DFlash2 fixtures
-(`src/models/qwen35/tests/fixtures`) come from Gufo v0.34.0's C++ build with
+(`src/models/qwen35/tests/fixtures`) come from Gufo v0.42.0's C++ build with
 ROCm 10.1, on the UD-Q4_K_XL of `ce331efc` and the UD-Q8_K_XL of
-`4ca72078`; each names its source.
+`4ca72078`; each names its source. Against the v0.34.0 fixtures they
+replace, the logits of decode steps from position 128 on changed with
+#1912's matrix-core attention (the decode fixture's later steps and the
+steps generated after each long prompt); the tokens, the prompts' own
+logits and the session, MTP and DFlash2 fixtures did not.
 
 [Draft oracle](../../../../tools/qwen27b/dflash_reference.py),
 [vision oracle](../../../../tools/qwen27b/vision_reference.py) and

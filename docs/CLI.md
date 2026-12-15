@@ -369,7 +369,7 @@ These apply to every modality, before or after the subcommand:
 | `gufo prompt` | One request, then exit |
 | `gufo bench` | Prompt-processing and generation throughput, in llama-bench's table |
 | `gufo eval` | The pinned DS4 capability questions against a running OpenAI-compatible server |
-| `gufo transcribe` | Speech recognition of a WAV, FLAC, MP3, Ogg, WebM or M4A file with Qwen3-ASR 1.7B or Nemotron 3.5 ASR, also live (WAV) |
+| `gufo transcribe` | Speech recognition of a WAV, FLAC, MP3, Ogg, WebM or M4A file with Qwen3-ASR 1.7B or Nemotron 3.5 ASR, also live |
 | `gufo video` | One [MiniMax H3](models/minimax-h3/README.md) video from a prompt, written as an MP4 or as frames ([video generation](#video-generation)) |
 | `gufo diagnose` | System, driver, memory and GPU checks |
 | `gufo model` | Downloads, lists, updates, verifies and removes [model weights](#model-files) |

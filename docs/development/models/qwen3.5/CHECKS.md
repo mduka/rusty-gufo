@@ -3,8 +3,8 @@
 The dense Qwen3.5 models run on `gufo-qwen35`, the engine of Qwen3.8 27B;
 the engine's own checks are in [Qwen3.8 27B checks](../qwen3.8-27b/CHECKS.md).
 What is specific to the small models is their prefill attention, the
-prefill and generation test against Gufo v0.28.1's C++ build and a
-long-prompt recall check.
+prefill and generation test against Gufo's C++ build and a long-prompt
+recall check.
 
 The prefill attention of the 16/4 and 8/2 heads runs on WMMA, the kernel of
 the 27B's 24/4 heads instantiated for their head counts; C++ runs these
@@ -34,9 +34,13 @@ fixtures recorded by `tests/reference/cpp_decode_dump.cpp`
 the second attending to the first, and per checkpoint the head shapes (24/4,
 16/4 and 8/2 heads of 256) and projection formats it carries (Q8_0, the
 K-quants and IQ formats, BF16, tied LM heads). The Qwen3.8 27B matches bit
-for bit (its fixtures come from Gufo v0.34.0). The Qwen3.5 fixtures come from
-an earlier C++ build and still hold with the engine's v0.34.0 kernels; the
-Qwen3.5 checkpoints match the C++ tokens: every generated token,
+for bit (its fixtures come from Gufo v0.42.0). The 0.8B and 2B fixtures were
+recorded again from Gufo v0.42.0's C++ build, with the tokens and logit
+digests they had; the 4B and 9B fixtures come from an earlier C++ build and
+last ran with the engine's v0.34.0 kernels, as those files are not on the
+test machine (v0.42.0's matrix-core decode attention takes six or eight
+query heads per KV head, not the dense models' four). The Qwen3.5
+checkpoints match the C++ tokens: every generated token,
 and the greedy token of every step after each prompt but the near ties listed
 in the test (`KNOWN_DIVERGENCES`), where C++'s token must be the runner-up
 within 0.1 and the test goes on with it. One is listed: the 2B Q4_K_M after
