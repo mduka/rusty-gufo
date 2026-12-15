@@ -54,7 +54,10 @@ steps, and whether speculative rounds share a pass, depends on timing, so
 one run's rounds fall into two modes on both sides and their interval spans
 several percent even when the medians agree. A TTS burst (`gufo serve tts
 --concurrent N`: its time to the first audio and to the end of the last
-stream) is judged the same way. Peak
+stream), a server's burst of mixed prompt lengths (`serve --mixed`: each
+length's time to the first token and the time to the burst's end) and an
+ASR burst (`asr --concurrent N`: the time to the last transcript) are
+judged the same way. Peak
 memory passes when the bound is within the smaller of `--memory-tolerance`
 (1%) and `--memory-limit-mib` (256 MiB) over A's median, and warns as soon as
 B takes measurably more than A (the interval's lower bound above 1): memory
@@ -67,12 +70,13 @@ clearly wrong, not to hold faster serving back.
 Every invocation must produce identical outputs (transcript and token counts,
 and the generated token IDs where both sides report them; for `gufo bench` the
 SHA-256 traces of every tg run's token IDs and the DFlash2 acceptance; for
-`gufo serve` the completions at the lowest concurrency), within a run and
-across runs, so a candidate's outputs must equal the stored baseline's; the
-first mismatch aborts. With `--allow-output-mismatch` the sides may differ,
-but each must repeat its own. When a model's reference fixture matches the
-audio (by SHA-256) and token limit, every reported ID sequence must equal it
-as well.
+`gufo serve` the completions at the lowest concurrency and of a mixed burst,
+for `gufo serve asr` the transcript, each of a burst equal to the lone one),
+within a run and across runs, so a candidate's outputs must equal the
+stored baseline's; the first mismatch aborts. With `--allow-output-mismatch`
+the sides may differ, but each must repeat its own. When a model's reference
+fixture matches the audio (by SHA-256) and token limit, every reported ID
+sequence must equal it as well.
 
 Peak memory is what a run takes from the rest of the machine: host memory
 the kernel cannot reclaim (`/proc/meminfo` MemTotal minus MemAvailable,
@@ -203,6 +207,20 @@ class Workload:
 
 
 def asr_workload(args: argparse.Namespace) -> Workload:
+    if args.concurrent:
+        return AsrServeWorkload(
+            name=f"gufo-serve-asr-c{args.concurrent}",
+            command=["serve", "asr", "--model", str(args.model)],
+            samples="",
+            stage_fields=[f"c{args.concurrent}_transcribed_ms"],
+            gated_stages=[f"c{args.concurrent}_transcribed_ms"],
+            port=args.port,
+            audio=str(args.audio),
+            fields={"response_format": "json", "max_tokens": args.max_tokens},
+            warmup=args.warmup,
+            repetitions=args.repeat,
+            burst=args.concurrent,
+        )
     return Workload(
         name="qwen3-asr-transcribe",
         command=[
@@ -342,7 +360,16 @@ class ServeWorkload(Workload):
     the lowest level. Its client TTFT and server decode time per token, and
     the aggregate time per generated token at every level, are gated too.
     Completions at the lowest level must be identical; with several requests
-    in flight, batch composition depends on timing."""
+    in flight, batch composition depends on timing. `request` adds fields to
+    every request (a `response_format`, a `reasoning_effort`).
+
+    With `mixed`, prompt lengths that arrive together (Gufo #1861: prefill
+    shortest first): after the levels, the warmup and each repetition send
+    one request per entry at once, entry k's prompt `paragraph` repeated
+    `mixed[k]` times. The median time to the first token of each prompt
+    length and the time to the end of the burst are gated as concurrent
+    stages, and its completions must be identical too: on a model whose
+    outputs do not depend on batch composition or pass splits."""
 
     port: int = 18531
     prompt: str = ""
@@ -351,6 +378,9 @@ class ServeWorkload(Workload):
     warmup: int = 1
     repetitions: int = 3
     temperature: float = 0.0
+    request: dict[str, Any] = field(default_factory=dict)
+    mixed: list[int] = field(default_factory=list)
+    paragraph: str = ""
     # Server arguments of the candidate only, for settings the baseline has
     # no option for (rusty-gufo's cache reserve, which Gufo fixes at 2 GiB).
     # Not part of the digest: the baseline runs the same workload.
@@ -384,9 +414,10 @@ class ServeWorkload(Workload):
                         raise RuntimeError(f"{side} ({binary}) did not become healthy: " + "\n".join(tail))
                     time.sleep(0.05)
                 load_ms = (time.perf_counter() - started) * 1000.0
+                model = serving_bench.discover_model(base_url, 30.0)
                 results, _ = serving_bench.measure_levels(
                     base_url=base_url,
-                    model=serving_bench.discover_model(base_url, 30.0),
+                    model=model,
                     prompt=self.prompt,
                     max_tokens=self.max_tokens,
                     temperature=self.temperature,
@@ -396,7 +427,25 @@ class ServeWorkload(Workload):
                     timeout_seconds=max(1.0, deadline - time.monotonic()),
                     cache_prompt=False,
                     run_nonce="ab",
+                    extra_body=self.request,
                 )
+                mixed = None
+                if self.mixed:
+                    mixed, _ = serving_bench.measure_levels(
+                        base_url=base_url,
+                        model=model,
+                        prompt="",
+                        prompts=["\n\n".join(self.paragraph for _ in range(repeat)) for repeat in self.mixed],
+                        max_tokens=self.max_tokens,
+                        temperature=self.temperature,
+                        concurrency_levels=[len(self.mixed)],
+                        warmup_rounds=self.warmup,
+                        repetitions=self.repetitions,
+                        timeout_seconds=max(1.0, deadline - time.monotonic()),
+                        cache_prompt=False,
+                        run_nonce="ab-mixed",
+                        extra_body=self.request,
+                    )
                 if self.idle_seconds > 0 and round_index == self.idle_round and self.idle_counters is not None:
                     time.sleep(self.idle_seconds)
                     self.idle_sample = self.idle_counters.sample()
@@ -408,12 +457,14 @@ class ServeWorkload(Workload):
                     except subprocess.TimeoutExpired:
                         process.kill()
                         process.wait()
-        return self.summarize(side, round_index, load_ms, results)
+        return self.summarize(side, round_index, load_ms, results, mixed)
 
-    def summarize(self, side: str, round_index: int, load_ms: float, results: dict[str, Any]) -> Invocation:
+    def summarize(self, side: str, round_index: int, load_ms: float, results: dict[str, Any],
+                  mixed: dict[str, Any] | None = None) -> Invocation:
         low = results[f"c{min(self.concurrency)}"]
         samples = low["samples"]
-        if any(sample["cache_hit"] for level in results.values() for sample in level["samples"]):
+        levels = [*results.values(), *(mixed or {}).values()]
+        if any(sample["cache_hit"] for level in levels for sample in level["samples"]):
             raise ValueError(f"{side}: a benchmark request hit a prompt cache")
         stages = {
             "client_ttft_ms": statistics.median(sample["client_ttft_ms"] for sample in samples),
@@ -425,18 +476,39 @@ class ServeWorkload(Workload):
             rate = results[f"c{level}"]["aggregate"]["output_tokens_per_second"]["overall"]
             stages[f"c{level}_ms_per_output_token"] = 1000.0 / rate
         ordered = sorted(samples, key=lambda sample: (sample["repetition"], sample["request_index"]))
+        identity = {
+            "completions": [sample["completion_sha256"] for sample in ordered],
+            "completion_tokens": [sample["completion_tokens"] for sample in ordered],
+            "prompt_tokens": [sample["prompt_tokens"] for sample in ordered],
+        }
+        if mixed is not None:
+            burst = mixed[f"c{len(self.mixed)}"]
+            for repeat in sorted(set(self.mixed), reverse=True):
+                stages[mixed_stage(len(self.mixed), repeat)] = statistics.median(
+                    sample["client_ttft_ms"] for sample in burst["samples"]
+                    if self.mixed[sample["request_index"]] == repeat)
+            stages[f"c{len(self.mixed)}_mixed_ms"] = statistics.median(
+                level["span_ms"] for level in burst["rounds"])
+            ordered = sorted(burst["samples"], key=lambda sample: (sample["repetition"], sample["request_index"]))
+            identity.update({
+                "mixed_completions": [sample["completion_sha256"] for sample in ordered],
+                "mixed_completion_tokens": [sample["completion_tokens"] for sample in ordered],
+                "mixed_prompt_tokens": [sample["prompt_tokens"] for sample in ordered],
+            })
         return Invocation(
             side=side,
             round=round_index,
             request_ms=[sample["wall_ms"] for sample in samples],
             load_ms=load_ms,
             stages=stages,
-            identity={
-                "completions": [sample["completion_sha256"] for sample in ordered],
-                "completion_tokens": [sample["completion_tokens"] for sample in ordered],
-                "prompt_tokens": [sample["prompt_tokens"] for sample in ordered],
-            },
+            identity=identity,
         )
+
+
+def mixed_stage(level: int, repeat: int) -> str:
+    """A mixed burst's stage: the time to the first token of its requests
+    whose prompt repeats the paragraph `repeat` times (`c4_prompt170_ttft_ms`)."""
+    return f"c{level}_prompt{repeat}_ttft_ms"
 
 
 def healthy(base_url: str) -> bool:
@@ -563,6 +635,88 @@ class TtsWorkload(Workload):
             load_ms=load_ms,
             stages=stages,
             identity={"wav_sha256": wavs.pop(), "pcm_sha256": pcms.pop()},
+        )
+
+
+@dataclass
+class AsrServeWorkload(Workload):
+    """`gufo serve asr` (Gufo #1812: up to eight pieces decode together).
+    Each invocation starts the server, waits for /ready (the load time),
+    sends `warmup` transcriptions, then per repetition one alone (the
+    request time) and `burst` identical ones at once, whose time to the end
+    of the last is gated as a concurrent stage. Every transcript must equal
+    the lone one, across repetitions, rounds and sides."""
+
+    port: int = 18544
+    audio: str = ""
+    fields: dict[str, Any] = field(default_factory=dict)
+    warmup: int = 1
+    repetitions: int = 3
+    burst: int = 0
+
+    def post(self, base_url: str, model: str, timeout: float) -> tuple[str, float]:
+        audio = Path(self.audio)
+        body, kind = multipart({**self.fields, "model": model}, {"file": (audio.name, audio.read_bytes())})
+        request = urllib.request.Request(base_url + "/v1/audio/transcriptions", data=body,
+                                         headers={"Content-Type": kind})
+        started = time.perf_counter()
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.load(response)
+        return payload["text"], (time.perf_counter() - started) * 1000.0
+
+    def invoke(self, binary: Path, side: str, round_index: int, timeout: float) -> Invocation:
+        env = {k: v for k, v in os.environ.items() if k not in {"HOST", "PORT"}}
+        env["NO_COLOR"] = "1"
+        base_url = f"http://127.0.0.1:{self.port}"
+        deadline = time.monotonic() + timeout
+        with tempfile.TemporaryFile() as log:
+            started = time.perf_counter()
+            process = subprocess.Popen(
+                [str(binary), *self.command, "--port", str(self.port)],
+                stdout=log, stderr=subprocess.STDOUT, env=env, preexec_fn=kill_first_on_oom,
+            )
+            try:
+                while not ready(base_url):
+                    if process.poll() is not None or time.monotonic() > deadline:
+                        log.seek(0)
+                        tail = log.read().decode(errors="replace").strip().splitlines()[-20:]
+                        raise RuntimeError(f"{side} ({binary}) did not become ready: " + "\n".join(tail))
+                    time.sleep(0.05)
+                load_ms = (time.perf_counter() - started) * 1000.0
+                with urllib.request.urlopen(base_url + "/v1/models", timeout=30) as response:
+                    model = json.load(response)["data"][0]["id"]
+                remaining = lambda: max(1.0, deadline - time.monotonic())  # noqa: E731
+                for _ in range(self.warmup):
+                    self.post(base_url, model, remaining())
+                request_ms, burst_ms, texts, burst_texts = [], [], set(), set()
+                for _ in range(self.repetitions):
+                    text, elapsed = self.post(base_url, model, remaining())
+                    request_ms.append(elapsed)
+                    texts.add(text)
+                    with concurrent.futures.ThreadPoolExecutor(self.burst) as pool:
+                        started = time.perf_counter()
+                        replies = list(pool.map(lambda _: self.post(base_url, model, remaining()), range(self.burst)))
+                        burst_ms.append((time.perf_counter() - started) * 1000.0)
+                    burst_texts.update(text for text, _ in replies)
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                    try:
+                        process.wait(timeout=60)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+        if len(texts) != 1:
+            raise ValueError(f"{side}: identical transcriptions produced different text")
+        if burst_texts != texts:
+            raise ValueError(f"{side}: concurrent transcriptions produced other text than a lone one")
+        return Invocation(
+            side=side,
+            round=round_index,
+            request_ms=request_ms,
+            load_ms=load_ms,
+            stages={f"c{self.burst}_transcribed_ms": statistics.median(burst_ms)},
+            identity={"transcript": texts.pop()},
         )
 
 
@@ -859,20 +1013,26 @@ def embedding_workload(args: argparse.Namespace) -> Workload:
 
 def serve_workload(args: argparse.Namespace) -> Workload:
     levels = serving_bench.parse_concurrency_levels(args.concurrency)
+    mixed, request = args.mixed, args.request
     command = [
         "serve", "llm",
         "--model", str(args.model),
-        "--sessions", str(max(levels)),
+        "--sessions", str(max(levels + [len(mixed)])),
         "--context", str(args.context),
         *shlex.split(args.server_args),
     ]
-    prompt = "\n\n".join(serving_bench.DEFAULT_PROMPT for _ in range(args.prompt_repeat))
+    paragraph = serving_bench.DEFAULT_PROMPT if args.prompt is None else args.prompt
+    prompt = "\n\n".join(paragraph for _ in range(args.prompt_repeat))
+    stages = ["client_ttft_ms", "decode_ms_per_token", *(f"c{c}_ms_per_output_token" for c in levels)]
+    if mixed:
+        stages += [*(mixed_stage(len(mixed), repeat) for repeat in sorted(set(mixed), reverse=True)),
+                   f"c{len(mixed)}_mixed_ms"]
     workload = ServeWorkload(
         name="gufo-serve" + ("-" + args.name if args.name else ""),
         command=command,
         samples="",
-        stage_fields=["client_ttft_ms", "decode_ms_per_token", *(f"c{c}_ms_per_output_token" for c in levels)],
-        gated_stages=["client_ttft_ms", "decode_ms_per_token", *(f"c{c}_ms_per_output_token" for c in levels)],
+        stage_fields=stages,
+        gated_stages=stages,
         port=args.port,
         prompt=prompt,
         max_tokens=args.max_tokens,
@@ -881,6 +1041,9 @@ def serve_workload(args: argparse.Namespace) -> Workload:
         repetitions=args.repeat,
         temperature=args.temperature,
         candidate_args=shlex.split(args.candidate_server_args),
+        request=request,
+        mixed=mixed,
+        paragraph=paragraph if mixed else "",
     )
     workload.idle_seconds = args.idle_seconds
     workload.idle_round = args.rounds - 1
@@ -1299,10 +1462,12 @@ def gated_metrics(gated_stages: list[str], args: argparse.Namespace) -> dict[str
 
 def concurrent_stage(name: str) -> bool:
     """Whether a gated stage is a server's aggregate time per generated
-    token with more than one concurrent request (`c4_ms_per_output_token`)
-    or a time of a TTS burst (`c4_first_audio_ms`, `c4_streamed_ms`),
-    judged by its median."""
-    level = re.fullmatch(r"c(\d+)_(ms_per_output_token|first_audio_ms|streamed_ms)", name)
+    token with more than one concurrent request (`c4_ms_per_output_token`),
+    a time of a TTS burst (`c4_first_audio_ms`, `c4_streamed_ms`), of a
+    mixed burst of prompts (`c4_prompt170_ttft_ms`, `c4_mixed_ms`) or of an
+    ASR burst (`c8_transcribed_ms`), judged by its median."""
+    level = re.fullmatch(
+        r"c(\d+)_(ms_per_output_token|first_audio_ms|streamed_ms|prompt\d+_ttft_ms|mixed_ms|transcribed_ms)", name)
     return level is not None and int(level.group(1)) > 1
 
 
@@ -1421,7 +1586,7 @@ def compare(args: argparse.Namespace, workload: Workload) -> dict[str, Any]:
             "build both against the same ROCm prefix or pass --allow-mixed-runtime"
         )
 
-    found = find_reference(args.audio, args.max_tokens) if args.workload == "asr" else None
+    found = find_reference(args.audio, args.max_tokens) if args.workload == "asr" and not args.concurrent else None
     reference = found[1] if found else None
     invocations = measure(binaries, abba_order, workload, args, reference, args.allow_output_mismatch)
     sides = {side: [inv for inv in invocations if inv.side == side] for side in binaries}
@@ -1452,13 +1617,18 @@ def workload_digest(workload: Workload) -> str:
     not change what is measured, and the candidate's own arguments are
     recorded with its runs."""
     fields = {name: value for name, value in asdict(workload).items() if name not in {"port", "candidate_args"}}
-    # Greedy serving keeps the digest it had before sampled runs existed, and
-    # a TTS workload without a burst the one it had before bursts existed, so
-    # their stored baselines stay valid.
+    # Greedy serving keeps the digest it had before sampled runs existed, a
+    # TTS workload without a burst the one it had before bursts existed, and
+    # serving without request fields or a mixed burst the one it had before
+    # those existed, so their stored baselines stay valid.
     if not fields.get("temperature", 1.0):
         del fields["temperature"]
     if not fields.get("burst", 1):
         del fields["burst"]
+    if isinstance(workload, ServeWorkload):
+        for name in ("request", "mixed", "paragraph"):
+            if not fields[name]:
+                del fields[name]
     text = json.dumps([type(workload).__name__, fields], sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -1494,7 +1664,7 @@ def record(args: argparse.Namespace, workload: Workload) -> dict[str, Any]:
     """One run of one binary: its warmup rounds, then its rounds."""
     side, binary = ("A", args.baseline) if args.baseline is not None else ("B", args.candidate)
     described = describe_binary(binary)
-    found = find_reference(args.audio, args.max_tokens) if args.workload == "asr" else None
+    found = find_reference(args.audio, args.max_tokens) if args.workload == "asr" and not args.concurrent else None
     cooling = cool_down(args.sysfs_root, args.cool_to, args.cool_timeout)
     started = machine_state(args.sysfs_root, args.meminfo)
     invocations = measure({side: binary}, lambda _: (side,), workload, args, found[1] if found else None, True)
@@ -2011,12 +2181,38 @@ def parse_judge_args(argv: list[str]) -> argparse.Namespace:
     return args
 
 
+def json_object(text: str) -> dict[str, Any]:
+    """`--request`: a JSON object."""
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(f"not JSON: {error}") from error
+    if not isinstance(value, dict):
+        raise argparse.ArgumentTypeError("not a JSON object")
+    return value
+
+
+def prompt_repeats(text: str) -> list[int]:
+    """`--mixed`: two or more prompt repeats, each at least one."""
+    try:
+        repeats = [int(value) for value in text.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"not comma-separated integers: {text}") from error
+    if len(repeats) < 2 or min(repeats) < 1:
+        raise argparse.ArgumentTypeError("two or more prompt repeats, each at least one")
+    return repeats
+
+
 def add_workloads(parser: argparse.ArgumentParser) -> None:
     workloads = parser.add_subparsers(dest="workload", required=True)
     asr = workloads.add_parser("asr", help="gufo transcribe (Qwen3-ASR)")
     asr.add_argument("--model", type=Path, required=True)
     asr.add_argument("--audio", type=Path, required=True)
     asr.add_argument("--max-tokens", type=int, default=256)
+    asr.add_argument("--concurrent", type=int, default=0,
+                     help="through `gufo serve asr`: per repetition a lone transcription, then this many "
+                          "identical ones at once, each equal to the lone one (0: `gufo transcribe`)")
+    asr.add_argument("--port", type=int, default=18544, help="with --concurrent")
     text = workloads.add_parser(
         "text", help="gufo bench (Qwen3.8 27B, Flash-Next, Qwen4 35B-A3B or DeepSeek V4 Flash, optionally DFlash2, MTP or DSpark)")
     text.add_argument("--model", type=Path, required=True)
@@ -2038,7 +2234,12 @@ def add_workloads(parser: argparse.ArgumentParser) -> None:
     serve.add_argument("--max-tokens", type=int, default=128)
     serve.add_argument("--temperature", type=float, default=0.0,
                        help="above 0, sampled; give the server a seed (--server-args \"--seed N\") for equal outputs")
+    serve.add_argument("--prompt", help="paragraph each prompt repeats (default: serving_bench.DEFAULT_PROMPT)")
     serve.add_argument("--prompt-repeat", type=int, default=8)
+    serve.add_argument("--request", type=json_object, default={}, help="further request fields as a JSON object")
+    serve.add_argument("--mixed", type=prompt_repeats, default=[],
+                       help="after the levels, a burst of one request per entry at once, each prompt the "
+                            "paragraph repeated that many times (comma separated, e.g. 170,32,8,1)")
     serve.add_argument("--port", type=int, default=18531)
     serve.add_argument("--idle-seconds", type=float, default=40.0,
                        help="in each run's last round, memory in use after this many idle seconds "

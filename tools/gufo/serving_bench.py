@@ -705,13 +705,15 @@ def _run_round(
     run_nonce: str,
     endpoint_profile: str = "gufo",
     cache_prompt: bool | None = None,
+    prompts: list[str] | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> RoundObservation:
     start_gate = threading.Barrier(concurrency + 1)
 
     def execute(index: int) -> RequestObservation:
         unique_prompt = (
             f"Benchmark nonce {run_nonce}-{concurrency}-{repetition}-{index}. "
-            + prompt
+            + (prompts[index % len(prompts)] if prompts else prompt)
         )
         return run_request(
             base_url=base_url,
@@ -727,6 +729,7 @@ def _run_round(
             start_gate=start_gate,
             endpoint_profile=endpoint_profile,
             cache_prompt=cache_prompt,
+            extra_body=extra_body,
         )
 
     samples = _run_workers(execute, concurrency, start_gate)
@@ -1071,10 +1074,14 @@ def measure_levels(
     endpoint_profile: str = "gufo",
     cache_prompt: bool | None = None,
     run_nonce: str | None = None,
+    prompts: list[str] | None = None,
+    extra_body: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Warmup and measured rounds at every concurrency level. Prompts carry
     `run_nonce` (random by default), so a fixed nonce repeats the same
-    requests against another server."""
+    requests against another server. `prompts` gives request i of a round
+    `prompts[i % len(prompts)]` instead of `prompt`; `extra_body` adds
+    fields to every request."""
     run_nonce = run_nonce or uuid.uuid4().hex
     results: dict[str, Any] = {}
     warnings: list[str] = []
@@ -1092,6 +1099,8 @@ def measure_levels(
                 run_nonce=run_nonce,
                 endpoint_profile=endpoint_profile,
                 cache_prompt=cache_prompt,
+                prompts=prompts,
+                extra_body=extra_body,
             )
         rounds = [
             _run_round(
@@ -1106,6 +1115,8 @@ def measure_levels(
                 run_nonce=run_nonce,
                 endpoint_profile=endpoint_profile,
                 cache_prompt=cache_prompt,
+                prompts=prompts,
+                extra_body=extra_body,
             )
             for repetition in range(repetitions)
         ]

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import dataclasses
 import hashlib
 import json
@@ -110,7 +111,7 @@ if "FAKE_MISMATCHES" in os.environ:
 
 
 FAKE_SERVER = """#!/usr/bin/env python3
-import hashlib, json, os, signal, sys, time
+import hashlib, json, os, signal, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 """ + HOLD + """log = os.environ["FAKE_LOG"]
 with open(log, "a") as f:
@@ -122,6 +123,10 @@ scale = float(os.environ.get("FAKE_SCALE", "1.0"))
 port = int(sys.argv[sys.argv.index("--port") + 1])
 time.sleep(0.05)
 hold(int(os.environ.get("FAKE_MEMORY", "1000000000")))
+# Requests in flight: with FAKE_CROWDED a transcription waits briefly for a
+# peer and, sharing the server with one, answers other text.
+inflight = 0
+changed = threading.Condition()
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -139,6 +144,23 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(json.dumps({"data": [{"id": "fake"}]}).encode())
     def do_POST(self):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path == "/v1/audio/transcriptions":
+            global inflight
+            if b'name="file"; filename="a.wav"' not in raw or b"RIFF fake" not in raw:
+                self.send_error(400)
+                return
+            with changed:
+                inflight += 1
+                changed.notify_all()
+                if "FAKE_CROWDED" in os.environ:
+                    changed.wait_for(lambda: inflight > 1, timeout=0.3)
+                crowded = inflight > 1 and "FAKE_CROWDED" in os.environ
+            time.sleep(0.02 * scale)
+            with changed:
+                inflight -= 1
+            text = os.environ.get("FAKE_TEXT", "") + ("crowded" if crowded else "hello")
+            self.reply(json.dumps({"text": text}).encode())
+            return
         if self.path in ("/v1/images/generations", "/v1/images/edits"):
             time.sleep(0.02 * scale)
             import base64, struct, zlib
@@ -162,6 +184,9 @@ class Handler(BaseHTTPRequestHandler):
             audio = (os.environ.get("FAKE_TEXT", "") + request["input"] + request["response_format"]).encode()
             self.reply(audio, "audio/" + request["response_format"])
             return
+        if "FAKE_BODIES" in os.environ:
+            with open(os.environ["FAKE_BODIES"], "a") as f:
+                f.write(json.dumps(request) + "\\n")
         prompt = request["messages"][0]["content"]
         time.sleep(0.02 * scale)
         text = os.environ.get("FAKE_TEXT", "") + hashlib.sha256(prompt.encode()).hexdigest()[:8]
@@ -251,8 +276,8 @@ class AbTest(unittest.TestCase):
                      "FAKE_MEMINFO": str(self.meminfo), **env}
         exports = "".join(f"os.environ[{k!r}] = {v!r}\n" for k, v in variables.items())
         path = self.dir / f"server-{name}"
-        path.write_text(FAKE_SERVER.replace("import hashlib, json, os, signal, sys, time\n",
-                                            "import hashlib, json, os, signal, sys, time\n" + exports))
+        path.write_text(FAKE_SERVER.replace("import hashlib, json, os, signal, sys, threading, time\n",
+                                            "import hashlib, json, os, signal, sys, threading, time\n" + exports))
         path.chmod(path.stat().st_mode | stat.S_IEXEC)
         return path
 
@@ -277,11 +302,14 @@ class AbTest(unittest.TestCase):
             return ab.ServeWorkload(name="serve", command=["serve"], samples="", stage_fields=[],
                                     gated_stages=[], **fields)
         before_sampling = {name: value for name, value in dataclasses.asdict(workload()).items()
-                           if name not in {"port", "temperature", "candidate_args"}}
+                           if name not in {"port", "temperature", "candidate_args", "request", "mixed", "paragraph"}}
         digest = hashlib.sha256(
             json.dumps(["ServeWorkload", before_sampling], sort_keys=True, default=str).encode()).hexdigest()
         self.assertEqual(ab.workload_digest(workload()), digest)
         self.assertNotEqual(ab.workload_digest(workload(temperature=0.8)), digest)
+        # So does serving without request fields or a mixed burst.
+        self.assertNotEqual(ab.workload_digest(workload(request={"reasoning_effort": "none"})), digest)
+        self.assertNotEqual(ab.workload_digest(workload(mixed=[2, 1], paragraph="Hello.")), digest)
         # The candidate's own arguments leave the baseline's key alone.
         self.assertEqual(ab.workload_digest(workload(candidate_args=["--cache-ram-warm-bytes", "1"])), digest)
         # So does the idle sample.
@@ -331,6 +359,57 @@ class AbTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertFalse(report["verdict"]["stages"]["c2_ms_per_output_token"]["pass"])
 
+    def test_serve_request_fields_and_prompt_reach_every_request(self) -> None:
+        bodies = self.dir / "bodies"
+        a, b = (self.fake_server(side, FAKE_BODIES=str(bodies)) for side in "AB")
+        # Without them, a request carries what it always did.
+        code, _ = self.run_serve(a, b, EQUAL_SIDES)
+        self.assertEqual(code, 0)
+        sent = [json.loads(line) for line in bodies.read_text().splitlines()]
+        self.assertEqual({tuple(sorted(body)) for body in sent}, {(
+            "cache_prompt", "frequency_penalty", "max_tokens", "messages", "min_keep", "min_p", "model",
+            "presence_penalty", "repeat_last_n", "repeat_penalty", "stream", "stream_options", "temperature",
+            "top_k", "top_p")})
+        self.assertTrue(all(body["messages"][0]["content"].endswith(ab.serving_bench.DEFAULT_PROMPT)
+                            for body in sent))
+        bodies.unlink()
+        schema = {"type": "json_schema", "json_schema": {"name": "pick", "schema": {"type": "object"}}}
+        code, report = self.run_serve(a, b, EQUAL_SIDES, "--prompt", "สวัสดี Привет.", "--prompt-repeat", "2",
+                                      "--request", json.dumps({"response_format": schema,
+                                                               "reasoning_effort": "none"}))
+        self.assertEqual(code, 0)
+        sent = [json.loads(line) for line in bodies.read_text().splitlines()]
+        self.assertTrue(sent)
+        for body in sent:
+            self.assertEqual((body["response_format"], body["reasoning_effort"]), (schema, "none"))
+            self.assertTrue(body["messages"][0]["content"].endswith(". สวัสดี Привет.\n\nสวัสดี Привет."))
+        for flag, value in (("--request", "[1]"), ("--request", "{"), ("--mixed", "4"), ("--mixed", "4,0")):
+            with self.assertRaises(SystemExit):
+                self.run_serve(a, b, EQUAL_SIDES, flag, value)
+
+    def test_a_mixed_burst_gates_each_prompt_length_by_the_median(self) -> None:
+        bodies = self.dir / "bodies"
+        a, b = (self.fake_server(side, FAKE_BODIES=str(bodies)) for side in "AB")
+        code, report = self.run_serve(a, b, EQUAL_SIDES, "--mixed", "3,1,1", "--prompt", "Hi.")
+        self.assertEqual(code, 0)
+        arguments = report["workload"]["arguments"]
+        self.assertEqual(arguments[arguments.index("--sessions") + 1], "3")
+        burst = ["c3_prompt3_ttft_ms", "c3_prompt1_ttft_ms", "c3_mixed_ms"]
+        self.assertEqual(sorted(report["verdict"]["stages"]),
+                         sorted(["c1_ms_per_output_token", "c2_ms_per_output_token", "client_ttft_ms",
+                                 "decode_ms_per_token", *burst]))
+        for name in burst:
+            self.assertEqual(report["verdict"]["stages"][name]["by"], "median", name)
+        # Two repetitions of three requests, after the level's own completions.
+        self.assertEqual(len(report["identity"]["mixed_completions"]), 6)
+        self.assertEqual(len(report["identity"]["completions"]), 2)
+        prompts = [json.loads(line)["messages"][0]["content"] for line in bodies.read_text().splitlines()]
+        # Request k of the burst repeats the paragraph mixed[k] times, in all
+        # ten invocations (a warmup round and four rounds of each side).
+        mixed = collections.Counter(prompt.partition(". ")[0].rsplit("-", 1)[1] + ":" + str(prompt.count("Hi."))
+                                    for prompt in prompts if prompt.startswith("Benchmark nonce ab-mixed-3-1-"))
+        self.assertEqual(mixed, {"0:3": 10, "1:1": 10, "2:1": 10})
+
     def run_tts(self, baseline: Path, candidate: Path,
                 timing: tuple[str, ...] = SLOWER_SIDES, *extra: str) -> tuple[int, dict | None]:
         import socket
@@ -365,6 +444,31 @@ class AbTest(unittest.TestCase):
                          ["c3_first_audio_ms", "c3_streamed_ms", "first_audio_ms", "streamed_ms"])
         self.assertEqual(report["verdict"]["stages"]["c3_streamed_ms"]["by"], "median")
         self.assertNotEqual(report["verdict"]["stages"]["streamed_ms"].get("by"), "median")
+
+    def run_asr_server(self, baseline: Path, candidate: Path, *extra: str) -> tuple[int, dict | None]:
+        import socket
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        output = self.dir / "asr.json"
+        output.unlink(missing_ok=True)
+        argv = ["--baseline", str(baseline), "--candidate", str(candidate), "--rounds", "4", "--repeat", "2",
+                "--output", str(output), *self.counters, *EQUAL_SIDES,
+                "asr", "--model", "m", "--audio", str(self.audio), "--port", str(port), *extra]
+        code = ab.main(argv)
+        return code, json.loads(output.read_text()) if output.exists() else None
+
+    def test_asr_bursts_go_through_the_server_and_must_equal_the_lone_transcript(self) -> None:
+        code, report = self.run_asr_server(self.fake_server("A"), self.fake_server("B"), "--concurrent", "3")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["workload"]["arguments"], ["serve", "asr", "--model", "m"])
+        self.assertEqual(sorted(report["verdict"]["stages"]), ["c3_transcribed_ms"])
+        self.assertEqual(report["verdict"]["stages"]["c3_transcribed_ms"]["by"], "median")
+        self.assertEqual(report["identity"], {"transcript": "hello"})
+        code, report = self.run_asr_server(self.fake_server("A"), self.fake_server("B", FAKE_CROWDED="1"),
+                                           "--concurrent", "3")
+        self.assertEqual((code, report), (2, None))
 
     def test_tts_aborts_on_other_audio(self) -> None:
         code, report = self.run_tts(self.fake_server("A"), self.fake_server("B", FAKE_TEXT="x"))
@@ -612,7 +716,8 @@ class AbTest(unittest.TestCase):
 
     def asr(self, **changes: object) -> ab.Workload:
         return ab.asr_workload(argparse.Namespace(**{
-            "model": Path("m"), "audio": self.audio, "max_tokens": 256, "warmup": 1, "repeat": 3, **changes}))
+            "model": Path("m"), "audio": self.audio, "max_tokens": 256, "warmup": 1, "repeat": 3,
+            "concurrent": 0, "port": 18544, **changes}))
 
     def record(self, binary: Path, side: str, name: str) -> Path:
         output = self.dir / f"{name}.json"
@@ -844,7 +949,8 @@ class AbTest(unittest.TestCase):
         workload = ab.serve_workload(argparse.Namespace(
             concurrency="1,4", model=Path("m.gguf"), context=8192, server_args="", prompt_repeat=1, name="",
             port=1, max_tokens=128, warmup=1, repeat=1, temperature=0.0, candidate_server_args="",
-            idle_seconds=0.0, rounds=8, sysfs_root=self.dir / "sys", meminfo=self.meminfo))
+            idle_seconds=0.0, rounds=8, sysfs_root=self.dir / "sys", meminfo=self.meminfo, prompt=None,
+            request={}, mixed=[]))
         invocations = [
             ab.Invocation(side=side, round=i, request_ms=[4000.0], load_ms=300.0,
                           stages={"client_ttft_ms": 400.0, "decode_ms_per_token": 20.0,
@@ -863,7 +969,8 @@ class AbTest(unittest.TestCase):
     def test_concurrent_levels_pass_by_the_median_within_three_percent_and_warn_above_one_and_a_half(self) -> None:
         self.assertEqual([ab.concurrent_stage(name) for name in (
             "c1_ms_per_output_token", "c2_ms_per_output_token", "c4_ms_per_output_token", "client_ttft_ms",
-            "c16_ms_per_output_token")], [False, True, True, False, True])
+            "c16_ms_per_output_token", "c4_prompt170_ttft_ms", "c4_mixed_ms", "c8_transcribed_ms",
+            "c1_transcribed_ms")], [False, True, True, False, True, True, True, True, False])
         # Two modes on both sides (as c4 with speculative rounds): the interval
         # spans far more than 3%, the medians agree.
         modes = [15.7, 21.5] * 4
@@ -914,6 +1021,9 @@ class AbTest(unittest.TestCase):
         self.assertEqual(key, ab.run_key("a" * 64, self.asr()))
         self.assertNotEqual(key, ab.run_key("b" * 64, self.asr()))
         self.assertNotEqual(key, ab.run_key("a" * 64, self.asr(max_tokens=128)))
+        # The CLI's ASR runs keep their key beside the server's bursts.
+        self.assertEqual(key, ab.run_key("a" * 64, self.asr(port=1)))
+        self.assertNotEqual(key, ab.run_key("a" * 64, self.asr(concurrent=8)))
 
         def tts(**changes: object) -> ab.Workload:
             return ab.tts_workload(argparse.Namespace(**{

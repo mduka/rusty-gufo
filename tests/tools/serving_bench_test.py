@@ -1385,4 +1385,27 @@ check(thought != hashlib.sha256(b"").hexdigest()
       and thought != serving_bench._completion_sha256(["other"], []),
       "streamed reasoning is part of the hash, so thought-only completions differ")
 
+# Per-request prompts and further request fields (ab.py's mixed bursts and
+# --request): request i of a round takes prompts[i % len(prompts)], each
+# request the fields.
+captured = []
+
+
+def capture_request(**kwargs):
+    kwargs["start_gate"].wait()
+    captured.append((kwargs["request_index"], kwargs["prompt"], kwargs["extra_body"]))
+    return kwargs["request_index"]
+
+
+with patch.object(serving_bench, "run_request", capture_request), \
+     patch.object(serving_bench, "_round_from_samples", lambda concurrency, repetition, samples: samples):
+    serving_bench._run_round(base_url="http://localhost", model="m", prompt="unused", max_tokens=1,
+                             temperature=0, timeout_seconds=1, concurrency=3, repetition=0, run_nonce="n",
+                             prompts=["long", "short"], extra_body={"reasoning_effort": "none"})
+fields = {"reasoning_effort": "none"}
+check(sorted(captured) == [(0, "Benchmark nonce n-3-0-0. long", fields),
+                           (1, "Benchmark nonce n-3-0-1. short", fields),
+                           (2, "Benchmark nonce n-3-0-2. long", fields)],
+      "each request takes its own prompt and the further fields")
+
 print("Serving benchmark harness tests passed.")

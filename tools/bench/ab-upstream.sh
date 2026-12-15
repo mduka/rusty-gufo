@@ -44,7 +44,7 @@
 #   GUFO_QWEN27B_MODEL (UD-Q4_K_XL), GUFO_QWEN27B_Q8_MODEL (UD-Q8_K_XL),
 #   GUFO_QWEN27B_DFLASH (the DFlash2 draft)
 #   GUFO_FLASH_NEXT_MODEL, GUFO_FLASH_NEXT_MTP_MODEL, GUFO_FLASH_NEXT_DFLASH_MODEL
-#   GUFO_QWEN4_MODEL (the first shard; its own MTP head)
+#   GUFO_QWEN4_MODEL (the first shard; its own MTP head), GUFO_QWEN4_DFLASH_MODEL
 #   GUFO_DEEPSEEK_V4_FLASH_MODEL, GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL
 #   GUFO_INKLING2_MODEL, GUFO_INKLING2_DFLASH_MODEL
 #   GUFO_QWEN3_ASR_MODEL, GUFO_QWEN3_ASR_AUDIO (an English recording, WAV)
@@ -209,6 +209,7 @@ ab() { # name rounds repeat VARIABLE... -- workload args...
 Q4=${GUFO_QWEN27B_MODEL:-} Q8=${GUFO_QWEN27B_Q8_MODEL:-} DF=${GUFO_QWEN27B_DFLASH:-}
 FN=${GUFO_FLASH_NEXT_MODEL:-} MTP=${GUFO_FLASH_NEXT_MTP_MODEL:-}
 FND=${GUFO_FLASH_NEXT_DFLASH_MODEL:-} QW4=${GUFO_QWEN4_MODEL:-}
+QW4D=${GUFO_QWEN4_DFLASH_MODEL:-}
 DS=${GUFO_DEEPSEEK_V4_FLASH_MODEL:-} DSP=${GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL:-}
 IK=${GUFO_INKLING2_MODEL:-} IKD=${GUFO_INKLING2_DFLASH_MODEL:-}
 
@@ -236,6 +237,9 @@ ab q4-ar 8 3 GUFO_QWEN4_MODEL -- \
   text --model "$QW4" --prompt-tokens 512 --gen-tokens 128
 ab q4-mtp 8 3 GUFO_QWEN4_MODEL -- \
   text --model "$QW4" --mtp-model "$QW4" --prompt-tokens 512 --gen-tokens 128
+# Qwen4 with its DFlash2 drafter, whose rows and logits Gufo #1928 and #1954 change.
+ab q4-dflash2 8 3 GUFO_QWEN4_MODEL GUFO_QWEN4_DFLASH_MODEL -- \
+  text --model "$QW4" --dflash-model "$QW4D" --prompt-tokens 512 --gen-tokens 128
 ab ds-ar 6 3 GUFO_DEEPSEEK_V4_FLASH_MODEL -- \
   text --model "$DS" --prompt-tokens 512 --gen-tokens 128
 ab ds-dspark 6 3 GUFO_DEEPSEEK_V4_FLASH_MODEL GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL -- \
@@ -271,14 +275,81 @@ ab serve-q4-mtp-t08 6 1 GUFO_QWEN4_MODEL -- \
 ab serve-ds-dspark-t08 4 1 GUFO_DEEPSEEK_V4_FLASH_MODEL GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL -- \
   serve --model "$DS" --name dspark-t08 --temperature 0.8 \
   --server-args "--speculative dspark --dspark-model $DSP --seed 42" --concurrency 1,4
+# Constrained: a greedy routing reply under a JSON schema whose keys and
+# enum strings the grammar forces, drafted after the drafter's tokens (Gufo
+# #1780) and, without a drafter, verified up to 8 per pass while the
+# request decodes alone (#1855). Short replies: three per level and run.
+ROUTE='Route this help desk ticket. Ticket: "Hello, my March invoice was charged twice to my '\
+'credit card. Please refund the duplicate payment before Friday, my account is almost empty. '\
+'I wrote twice last week and nobody answered."'
+ROUTE_REQUEST='{"reasoning_effort": "none", "response_format": {"type": "json_schema",
+  "json_schema": {"name": "ticket_route", "strict": true, "schema": {"type": "object",
+  "additionalProperties": false, "required": ["ticket_category", "priority_level",
+  "assigned_department", "customer_sentiment", "requires_human_review",
+  "estimated_resolution_hours", "short_summary"], "properties": {
+  "ticket_category": {"type": "string", "enum": ["billing_and_payments", "technical_support",
+  "account_management", "shipping_and_delivery"]},
+  "priority_level": {"type": "string", "enum": ["low", "normal", "urgent"]},
+  "assigned_department": {"type": "string", "enum": ["finance_operations", "customer_success",
+  "engineering_on_call"]},
+  "customer_sentiment": {"type": "string", "enum": ["positive", "neutral", "frustrated"]},
+  "requires_human_review": {"type": "boolean"},
+  "estimated_resolution_hours": {"type": "integer"},
+  "short_summary": {"type": "string"}}}}}}'
+ab serve-q4-ar-json 6 3 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name ar-json --prompt "$ROUTE" --prompt-repeat 1 \
+  --request "$ROUTE_REQUEST" --concurrency 1,4
+ab serve-q4-mtp-json 6 3 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name mtp-json --prompt "$ROUTE" --prompt-repeat 1 \
+  --request "$ROUTE_REQUEST" --server-args "--speculative mtp" --concurrency 1,4
+ab serve-fn-mtp-json 6 3 GUFO_FLASH_NEXT_MODEL GUFO_FLASH_NEXT_MTP_MODEL -- \
+  serve --model "$FN" --name mtp-json --prompt "$ROUTE" --prompt-repeat 1 \
+  --request "$ROUTE_REQUEST" --server-args "--speculative mtp --mtp-model $MTP" --concurrency 1,4
+ab serve-q27-dflash2-json 6 3 GUFO_QWEN27B_MODEL GUFO_QWEN27B_DFLASH -- \
+  serve --model "$Q4" --name dflash2-json --prompt "$ROUTE" --prompt-repeat 1 \
+  --request "$ROUTE_REQUEST" --server-args "--speculative dflash2 --dflash-model $DF" --concurrency 1,4
+# Qwen4's MTP draft table takes a script's tokens once the request holds a
+# letter of it (Gufo #1872): replies in Thai, and in Thai, Russian and
+# Czech, greedy and seeded, alone and eight at once as Gufo measured.
+THAI='เขียนเรียงความสั้น ๆ เป็นภาษาไทยเกี่ยวกับประวัติของกรุงเทพมหานคร '\
+'ตั้งแต่การสร้างเมืองริมแม่น้ำเจ้าพระยาจนถึงปัจจุบัน กล่าวถึงวัดสำคัญ ตลาดน้ำ อาหารริมทาง '\
+'และชีวิตประจำวันของผู้คน ตอบเป็นภาษาไทยเท่านั้น'
+SCRIPTS='เขียนสามย่อหน้าสั้น ๆ เกี่ยวกับแม่น้ำ: ย่อหน้าแรกเป็นภาษาไทยเกี่ยวกับแม่น้ำเจ้าพระยา '\
+'Затем напиши абзац на русском языке о Волге. Nakonec napiš odstavec v češtině o řece Vltavě '\
+'a Karlově mostě.'
+ab serve-q4-mtp-thai 6 1 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name mtp-thai --prompt "$THAI" --prompt-repeat 1 --max-tokens 256 \
+  --request '{"reasoning_effort": "none"}' --server-args "--speculative mtp" --concurrency 1,8
+ab serve-q4-mtp-scripts 6 1 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name mtp-scripts --prompt "$SCRIPTS" --prompt-repeat 1 --max-tokens 256 \
+  --request '{"reasoning_effort": "none"}' --server-args "--speculative mtp" --concurrency 1,8
+ab serve-q4-mtp-scripts-t08 6 1 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name mtp-scripts-t08 --prompt "$SCRIPTS" --prompt-repeat 1 --max-tokens 256 \
+  --request '{"reasoning_effort": "none"}' --temperature 0.8 \
+  --server-args "--speculative mtp --seed 42" --concurrency 1,8
+# Prompts of about 8,200, 1,550, 400 and 60 tokens arrive together and
+# prefill shortest first (Gufo #1861): each one's time to the first token.
+ab serve-q4-ar-mixed 6 3 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name ar-mixed --context 16384 --concurrency 1 --mixed 170,32,8,1
 # Speech, images and embeddings.
 ab asr 8 3 GUFO_QWEN3_ASR_MODEL GUFO_QWEN3_ASR_AUDIO -- \
   asr --model "${GUFO_QWEN3_ASR_MODEL:-}" --audio "${GUFO_QWEN3_ASR_AUDIO:-}"
+# Eight identical transcriptions at once decode together through the server
+# (Gufo #1812); each must equal the lone one.
+ab asr-c8 6 3 GUFO_QWEN3_ASR_MODEL GUFO_QWEN3_ASR_AUDIO -- \
+  asr --model "${GUFO_QWEN3_ASR_MODEL:-}" --audio "${GUFO_QWEN3_ASR_AUDIO:-}" --concurrent 8
 ab tts-customvoice 6 3 GUFO_QWEN3_TTS_CUSTOMVOICE -- \
   tts --model "${GUFO_QWEN3_TTS_CUSTOMVOICE:-}" --name customvoice
 ab tts-voicedesign 6 3 GUFO_QWEN3_TTS_VOICEDESIGN -- \
   tts --model "${GUFO_QWEN3_TTS_VOICEDESIGN:-}" --name voicedesign --voice "" \
   --request '{"instructions":"A calm, warm female voice."}'
+# The parity case custom_instruct_streamed, sampled with an instruction: the
+# device sampler draws a uniform even for a single candidate (Gufo #1783).
+ab tts-customvoice-instruct 6 3 GUFO_QWEN3_TTS_CUSTOMVOICE -- \
+  tts --model "${GUFO_QWEN3_TTS_CUSTOMVOICE:-}" --name customvoice-instruct \
+  --text "Hello from Gufo. The quick brown fox jumps over the lazy dog." --seed 7 --max-tokens 48 \
+  --request '{"instructions": "Speak slowly and calmly.", "top_k": 20, "top_p": 0.85,
+  "temperature": 0.7, "subtalker_top_k": 30, "subtalker_top_p": 0.9, "subtalker_temperature": 0.8}'
 # Eight streams at once share the GPU frame by frame (Gufo #1808); each must
 # equal the lone stream.
 ab tts-customvoice-c8 6 3 GUFO_QWEN3_TTS_CUSTOMVOICE -- \
