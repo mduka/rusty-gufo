@@ -98,6 +98,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             cache_prefix_tokens,
             stop_at_eos,
             persist,
+            capture,
             mut state,
             waited_checkpoint,
         } = options;
@@ -129,6 +130,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 pinned_slot: &mut ticket.pinned_slot,
             }),
             waited_checkpoint,
+            capture,
         )?
         else {
             return Ok(PoolRequest::empty());
@@ -152,8 +154,9 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // checkpoint at the divergence, which later prompts sharing it
         // restore exactly instead of the nearest grid point. A divergence in
         // the last few tokens (an edited final message) is covered by the
-        // request's own stable checkpoint already.
-        if reuse_prompt {
+        // request's own stable checkpoint already. A read-only request
+        // shares none.
+        if reuse_prompt && capture {
             let common =
                 self.cache.cached_prefix_tokens(request.prompt(), context.as_deref(), true);
             if common >= request.prefill_position() + SHARED_BRANCH_MIN_TOKENS

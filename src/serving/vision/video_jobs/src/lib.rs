@@ -5,7 +5,7 @@
 //! The host keeps the model ([`Host`]): it runs the generation and owns each
 //! job's prompt and parameters.
 //!
-//! Gufo v0.41.0's `src/serving/vision/video_jobs` (#1598), every module
+//! Gufo v0.42.0's `src/serving/vision/video_jobs` (#1598, #1944), every module
 //! verbatim but for the lines marked `rusty-gufo:`, without its C interface
 //! (`ffi.rs`, `include/gufo/video_jobs.h`) and the C++ service on top of it
 //! (`cpp/`): `gufo-serve`'s `video_jobs` implements [`Host`] in Rust where

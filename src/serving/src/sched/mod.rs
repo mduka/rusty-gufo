@@ -9,7 +9,7 @@ mod prefill_rate;
 
 pub use gufo_core::text::TextSchedulingProfile;
 pub use policy::{
-    DecodeWork, DecodingRequest, PREFILL_UNIT_TOKENS, Policy, PolicyOptions, PrefillWork,
-    PrefillingRequest, TARGET_DECODER_WAIT_MS, Work, WorkQueues,
+    DecodeWork, DecodingRequest, PREFILL_AGING, PREFILL_UNIT_TOKENS, Policy, PolicyOptions,
+    PrefillWork, PrefillingRequest, TARGET_DECODER_WAIT_MS, Work, WorkQueues,
 };
 pub use prefill_rate::PrefillRate;

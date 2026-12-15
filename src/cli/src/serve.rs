@@ -649,6 +649,15 @@ fn boxed_asr(model: impl AsrModel + 'static) -> Box<dyn AsrModel> {
     Box::new(model)
 }
 
+/// Records the architecture of the device the text caches key their
+/// identity on (Gufo #1854): HIP's `gcnArchName` of device 0, the device
+/// every engine runs on, or nothing when the query fails, which the cache
+/// records as `unknown`.
+pub(crate) fn record_device_arch() {
+    let arch = gufo_hip::device_properties(0).map(|device| device.arch_name).unwrap_or_default();
+    gufo_serve::device_identity::set_device_arch(&arch);
+}
+
 /// The backend over `runner` with the request policy of `options`.
 fn start_backend<R: TextModelRunner>(
     runner: R,
@@ -657,6 +666,7 @@ fn start_backend<R: TextModelRunner>(
     session_count: usize,
 ) -> Result<ScheduledBackend<R>> {
     report_load_stage(0.9, "Preparing sessions and cache");
+    record_device_arch();
     let pool = TextRunnerPool::with_ram_cache(
         Arc::new(runner),
         session_count,

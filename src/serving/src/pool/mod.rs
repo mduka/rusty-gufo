@@ -167,6 +167,10 @@ pub struct AcquireOptions<C> {
     /// the disk cache; it may still restore existing disk checkpoints and
     /// use the RAM cache.
     pub persist: bool,
+    /// False (`cache_capture: false`) makes the request read-only for the
+    /// cache: it still restores matching checkpoints, but captures none,
+    /// splits no prefill pass for one and keeps no live frontier.
+    pub capture: bool,
     /// State the request reserved ahead of its session
     /// ([`TextRunnerPool::reserve_state`]): the session it lands on claims
     /// the ticket's tokens from its reservation, and what it does not claim
@@ -189,6 +193,7 @@ impl<C> Default for AcquireOptions<C> {
             cache_prefix_tokens: 0,
             stop_at_eos: true,
             persist: true,
+            capture: true,
             state: None,
             waited_checkpoint: 0,
         }
@@ -506,8 +511,10 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     /// (`ReserveState`): with `reuse_prompt`, the idle live frontier
     /// `prompt` continues (up to its stable boundary `cache_prefix_tokens`)
     /// is credited and pinned, so only the growth is reserved (Gufo #1716);
-    /// idle sessions' state is reclaimed when short. `None` when they do not
-    /// fit now. Call where no model work is in flight.
+    /// idle sessions' state is reclaimed when short. A read-only request
+    /// (`capture` false) first tries to fit beside that frontier (Gufo
+    /// #1773). `None` when they do not fit now. Call where no model work is
+    /// in flight.
     pub fn reserve_state(
         &self,
         tokens: usize,
@@ -515,6 +522,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         context: Option<&R::PromptContext>,
         reuse_prompt: bool,
         cache_prefix_tokens: usize,
+        capture: bool,
     ) -> Option<StateTicket> {
         let bytes = self.cache.state_bytes_for(tokens);
         let claim = self.cache.reserve_state(
@@ -524,6 +532,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             ComponentTextCache::<R>::STATE_WRITE_WAIT,
             reuse_prompt,
             cache_prefix_tokens,
+            capture,
         )?;
         Some(StateTicket { tokens, reservation: claim.reservation, pinned_slot: claim.pinned_slot })
     }
@@ -559,6 +568,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             Duration::ZERO,
             true,
             usize::MAX,
+            false,
         ) && account.claim(tokens, None)
     }
 }

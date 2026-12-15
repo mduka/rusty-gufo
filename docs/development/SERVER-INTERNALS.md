@@ -19,7 +19,10 @@ hyper's HTTP/1.1 server on a two-thread tokio runtime, with each request's
 handler on a blocking thread, and a separate inference scheduler. A
 connection that is reading a request, waiting for its handler or still
 writing a streamed body counts toward `--max-connections`, and so does an
-open WebSocket session; past the limit a new client gets 503 `overloaded`.
+open WebSocket session; past the limit a new client gets 503 `overloaded`,
+unless its request line, read within 500 ms, is a health poll: up to eight
+such connections at a time are answered outside the tracker by a callback that
+composes the dispatched route's own answer (Gufo #1791).
 The CLI keeps HTTP/1.1 connections open for sequential requests, bounded by
 5 seconds of idle time from the end of a response and 100 requests; HTTP/1.0
 requests and `Connection: close` close after the response, and embedded
@@ -122,13 +125,16 @@ prompt unit (`PREFILL_UNIT_TOKENS`, 512); a prompt within one unit runs
 unsplit until passes of at most 16 tokens have been timed with their depth
 (`PrefillRate::observe_context`, the median line through the last 16), and
 then splits into groups of about 250 ms of the time such a pass spends on a
-context as deep (Gufo #1299), and a prompt that one pass finishes goes first. Qwen3.8 27B, dense
+context as deep (Gufo #1299). Prompts prefill shortest remaining first
+(`Policy::next_prefill`, Gufo #1861): one that a unit finishes goes first, then
+one that waited while others prefilled twice its remaining tokens
+(`PREFILL_AGING`), then the shortest; ties go to the earlier arrival. Qwen3.8 27B, dense
 Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt split
 their passes; Gemma 4 and Qwen3.6 35B-A3B declare one group of 512 tokens. A
 lone prompt keeps the profile's pass width while a free session could admit
 an arrival (`WorkQueues::admission_open`), so the arrival waits for one such
 pass; with every session taken it runs whole. It stops after each unit while
-a short prompt or a capture waits. A runner without `incremental_prefill` prefills every prompt
+another short prompt or a capture waits. A runner without `incremental_prefill` prefills every prompt
 whole, in one unsplit pass. Under a GPU-share grant (`--arbiter`), a lone
 prompt of a splitting runner pauses between its layer groups, and one of an
 unsplit profile stops after each unit.
@@ -261,7 +267,8 @@ their SHA-256, then `job.json` (schema `gufo.video-job.v2`, whose
 `keyframes` member carries that provenance; recovery also reads v1); a job
 that cannot stage its anchors is refused and its directory removed. The
 queued payload keeps the prompt but no keyframe bytes. The worker writes
-`parameters.json` (the model's report with the prompt's SHA-256; a job
+`parameters.json` (the model's report with the prompt's SHA-256 and, for a
+job with keyframes, `job.json`'s `keyframes` member spliced in last; a job
 whose report cannot be made fails with `storage_error` and does not run),
 moves the prompt into the generation request, wipes the payload's copy, and
 calls the model's `generate` with the job's cancellation flag as the check

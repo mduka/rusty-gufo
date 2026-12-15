@@ -400,7 +400,8 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
     /// output and are excluded from it. Without `cache_prompt` the request
     /// skips the cache lookup (its result may still populate the cache);
     /// without `cache_persist` none of its checkpoints reaches the disk
-    /// cache.
+    /// cache; without `cache_capture` it reuses checkpoints but keeps
+    /// nothing new.
     #[allow(clippy::too_many_arguments)]
     fn complete(
         &self,
@@ -413,6 +414,7 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
         stop_sequences: &[String],
         cache_prompt: bool,
         cache_persist: bool,
+        cache_capture: bool,
     ) -> Result<GenerationResult>;
 
     fn chat(
@@ -457,6 +459,7 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
         return_progress: bool,
         cache_prompt: bool,
         cache_persist: bool,
+        cache_capture: bool,
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
         let _ = (
             prompt,
@@ -469,6 +472,7 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
             return_progress,
             cache_prompt,
             cache_persist,
+            cache_capture,
         );
         if ignore_eos {
             return Err(Error::invalid("this backend does not support ignore_eos"));
@@ -522,6 +526,7 @@ pub fn start_complete(
     return_progress: bool,
     cache_prompt: bool,
     cache_persist: bool,
+    cache_capture: bool,
 ) -> Result<Box<dyn GenerationRequest>> {
     if let Some(started) = backend.start_complete(
         prompt,
@@ -535,6 +540,7 @@ pub fn start_complete(
         return_progress,
         cache_prompt,
         cache_persist,
+        cache_capture,
     )? {
         return Ok(started);
     }
@@ -547,6 +553,7 @@ pub fn start_complete(
         stop_sequences: stop_sequences.to_vec(),
         cache_prompt,
         cache_persist,
+        cache_capture,
         external_cancellation: is_cancelled,
         waited: false,
         cancelled: Arc::new(AtomicBool::new(false)),
@@ -562,6 +569,7 @@ struct DeferredCompletion {
     stop_sequences: Vec<String>,
     cache_prompt: bool,
     cache_persist: bool,
+    cache_capture: bool,
     external_cancellation: Option<CancellationCheck>,
     waited: bool,
     cancelled: Arc<AtomicBool>,
@@ -587,6 +595,7 @@ impl GenerationRequest for DeferredCompletion {
             &self.stop_sequences,
             self.cache_prompt,
             self.cache_persist,
+            self.cache_capture,
         )
     }
 

@@ -1812,3 +1812,103 @@ fn linear_sample_matches_its_distribution() {
         "linear sample cases not covered: {draws} draws, {single} single"
     );
 }
+
+#[test]
+fn draft_grammar_tokens_styles_and_guards() {
+    let schema = gufo_core::json::parse_str(
+        r#"{
+    "type": "object",
+    "properties": {
+      "act": {"type": "string", "enum": ["schedule", "decline"]},
+      "note": {"type": "string"},
+      "urgent": {"type": "boolean"}
+    },
+    "required": ["act", "note", "urgent"],
+    "additionalProperties": false
+  }"#,
+    )
+    .unwrap();
+    let grammar = JsonConstraint::compile(&schema, true).unwrap();
+    let pieces: [&[u8]; 23] = [
+        b"",          // 0: stop
+        b"{\"",       // 1
+        b"{\n",       // 2
+        b"  \"",      // 3
+        b"act",       // 4
+        b"\":\"",     // 5
+        b"\": \"",    // 6
+        b"s",         // 7
+        b"chedule",   // 8
+        b"\",\"",     // 9
+        b"\",\n  \"", // 10
+        b"note",      // 11
+        b"2:30, ok",  // 12: a string with ':' and ',' inside
+        b"urgent",    // 13
+        b"\":",       // 14
+        b"\": ",      // 15
+        b"true",      // 16
+        b"}",         // 17
+        b"\n}",       // 18
+        b"\"",        // 19
+        b":",         // 20
+        b",",         // 21
+        b"\", \"",    // 22
+    ];
+    let vocabulary = Arc::new(
+        ConstraintVocabulary::new(pieces.len() as u32, |id| {
+            Ok(Piece { text: pieces[id as usize].to_vec(), stop: id == 0 })
+        })
+        .unwrap(),
+    );
+    let config = SamplingConfig {
+        constraint: Some(Arc::new(TokenConstraint::new(grammar, vocabulary))),
+        ..SamplingConfig::default()
+    };
+    let after = |config: &SamplingConfig, tokens: &[TokenId]| {
+        let mut state = sampler(config.clone(), &[]);
+        state.accept_tokens(tokens).unwrap();
+        state
+    };
+
+    // 1. Compact JSON learns compact separators and ignores ':' and ','
+    // inside strings.
+    let mut compact = after(&config, &[1]); // {"
+    assert_eq!(compact.draft_grammar_tokens(8).unwrap(), [4, 14], "act\": before any colon");
+    compact.accept_tokens(&[4, 5, 7]).unwrap(); // act ":" s
+    assert_eq!(compact.draft_grammar_tokens(8).unwrap(), [8, 9, 11, 5]);
+    compact.accept_tokens(&[8, 9, 11, 5, 12, 19]).unwrap(); // ... "2:30, ok"
+    assert_eq!(compact.draft_grammar_tokens(8).unwrap(), [21, 19, 13, 14]);
+
+    // 1b. One-line JSON with ": " drafts ", " before its first comma; a
+    // sampled request keeps its drafts without the guess.
+    let spaced = after(&config, &[1, 4, 6, 7]);
+    assert_eq!(spaced.draft_grammar_tokens(8).unwrap(), [8, 22, 11, 6]);
+    let sampled_config = SamplingConfig { temperature: 0.7, ..config.clone() };
+    let sampled = after(&sampled_config, &[1, 4, 6, 7]);
+    assert_eq!(sampled.draft_grammar_tokens(8).unwrap(), [8, 9, 11, 6]);
+
+    // 2. Pretty 2-space JSON learns "\n  " and ": ".
+    let pretty = after(&config, &[2, 3, 4, 6, 7]);
+    assert_eq!(pretty.draft_grammar_tokens(8).unwrap(), [8, 10, 11, 6]);
+    let pretty_close = after(&config, &[2, 3, 4, 6, 7, 8, 10, 11, 6, 12, 10, 13, 15, 16]);
+    assert_eq!(pretty_close.draft_grammar_tokens(8).unwrap(), [18], "\\n}} ends the object");
+
+    // 3. Guards: without the grammar, after a reset and while a token is
+    // forced.
+    assert!(compact.without_constraint().draft_grammar_tokens(8).unwrap().is_empty());
+    compact.reset_history(&[]);
+    let drafts = compact.draft_grammar_tokens(8).unwrap();
+    assert!(drafts.is_empty() || compact.allows_token(drafts[0]).unwrap());
+    let forcing = SamplingConfig {
+        reasoning_budget: Some(Arc::new(ReasoningBudget {
+            tokens: 0,
+            forced: vec![0],
+            ends: vec![3],
+            ..ReasoningBudget::default()
+        })),
+        ..config.clone()
+    };
+    let forced = sampler(forcing, &[]);
+    assert!(forced.forced_token().is_some());
+    assert!(forced.draft_grammar_tokens(8).unwrap().is_empty());
+}

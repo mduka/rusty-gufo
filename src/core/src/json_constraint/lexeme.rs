@@ -701,6 +701,33 @@ impl RawStringLexeme {
         lexeme
     }
 
+    /// Bytes of the matched delimiter count in the state (`MatchBytes`):
+    /// one for the usual short grammar tags, a whole `usize` for delimiters
+    /// longer than 256 bytes, whose count no longer fits a byte (Gufo #1882).
+    fn match_bytes(&self) -> usize {
+        if self.delimiter.len() <= 256 { 1 } else { std::mem::size_of::<usize>() }
+    }
+
+    /// The matched count and the inner state's bytes of a non-empty state
+    /// (`LoadMatched`).
+    fn split_matched<'s>(&self, encoded: &'s [u8]) -> Option<(usize, &'s [u8])> {
+        let (matched, inner) = encoded.split_at_checked(self.match_bytes())?;
+        let matched = match *matched {
+            [byte] => usize::from(byte),
+            _ => usize::from_ne_bytes(matched.try_into().ok()?),
+        };
+        Some((matched, inner))
+    }
+
+    /// Stores `matched` and `state` (`StoreMatched`).
+    fn store(&self, encoded: &mut LexemeState, matched: usize, state: &StringState) {
+        if self.match_bytes() == 1 {
+            store(encoded, &[matched as u8], state);
+        } else {
+            store(encoded, &matched.to_ne_bytes(), state);
+        }
+    }
+
     /// The delimiter bytes matched after `matched` of them and `byte`
     /// (`AdvanceDelimiter`).
     fn advance_delimiter(&self, mut matched: usize, byte: u8) -> usize {
@@ -711,14 +738,14 @@ impl RawStringLexeme {
     }
 
     fn canonical_mask_state(&self, encoded: &mut LexemeState, token_bytes: usize) {
-        let Some((&matched, inner)) = encoded.as_slice().split_first() else {
+        let Some((matched, inner)) = self.split_matched(encoded.as_slice()) else {
             return;
         };
         let Some(mut state) = decode_state(inner) else {
             return;
         };
         self.string.canonicalize(&mut state, token_bytes);
-        store(encoded, matched, &state);
+        self.store(encoded, matched, &state);
     }
 
     fn check(&self, bytes: &[u8]) -> Match {
@@ -737,9 +764,13 @@ impl RawStringLexeme {
         if self.delimiter.is_empty() {
             return Match::REJECT;
         }
-        let (matched, state) = match encoded.as_slice().split_first() {
-            None => (0, Some(self.string.start())),
-            Some((&matched, inner)) => (usize::from(matched), decode_state(inner)),
+        let (matched, state) = if encoded.is_empty() {
+            (0, Some(self.string.start()))
+        } else {
+            match self.split_matched(encoded.as_slice()) {
+                Some((matched, inner)) => (matched, decode_state(inner)),
+                None => return Match::REJECT,
+            }
         };
         let matched = self.advance_delimiter(matched, byte);
         if matched == self.delimiter.len() {
@@ -769,7 +800,7 @@ impl RawStringLexeme {
         if !result.prefix {
             return Match::REJECT;
         }
-        store(encoded, matched as u8, &state);
+        self.store(encoded, matched, &state);
         // The first delimiter must begin after the value, not inside a
         // trailing prefix. A value ending in a partial closer must not admit
         // two closers.
@@ -777,15 +808,16 @@ impl RawStringLexeme {
     }
 }
 
-/// A raw string state: the delimiter bytes matched, then the inner string
-/// state.
-fn store(encoded: &mut LexemeState, matched: u8, state: &StringState) {
-    let mut bytes = [0u8; 1 + STATE_BYTES];
-    bytes[0] = matched;
-    for (field, out) in state.iter().zip(bytes[1..].as_chunks_mut::<4>().0) {
+/// A raw string state: the delimiter bytes matched (`matched`, encoded),
+/// then the inner string state.
+fn store(encoded: &mut LexemeState, matched: &[u8], state: &StringState) {
+    let mut bytes = [0u8; std::mem::size_of::<usize>() + STATE_BYTES];
+    let length = matched.len() + STATE_BYTES;
+    bytes[..matched.len()].copy_from_slice(matched);
+    for (field, out) in state.iter().zip(bytes[matched.len()..length].as_chunks_mut::<4>().0) {
         *out = field.to_le_bytes();
     }
-    encoded.set(&bytes);
+    encoded.set(&bytes[..length]);
 }
 
 /// Where native reasoning may end (`JsonSchemaLexeme::ReasoningEnd`).
@@ -1225,6 +1257,20 @@ mod tests {
             [(r#""ababc""#, "C"), (r#""ababa"#, "-"), (r#""ababa"#, "-"), (r#""x"#, "-")]
         {
             assert_eq!(name(lexeme.check(text.as_bytes())), expected, "{text}");
+        }
+    }
+
+    /// A raw string stops at its complete delimiter also past 256 bytes,
+    /// where the matched count no longer fits a byte (`json_schema_test.cpp`
+    /// `main`, Gufo #1882).
+    #[test]
+    fn long_raw_string_delimiters() {
+        for length in [255, 256, 257, 513] {
+            let delimiter = "x".repeat(length);
+            let lexeme =
+                JsonSchemaLexeme::raw_string(&json::parse_str("{}").unwrap(), &delimiter).unwrap();
+            assert!(lexeme.check(&delimiter.as_bytes()[1..]).prefix, "{length}");
+            assert!(!lexeme.check(delimiter.as_bytes()).prefix, "{length}");
         }
     }
 }

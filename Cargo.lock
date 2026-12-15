@@ -589,6 +589,7 @@ name = "gufo-generation-parse"
 version = "0.1.0"
 dependencies = [
  "gufo-json",
+ "memchr",
 ]
 
 [[package]]

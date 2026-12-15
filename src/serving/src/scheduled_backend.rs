@@ -333,11 +333,14 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
             })));
         }
         // llama.cpp counts the generation prompt after the start tag, such as
-        // the newline after Qwen's <think>.
+        // the newline after Qwen's <think>. A block the prompt already closed,
+        // such as a history turn that kept its thoughts, counts nothing.
         let opened = prompt
             .iter()
             .rposition(|&token| token == start[0])
-            .map_or(&[][..], |at| &prompt[at + 1..]);
+            .map(|at| &prompt[at + 1..])
+            .filter(|tail| !tail.iter().any(|token| ends.contains(token)))
+            .unwrap_or(&[]);
         Ok(Some(Arc::new(ReasoningBudget {
             tokens,
             forced,
@@ -668,6 +671,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         prompt_context: Option<Arc<R::PromptContext>>,
         cache_prompt: bool,
         cache_persist: bool,
+        cache_capture: bool,
         cache_prefix_tokens: usize,
         stop_sequences: &[String],
     ) -> Result<GenerationResult> {
@@ -696,6 +700,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                 prompt_context,
                 cache_prompt,
                 cache_persist,
+                cache_capture,
                 cache_prefix_tokens,
                 stop_sequences: stop_sequences.to_vec(),
                 stop_at_eos: true,
@@ -778,6 +783,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         stop_sequences: &[String],
         cache_prompt: bool,
         cache_persist: bool,
+        cache_capture: bool,
     ) -> Result<GenerationResult> {
         let request_start = Instant::now();
         let tokens = self.scheduler.runner().tokenize(prompt)?;
@@ -792,6 +798,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             None,
             cache_prompt,
             cache_persist,
+            cache_capture,
             0,
             stop_sequences,
         )
@@ -831,6 +838,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             prompt.context,
             request.cache_prompt,
             request.cache_persist,
+            request.cache_capture,
             prompt.cache_prefix_tokens,
             &request.stop_sequences,
         )?;
@@ -883,6 +891,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 prompt_context: prompt.context,
                 cache_prompt: request.cache_prompt,
                 cache_persist: request.cache_persist,
+                cache_capture: request.cache_capture,
                 cache_prefix_tokens: prompt.cache_prefix_tokens,
                 stop_sequences: request.stop_sequences.clone(),
                 stop_at_eos: true,
@@ -915,6 +924,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         return_progress: bool,
         cache_prompt: bool,
         cache_persist: bool,
+        cache_capture: bool,
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
         let request_start = Instant::now();
         let tokens = self.scheduler.runner().tokenize(prompt)?;
@@ -935,6 +945,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 prompt_context: None,
                 cache_prompt,
                 cache_persist,
+                cache_capture,
                 cache_prefix_tokens: 0,
                 stop_sequences: stop_sequences.to_vec(),
                 stop_at_eos: !ignore_eos,

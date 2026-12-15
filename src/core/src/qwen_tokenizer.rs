@@ -98,6 +98,88 @@ fn is_plain_byte_level(value: &Value) -> bool {
         && is_false(value.find("use_regex"))
 }
 
+/// `IsSequenceId`: a template piece `{"Sequence": {"id": want, ...}}`.
+fn is_sequence_id(entry: &Value, want: &str) -> bool {
+    entry.is_object()
+        && entry.len() == 1
+        && entry
+            .find("Sequence")
+            .is_some_and(|sequence| sequence.is_object() && sequence.member_str("id", "") == want)
+}
+
+/// `IsEosSpecial`: a template piece `{"SpecialToken": {"id":
+/// "<|endoftext|>", ...}}`.
+fn is_eos_special(entry: &Value) -> bool {
+    entry.is_object()
+        && entry.len() == 1
+        && entry.find("SpecialToken").is_some_and(|special| {
+            special.is_object() && special.member_str("id", "") == control_tokens::END_OF_TEXT
+        })
+}
+
+/// `IsInertTemplateProcessing`. Qwen3-Embedding's tokenizer.json wraps the
+/// byte-level stages in a Sequence: the post-processor is [ByteLevel,
+/// TemplateProcessing], and a decoder may be a one-stage Sequence. The
+/// engine never applies the template, so only one that appends nothing but
+/// `<|endoftext|>` (single [A, `<|endoftext|>`], pair [A, B,
+/// `<|endoftext|>`]) can be ignored; the caller appends that token itself
+/// where the model needs it (Gufo #1777).
+fn is_inert_template_processing(value: &Value) -> bool {
+    if !has_type(value, "TemplateProcessing") {
+        return false;
+    }
+    let (Some(single), Some(pair)) = (value.find("single"), value.find("pair")) else {
+        return false;
+    };
+    if !single.is_array() || single.len() != 2 || !pair.is_array() || pair.len() != 3 {
+        return false;
+    }
+    let (single, pair) = (single.items(), pair.items());
+    is_sequence_id(&single[0], "A")
+        && is_eos_special(&single[1])
+        && is_sequence_id(&pair[0], "A")
+        && is_sequence_id(&pair[1], "B")
+        && is_eos_special(&pair[2])
+}
+
+/// `IsByteLevelDecoder`: a plain ByteLevel decoder, or a Sequence of exactly
+/// that one stage. Two ByteLevel decoders would unescape twice.
+fn is_byte_level_decoder(value: &Value) -> bool {
+    if is_plain_byte_level(value) {
+        return true;
+    }
+    has_type(value, "Sequence")
+        && value.find("decoders").is_some_and(|stages| {
+            stages.is_array() && stages.len() == 1 && is_plain_byte_level(&stages.items()[0])
+        })
+}
+
+/// `IsByteLevelPostProcessor`: a plain ByteLevel post-processor, or a
+/// Sequence of one plain ByteLevel and at most one inert
+/// TemplateProcessing, in either order.
+fn is_byte_level_post_processor(value: &Value) -> bool {
+    if is_plain_byte_level(value) {
+        return true;
+    }
+    let Some(stages) = value.find("processors").filter(|_| has_type(value, "Sequence")) else {
+        return false;
+    };
+    if !stages.is_array() {
+        return false;
+    }
+    let (mut byte_level, mut templates) = (0, 0);
+    for stage in stages.items() {
+        if is_plain_byte_level(stage) {
+            byte_level += 1;
+        } else if is_inert_template_processing(stage) {
+            templates += 1;
+        } else {
+            return false;
+        }
+    }
+    byte_level == 1 && templates <= 1
+}
+
 /// The pre-tokenizer of a tokenizer.json pipeline this tokenizer encodes
 /// exactly as the reference does (`UnsupportedTokenizerJsonPipeline`): NFC
 /// with the Qwen3.5 or the Qwen3 split, or Qwen4's pipeline (no
@@ -137,8 +219,8 @@ fn tokenizer_json_pipeline(root: &Value, model: &Value) -> Result<PreTokenizer, 
     if !is_plain_byte_level(&stages[1]) {
         return Err("tokenizer.json pre-tokenizer does not end in plain byte level".into());
     }
-    if !is_null_or(root.find("decoder"), is_plain_byte_level)
-        || !is_null_or(root.find("post_processor"), is_plain_byte_level)
+    if !is_null_or(root.find("decoder"), is_byte_level_decoder)
+        || !is_null_or(root.find("post_processor"), is_byte_level_post_processor)
     {
         return Err("tokenizer.json decoder or post-processor is not byte level".into());
     }
@@ -711,6 +793,100 @@ mod tests {
 
     /// Gufo v0.40.0's `TestTokenizerJsonRejectsUnsupported`: every file this
     /// tokenizer cannot encode exactly as the reference fails.
+    /// Qwen3-Embedding-0.6B wraps the byte-level post-processor in a
+    /// Sequence ([ByteLevel, TemplateProcessing]) while its decoder stays a
+    /// direct ByteLevel. Inert Sequence forms load and encode as the direct
+    /// ones; stages that would change the output stay refused
+    /// (`TestTokenizerJsonSequenceByteLevel`, Gufo #1777).
+    #[test]
+    fn tokenizer_json_sequence_byte_level() {
+        // The fixture with the object after `"key":` replaced.
+        let with_object = |key: &str, replacement: &str| {
+            let json = QWEN35_TOKENIZER_JSON;
+            let at = json.find(&format!("\"{key}\":")).expect("fixture holds the key");
+            let open = at + json[at..].find('{').expect("fixture holds an object");
+            let mut depth = 0;
+            let mut close = None;
+            for (i, byte) in json.bytes().enumerate().skip(open) {
+                match byte {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close.expect("fixture object closes");
+            format!("{}{replacement}{}", &json[..open], &json[close + 1..])
+        };
+        let direct = load_json(QWEN35_TOKENIZER_JSON).expect("direct ByteLevel loads");
+        const SEQUENCE_POST: &str = r#"{"type":"Sequence","processors":[{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<|endoftext|>","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":0}},{"SpecialToken":{"id":"<|endoftext|>","type_id":0}}],"special_tokens":{"<|endoftext|>":{"id":"<|endoftext|>","ids":[11],"tokens":["<|endoftext|>"]}}}]}"#;
+        let wrapped = load_json(&with_object("post_processor", SEQUENCE_POST))
+            .expect("Sequence-wrapped ByteLevel post-processor loads");
+        assert_eq!(wrapped.encode("hi hi"), direct.encode("hi hi"));
+        assert_eq!(wrapped.decode(&[7, 8]), direct.decode(&[7, 8]));
+        const SEQUENCE_DECODER: &str = r#"{"type":"Sequence","decoders":[{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]}"#;
+        load_json(&with_object("decoder", SEQUENCE_DECODER))
+            .expect("Sequence-wrapped ByteLevel decoder loads");
+        let rejected = |replacement: &str, key: &str, what: &str| {
+            let error = load_json(&with_object(key, replacement))
+                .err()
+                .unwrap_or_else(|| panic!("tokenizer.json is rejected: {what}"));
+            assert!(!error.is_empty(), "tokenizer.json is rejected with a reason: {what}");
+        };
+        rejected(
+            r#"{"type":"Sequence","processors":[{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},{"type":"Metaspace","add_prefix_space":false}]}"#,
+            "post_processor",
+            "Sequence ByteLevel plus Metaspace",
+        );
+        rejected(
+            r#"{"type":"Sequence","processors":[{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<|im_start|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<|endoftext|>","type_id":0}}],"pair":[{"SpecialToken":{"id":"<|im_start|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":0}},{"SpecialToken":{"id":"<|endoftext|>","type_id":0}}],"special_tokens":{"<|endoftext|>":{"id":"<|endoftext|>","ids":[11],"tokens":["<|endoftext|>"]}}} ]}"#,
+            "post_processor",
+            "Sequence ByteLevel plus TemplateProcessing with a leading token",
+        );
+        rejected(
+            r#"{"type":"Sequence","processors":[{"type":"Metaspace","add_prefix_space":false}]}"#,
+            "post_processor",
+            "Sequence without ByteLevel",
+        );
+        rejected(
+            r#"{"type":"Sequence","processors":[{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":false,"use_regex":false}]}"#,
+            "post_processor",
+            "Sequence with a prefix space",
+        );
+        rejected(
+            r#"{"type":"Sequence","decoders":[{"type":"Metaspace"}]}"#,
+            "decoder",
+            "Sequence decoder without ByteLevel",
+        );
+        rejected(
+            r#"{"type":"Sequence","decoders":[{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}]}"#,
+            "decoder",
+            "Sequence decoder that unescapes twice",
+        );
+        rejected(r#"{"type":"Sequence","decoders":[]}"#, "decoder", "empty Sequence decoder");
+        const EOS_TEMPLATE: &str = r#"{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<|endoftext|>","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":0}},{"SpecialToken":{"id":"<|endoftext|>","type_id":0}}],"special_tokens":{}}"#;
+        const BYTE_LEVEL: &str = r#"{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}"#;
+        rejected(
+            &format!(
+                r#"{{"type":"Sequence","processors":[{BYTE_LEVEL},{EOS_TEMPLATE},{EOS_TEMPLATE}]}}"#
+            ),
+            "post_processor",
+            "Sequence post-processor that appends EOS twice",
+        );
+        rejected(
+            &format!(
+                r#"{{"type":"Sequence","processors":[{{"type":"Sequence","processors":[{BYTE_LEVEL}]}},{EOS_TEMPLATE}]}}"#
+            ),
+            "post_processor",
+            "nested Sequence post-processor",
+        );
+    }
+
     #[test]
     fn tokenizer_json_rejects_unsupported_files() {
         let rejected = |json: &str, what: &str, vocab_size: usize| {

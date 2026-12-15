@@ -12,8 +12,8 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::watch;
 
 use crate::connection::{
-    ConnSlot, ConnectionContext, ConnectionOptions, ConnectionTracker, reject_overloaded,
-    serve_connection,
+    ConnSlot, ConnectionContext, ConnectionOptions, ConnectionTracker, LivenessProbes,
+    reject_overloaded, serve_connection, serve_liveness_probe,
 };
 use crate::platform::{bind_tcp_listener, is_addr_in_use, parse_listen_address};
 
@@ -25,12 +25,33 @@ impl DeviceLostCallback {
     }
 }
 
+/// The application's health answer, requested by the transport when the
+/// connection budget is spent and no request slot exists to dispatch through.
+/// The answer - status line, headers and body - is written into a buffer this
+/// side owns, so the transport writes back exactly what the application
+/// composed and frames nothing itself.
+pub(crate) struct LivenessCallback(pub(crate) crate::GufoHttpLivenessFn);
+
+impl LivenessCallback {
+    /// The answer to write, or `None` when the application had none: it
+    /// returned 0, or a length this side cannot trust because it exceeds the
+    /// buffer handed in. `None` closes the connection unanswered rather than
+    /// answering on the application's behalf.
+    pub(crate) fn answer<'a>(&self, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+        let written = (self.0)(buf);
+        // A callee that reported a longer answer than the buffer can hold
+        // gets no answer at all.
+        (written > 0 && written <= buf.len()).then(|| &buf[..written])
+    }
+}
+
 pub struct GufoHttpServer {
     runtime: Runtime,
     listener: Mutex<Option<StdTcpListener>>,
     port: u16,
     options: Arc<ConnectionOptions>,
     device_lost: Option<Arc<DeviceLostCallback>>,
+    liveness: Option<Arc<LivenessCallback>>,
     stopped: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     tracker: Arc<ConnectionTracker>,
@@ -42,6 +63,7 @@ impl GufoHttpServer {
         port: i32,
         options: ConnectionOptions,
         device_lost: Option<DeviceLostCallback>,
+        liveness: Option<LivenessCallback>,
     ) -> Result<Self, String> {
         let port_u16 = u16::try_from(port).map_err(|_| {
             "host must be an IPv4 or IPv6 address and port must be between 0 and 65535".to_string()
@@ -75,6 +97,7 @@ impl GufoHttpServer {
             port: bound_port,
             options: Arc::new(options),
             device_lost: device_lost.map(Arc::new),
+            liveness: liveness.map(Arc::new),
             stopped: Arc::new(AtomicBool::new(false)),
             shutdown_tx,
             tracker: Arc::new(ConnectionTracker::new()),
@@ -131,6 +154,7 @@ impl GufoHttpServer {
         options: Arc<ConnectionOptions>,
         handle: tokio::runtime::Handle,
     ) -> Result<(), String> {
+        let probes = Arc::new(LivenessProbes::default());
         self.runtime.block_on(async move {
             let listener = TcpListener::from_std(std_listener)
                 .map_err(|err| format!("configure HTTP listener: {err}"))?;
@@ -163,9 +187,22 @@ impl GufoHttpServer {
                                     serve_connection(stream, Some(peer_addr), ctx).await;
                                 });
                             }
-                            None => {
-                                tokio::spawn(reject_overloaded(stream));
-                            }
+                            // No lane free: the connection may still be a
+                            // liveness poll, which has to be answerable on a
+                            // busy server, so it is judged outside the tracker,
+                            // in a slot taken here - before the task exists -
+                            // so the drain below can never miss it.
+                            None => match probes.try_acquire() {
+                                Some(slot) => {
+                                    let liveness = self.liveness.clone();
+                                    tokio::spawn(async move {
+                                        serve_liveness_probe(stream, liveness, slot).await;
+                                    });
+                                }
+                                None => {
+                                    tokio::spawn(reject_overloaded(stream));
+                                }
+                            },
                         }
                     }
                 }
@@ -174,7 +211,7 @@ impl GufoHttpServer {
             // connection and the handlers it started have finished, so no
             // handler or device-loss hook outlives `run`.
             drop(listener);
-            while !tracker.is_empty() {
+            while !tracker.is_empty() || !probes.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Ok(())
@@ -192,5 +229,41 @@ impl GufoHttpServer {
 impl Drop for GufoHttpServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reports `answer_bytes` as the answer length without writing, which is
+    /// all the transport half of the contract can observe on its own.
+    fn reporting(answer_bytes: usize) -> LivenessCallback {
+        LivenessCallback(Box::new(move |_buf: &mut [u8]| answer_bytes))
+    }
+
+    #[test]
+    fn answer_is_the_buffers_prefix_of_the_reported_length() {
+        let mut buf = [7u8; 16];
+        let base = buf.as_ptr();
+        let callback = reporting(4);
+        let answer = callback.answer(&mut buf).expect("an answer");
+        assert_eq!(answer.len(), 4);
+        assert!(std::ptr::eq(answer.as_ptr(), base));
+    }
+
+    #[test]
+    fn no_answer_is_none_rather_than_an_empty_one() {
+        // Returning 0 means "nothing composed", and the caller closes the poll
+        // unanswered instead of inventing a reply.
+        assert!(reporting(0).answer(&mut [0u8; 16]).is_none());
+    }
+
+    #[test]
+    fn an_overstated_length_is_refused_not_truncated() {
+        let mut buf = [0u8; 16];
+        assert!(reporting(17).answer(&mut buf).is_none());
+        assert!(reporting(usize::MAX).answer(&mut buf).is_none());
+        assert_eq!(reporting(16).answer(&mut buf).map(<[u8]>::len), Some(16));
     }
 }

@@ -186,6 +186,9 @@ pub struct ChatRequest {
     /// False keeps this request's checkpoints out of the disk cache; it may
     /// still read existing disk checkpoints and use the RAM cache.
     pub cache_persist: bool,
+    /// False (`cache_capture: false`) reuses matching checkpoints but keeps
+    /// nothing new from this request in RAM or on disk, nor a live frontier.
+    pub cache_capture: bool,
     /// Streams llama-server `prompt_progress` before the first token; never
     /// changes the prompt or its cache identity.
     pub return_progress: bool,
@@ -213,6 +216,7 @@ impl Default for ChatRequest {
             add_vision_id: false,
             cache_prompt: true,
             cache_persist: true,
+            cache_capture: true,
             return_progress: false,
             stop_sequences: Vec::new(),
             response_format: None,

@@ -1925,6 +1925,181 @@ fn unpersisted_request_stays_off_disk() {
     reader.invalidate();
 }
 
+/// A read-only request (`cache_capture: false`, Gufo #1773) reuses RAM and
+/// disk checkpoints but captures nothing of its own, keeps no live frontier,
+/// and still reports what it reused (`UncapturedRequestReusesWithoutCapturing`).
+#[test]
+fn uncaptured_request_reuses_without_capturing() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let prefix = iota(9, 10);
+    let turn_a = [prefix.clone(), vec![19, 20, 21]].concat();
+    let turn_b = [prefix.clone(), vec![30, 31, 32]].concat();
+    let unseen = iota(9, 40);
+    let acquire = |pool: &TextRunnerPool<FakeRunner>, prompt: &[Token], capture: bool| {
+        let mut options = options(true, 0);
+        options.capture = capture;
+        request(pool, prompt, options)
+    };
+    {
+        let runner = Arc::new(FakeRunner::default());
+        let pool = disk_pool(&runner, 1, &disk);
+        let mut cold = acquire(&pool, &prefix, false);
+        assert!(!cold.cache_hit());
+        prefill(&mut cold);
+        generate(&mut cold);
+        let cold_commit = cold.commit().expect("commit");
+        assert!(cold_commit.snapshot_bytes == 0 && cold_commit.disk_queued_bytes == 0);
+        assert_eq!(pool.cached_prefix_tokens(&prefix, None), 0);
+        // Nothing was retained in RAM or as an idle live frontier.
+        let mut again = acquire(&pool, &prefix, false);
+        assert!(!again.cache_hit() && again.cached_prompt_tokens() == 0);
+        again.invalidate();
+        pool.flush_disk();
+    }
+    assert_eq!(managed_bytes(temp.path()), 0);
+    {
+        let runner = Arc::new(FakeRunner::default());
+        let pool = disk_pool(&runner, 1, &disk);
+        // Seed a shared prefix normally (RAM and disk).
+        let mut seed = acquire(&pool, &prefix, true);
+        prefill(&mut seed);
+        generate(&mut seed);
+        assert!(seed.commit().expect("commit").disk_queued_bytes > 0);
+        assert_eq!(pool.cached_prefix_tokens(&prefix, None), prefix.len());
+
+        // Read-only turns reuse the prefix without capturing their own
+        // tails.
+        let mut ro_a = acquire(&pool, &turn_a, false);
+        assert!(ro_a.cache_hit() && !ro_a.cache_disk_hit());
+        assert_eq!(ro_a.cached_prompt_tokens(), prefix.len());
+        assert_eq!(ro_a.share_checkpoint(turn_a.len() - 1), 0);
+        prefill(&mut ro_a);
+        generate(&mut ro_a);
+        let ro_commit = ro_a.commit().expect("commit");
+        assert!(ro_commit.snapshot_bytes == 0 && ro_commit.disk_queued_bytes == 0);
+        assert_eq!(pool.cached_prefix_tokens(&turn_a, None), prefix.len());
+
+        // A later read-only turn still hits the untouched shared prefix.
+        let mut ro_b = acquire(&pool, &turn_b, false);
+        assert!(ro_b.cache_hit() && ro_b.cached_prompt_tokens() == prefix.len());
+        ro_b.invalidate();
+
+        // Cancelling a read-only request also retains nothing.
+        let mut cancelled = acquire(&pool, &unseen, false);
+        prefill(&mut cancelled);
+        let cancel_commit = cancelled.cancel();
+        assert!(
+            cancel_commit.snapshot_bytes == 0
+                && cancel_commit.disk_queued_bytes == 0
+                && cancel_commit.component_cache.is_some()
+        );
+        assert_eq!(pool.cached_prefix_tokens(&unseen, None), 0);
+        pool.flush_disk();
+    }
+    let persisted = managed_bytes(temp.path());
+    assert!(persisted > 0);
+    {
+        // After a restart, read-only requests still restore from disk
+        // without capturing into RAM or queueing new disk writes.
+        let runner = Arc::new(FakeRunner::default());
+        let pool = disk_pool(&runner, 1, &disk);
+        let mut disk_reader = acquire(&pool, &turn_a, false);
+        assert!(disk_reader.cache_disk_hit());
+        assert_eq!(disk_reader.cached_prompt_tokens(), prefix.len());
+        prefill(&mut disk_reader);
+        generate(&mut disk_reader);
+        let commit = disk_reader.commit().expect("commit");
+        assert!(commit.snapshot_bytes == 0 && commit.disk_queued_bytes == 0);
+        // The response still reports what the read-only request reused.
+        let component = commit.component_cache.expect("component cache report");
+        assert!(
+            component.selected == prefix.len()
+                && component.restored_bytes > 0
+                && component.captures == 0
+        );
+        assert_eq!(pool.cached_prefix_tokens(&turn_a, None), prefix.len());
+        // Neither the restored prefix nor the new suffix went into RAM.
+        let mut again = acquire(&pool, &turn_a, false);
+        assert!(again.cache_disk_hit());
+        assert_eq!(again.cached_prompt_tokens(), prefix.len());
+        again.invalidate();
+        pool.flush_disk();
+    }
+    assert_eq!(managed_bytes(temp.path()), persisted);
+}
+
+/// The stable boundary plans a prompt checkpoint: a capturing request ends
+/// a prefill pass there and keeps it in RAM and on disk; a read-only one
+/// prefills in one pass and keeps neither
+/// (`UncapturedRequestSkipsPromptCheckpoints`).
+#[test]
+fn uncaptured_request_skips_prompt_checkpoints() {
+    let prompt = iota(40, 10);
+    let mut branch = prompt.clone();
+    *branch.last_mut().expect("token") = 999;
+    for capture in [true, false] {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = disk_options(temp.path(), 0, 1);
+        {
+            let runner = Arc::new(FakeRunner::default());
+            let pool = disk_pool(&runner, 2, &disk);
+            let mut options = options(true, 35);
+            options.capture = capture;
+            let mut request = request(&pool, &prompt, options);
+            while !request.prefill_complete() {
+                request.prefill(64).expect("prefill");
+            }
+            assert_eq!(runner.pass_ends(), if capture { vec![35, 40] } else { vec![40] });
+            generate(&mut request);
+            let commit = request.commit().expect("commit");
+            assert!(capture || (commit.snapshot_bytes == 0 && commit.disk_queued_bytes == 0));
+            assert_eq!(pool.cached_prefix_tokens(&branch, None), if capture { 35 } else { 0 });
+            pool.flush_disk();
+        }
+        assert_eq!(capture, managed_bytes(temp.path()) > 0);
+    }
+}
+
+/// A read-only side request that replays a conversation must not consume
+/// that conversation's idle live frontier: it would end with no frontier,
+/// and the conversation's next turn would lose its live continuation. With
+/// one slot it takes that frontier cold anyway, so it continues it in place
+/// (`UncapturedRequestKeepsAnotherConversationsLiveFrontier`).
+#[test]
+fn uncaptured_request_keeps_another_conversations_live_frontier() {
+    let turn = |runner: &Arc<FakeRunner>,
+                cache: &ComponentTextCache<FakeRunner>,
+                tokens: &[Token],
+                capture: bool| {
+        let mut lease = cache
+            .acquire_claiming(tokens, None, None, true, 0, true, true, None, None, 0, capture)
+            .expect("acquire")
+            .expect("not cancelled");
+        let live = lease.cache_hit() && lease.restored_snapshot_bytes() == 0;
+        let cached = lease.cached_tokens();
+        append(runner, &mut lease, &tokens[cached..]);
+        lease.commit(Vec::new(), None, tokens.to_vec()).expect("commit");
+        if live { cached } else { 0 }
+    };
+    let runner = Arc::new(FakeRunner::default());
+    let two = cache(&runner, 2);
+    let mut conversation = vec![7; 12];
+    turn(&runner, &two, &conversation, true);
+    let mut side = conversation.clone();
+    side.push(9);
+    turn(&runner, &two, &side, false);
+    let frontier = conversation.len();
+    conversation.push(8);
+    assert_eq!(turn(&runner, &two, &conversation, true), frontier);
+    let runner = Arc::new(FakeRunner::default());
+    let single = cache(&runner, 1);
+    turn(&runner, &single, &conversation, true);
+    let mut side = conversation.clone();
+    side.push(9);
+    assert_eq!(turn(&runner, &single, &side, false), conversation.len());
+}
+
 #[test]
 fn unpersisted_over_ram_capture_is_refused() {
     // A checkpoint larger than the RAM budget would be staged for disk

@@ -120,6 +120,104 @@ fn authorization() {
     );
 }
 
+/// Gufo #1737: browser OpenAI clients (the OpenAI JS SDK, ONLYOFFICE's AI
+/// plugin) preflight with their own `x-stainless-*` headers. The preflight
+/// echoes the requested names once each is a valid token, and keeps the
+/// fixed list otherwise (`TestCorsPreflight`; the fixed list keeps
+/// rusty-gufo's X-Api-Key).
+#[test]
+fn cors_preflight() {
+    const DEFAULT: &str = "Content-Type, Authorization, X-Api-Key, Range";
+    let server = RunningServer::new(HttpServerOptions::default());
+    let preflight = |path: &str, request_headers: &str| {
+        let mut request = format!(
+            "OPTIONS {path} HTTP/1.1\r\nHost: x\r\nOrigin: onlyoffice://plugin\r\n\
+             Access-Control-Request-Method: POST\r\n"
+        );
+        if !request_headers.is_empty() {
+            request += &format!("Access-Control-Request-Headers: {request_headers}\r\n");
+        }
+        let response = server.send(&(request + "\r\n"), false);
+        expect_status(&response, 204);
+        response
+    };
+    let allow_headers_count = |response: &str| {
+        let head = response[..response.find("\r\n\r\n").expect("head")].to_ascii_lowercase();
+        head.matches("\r\naccess-control-allow-headers:").count()
+    };
+    const STAINLESS: &str = "authorization,x-stainless-arch,x-stainless-lang,x-stainless-os,\
+                             x-stainless-package-version,x-stainless-retry-count,x-stainless-\
+                             runtime,x-stainless-runtime-version";
+    const ECHOED: &str = "authorization, x-stainless-arch, x-stainless-lang, x-stainless-os, \
+                          x-stainless-package-version, x-stainless-retry-count, x-stainless-\
+                          runtime, x-stainless-runtime-version";
+    for path in [
+        "/v1/models",
+        "/v1/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        "/v1/messages",
+        "/v1/embeddings",
+        "/v1/audio/transcriptions",
+        "/v1/audio/speech",
+        "/v1/images/generations",
+        "/v1/files/abc/content",
+    ] {
+        let response = preflight(path, STAINLESS);
+        assert_eq!(header_field(&response, "Access-Control-Allow-Origin"), "*", "{path}");
+        assert_eq!(header_field(&response, "Access-Control-Allow-Headers"), ECHOED, "{path}");
+        assert_eq!(allow_headers_count(&response), 1, "{path}");
+        assert_eq!(header_field(&response, "Vary"), "Access-Control-Request-Headers", "{path}");
+        assert!(header_field(&response, "Access-Control-Allow-Methods").contains("POST"));
+    }
+    // Optional whitespace is trimmed, and empty list elements are skipped.
+    assert_eq!(
+        header_field(
+            &preflight("/v1/models", " Content-Type ,\tX-Foo "),
+            "Access-Control-Allow-Headers"
+        ),
+        "Content-Type, X-Foo"
+    );
+    assert_eq!(
+        header_field(
+            &preflight("/v1/models", ",authorization,,x-a, "),
+            "Access-Control-Allow-Headers"
+        ),
+        "authorization, x-a"
+    );
+    // Repeated fields form one list, in order.
+    let repeated = server.send(
+        "OPTIONS /v1/models HTTP/1.1\r\nHost: x\r\n\
+         Access-Control-Request-Headers: authorization\r\n\
+         Access-Control-Request-Headers: x-a, x-b\r\n\r\n",
+        false,
+    );
+    expect_status(&repeated, 204);
+    assert_eq!(header_field(&repeated, "Access-Control-Allow-Headers"), "authorization, x-a, x-b");
+    // A malformed list falls back to the fixed list, and so does a list with
+    // no names or no list at all.
+    for bad in ["authorization, bad header", "x-a;b", "\"x-a\"", "x-\u{e9}", ", ,"] {
+        let response = preflight("/v1/models", bad);
+        assert_eq!(header_field(&response, "Access-Control-Allow-Headers"), DEFAULT, "{bad}");
+        assert_eq!(allow_headers_count(&response), 1, "{bad}");
+    }
+    let plain = preflight("/v1/models", "");
+    assert_eq!(header_field(&plain, "Access-Control-Allow-Headers"), DEFAULT);
+    assert_eq!(header_field(&plain, "Vary"), "Access-Control-Request-Headers");
+    // The actual requests still carry the allowed origin.
+    let models =
+        server.send("GET /v1/models HTTP/1.1\r\nOrigin: onlyoffice://plugin\r\n\r\n", false);
+    expect_status(&models, 200);
+    assert_eq!(header_field(&models, "Access-Control-Allow-Origin"), "*");
+    assert_eq!(header_field(&models, "Access-Control-Allow-Headers"), DEFAULT);
+    let chat = server.send(
+        "POST /v1/chat/completions HTTP/1.1\r\nOrigin: onlyoffice://plugin\r\n\
+         Content-Length: 1\r\n\r\n{",
+        false,
+    );
+    assert_eq!(header_field(&chat, "Access-Control-Allow-Origin"), "*");
+}
+
 #[test]
 fn framing_and_metrics() {
     let server = RunningServer::new(HttpServerOptions {
@@ -1305,6 +1403,29 @@ fn response_sampling_defaults() {
         assert!(rejected.contains("'cache_persist' must be a boolean"), "{rejected}");
         assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
     }
+    body.set("cache_persist", json::Value::Null);
+    expect_status(&post(&body), 200);
+    assert!(server.backend.last_call().chat.cache_capture);
+    for capture in [false, true] {
+        body.set("cache_capture", capture);
+        expect_status(&post(&body), 200);
+        assert_eq!(server.backend.last_call().chat.cache_capture, capture);
+        assert!(server.backend.last_call().chat.cache_prompt);
+    }
+    body.set("cache_capture", false);
+    expect_status(&post(&body), 200);
+    body.set("cache_capture", json::Value::Null);
+    expect_status(&post(&body), 200);
+    assert!(server.backend.last_call().chat.cache_capture);
+    for invalid in ["0", "\"false\""] {
+        body.set("cache_capture", json::parse_str(invalid).expect("json"));
+        let calls = server.backend.calls.load(Ordering::SeqCst);
+        let rejected = post(&body);
+        expect_status(&rejected, 400);
+        assert!(rejected.contains("'cache_capture' must be a boolean"), "{rejected}");
+        assert!(rejected.contains("invalid_cache_capture"), "{rejected}");
+        assert_eq!(server.backend.calls.load(Ordering::SeqCst), calls);
+    }
 }
 
 #[test]
@@ -2373,12 +2494,138 @@ fn connection_limit_answers_503() {
     )
     .expect("send");
     assert!(server.backend.entered.try_acquire_for(Duration::from_secs(2)));
-    let refused = server.send("GET /health HTTP/1.1\r\n\r\n", false);
+    // A business request: a health poll would take the liveness lane.
+    let refused = server.post("/echo", "ping");
     expect_status(&refused, 503);
     assert!(refused.contains("Retry-After: 1"));
     assert!(refused.contains("\"code\":\"overloaded\""));
     drop(held);
     assert!(server.backend.finished.try_acquire_for(Duration::from_secs(2)));
+}
+
+/// One header's value from a raw response, matched case-insensitively over
+/// the header block only (`HeaderField`); empty when the header is absent.
+fn header_field(response: &str, name: &str) -> String {
+    let head = response.find("\r\n\r\n").map_or(response, |end| &response[..end]);
+    head.split("\r\n")
+        .skip(1)
+        .find_map(|line| {
+            let (field, value) = line.split_once(':')?;
+            field.eq_ignore_ascii_case(name).then(|| value.trim_start_matches(' ').to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// Books every request lane and keeps it booked (`HoldEveryLane`): each
+/// fresh connection is admitted as serving, then held mid-body by a head that
+/// promises 4096 bytes while only 3 arrive, so the lane stays occupied until
+/// the socket closes - no sleep, no handler, no timer. Dropping the returned
+/// sockets releases the lanes.
+fn hold_every_lane(server: &RunningServer, lanes: usize) -> Vec<std::net::TcpStream> {
+    (0..lanes)
+        .map(|_| {
+            let mut socket = server.connect();
+            socket
+                .write_all(b"POST /echo HTTP/1.1\r\nContent-Length: 4096\r\n\r\npin")
+                .expect("send");
+            socket
+        })
+        .collect()
+}
+
+/// A supervisor's liveness poll must not be refused because the request
+/// pool is full: a 503 on GET /health reads as "server down" and restarts a
+/// server that was serving correctly. Saturate every lane with an in-flight
+/// request, then show a business request is refused while /health still
+/// answers (`TestHealthAnswersWhileAllLanesAreHeld`).
+#[test]
+fn health_answers_while_all_lanes_are_held() {
+    let server = RunningServer::new(HttpServerOptions::default()); // 16 lanes
+    let held = hold_every_lane(&server, 16);
+    // Saturation is real at the probe instant: a complete business request
+    // on a fresh connection is refused. Without this proof, a change that
+    // simply lifted the connection limit would pass the health assert below.
+    expect_status(&server.send(BUSY, false), 503);
+    // The device-free liveness route answers 200 on its own fresh connection.
+    let health = server.send(HEALTH, false);
+    expect_status(&health, 200);
+    assert!(health.ends_with(r#"{"status":"ok"}"#), "{health}");
+    drop(held);
+}
+
+/// With every lane held, the reply a poller gets carries the same headers
+/// as the one it gets when the server is idle, compared as the set the
+/// shared header builder composes - `Content-Type` plus the three
+/// `Access-Control-*` - and not on the status line or `Connection`. `Date`
+/// and `X-Request-Id` are absent from the held-lane answer by design: the
+/// request pipeline composes both, and the liveness answer is written
+/// outside it (`TestSaturatedHealthAnswerMatchesIdle`).
+#[test]
+fn saturated_health_answer_matches_idle() {
+    // The shipped configuration: `gufo serve` turns keep-alive on, so the
+    // idle answer compared here is the one that says nothing about closing.
+    // The short idle timeout keeps this test's read-to-EOF short.
+    let server = RunningServer::new(keep_alive(Duration::from_millis(50)));
+    let idle = server.send(HEALTH, false);
+    expect_status(&idle, 200);
+
+    let held = hold_every_lane(&server, 16);
+    let busy = server.send(HEALTH, false);
+    expect_status(&busy, 200);
+    for field in [
+        "Content-Type",
+        "Access-Control-Allow-Origin",
+        "Access-Control-Allow-Methods",
+        "Access-Control-Allow-Headers",
+    ] {
+        let value = header_field(&idle, field);
+        assert!(!value.is_empty(), "{field}");
+        assert_eq!(header_field(&busy, field), value, "{field}");
+    }
+    // The busy answer closes because nothing downstream would reuse the
+    // socket.
+    assert_eq!(header_field(&busy, "Connection"), "close");
+    assert!(header_field(&busy, "X-Request-Id").is_empty());
+    drop(held);
+}
+
+/// The transport's `LIVENESS_PATHS` restates the dispatcher's health alias
+/// list, and every answer the lane can produce must fit the transport's
+/// `LIVENESS_REPLY_MAX`: with every lane held, each alias answers 200 off
+/// the liveness lane, readiness keeps the refusal, and the device-lost 503,
+/// the larger answer, fits the cap too
+/// (`TestSaturatedLivenessMatchesTheAliasListAndReplyCap`).
+#[test]
+fn saturated_liveness_matches_the_alias_list_and_reply_cap() {
+    let server = RunningServer::new(HttpServerOptions::default());
+    let held = hold_every_lane(&server, 16);
+    for path in ["/", "/health", "/v1/health", "/healthz"] {
+        let response = server.send(&format!("GET {path} HTTP/1.1\r\n\r\n"), false);
+        expect_status(&response, 200);
+        assert!(response.ends_with(r#"{"status":"ok"}"#), "{path}");
+        assert!(response.len() < gufo_http_server::LIVENESS_REPLY_MAX, "{path}");
+    }
+    // Readiness is not liveness: it reads service state only the handler
+    // can see, so it stays on the refusal even though it is a health-shaped
+    // GET.
+    expect_status(&server.send("GET /ready HTTP/1.1\r\n\r\n", false), 503);
+    drop(held);
+
+    // The device-lost 503 is the other answer this lane can produce, on a
+    // fresh server: the lanes closed above are released only once the
+    // transport sees each close.
+    let lost_server = RunningServer::new(HttpServerOptions::default());
+    lost_server.backend.failure.store(7, Ordering::SeqCst);
+    let stream = lost_server.post("/v1/completions", r#"{"prompt":"hello","stream":true}"#);
+    expect_status(&stream, 200);
+    assert!(stream.contains(r#""code":"device_lost""#), "{stream}");
+    lost_server.backend.failure.store(0, Ordering::SeqCst);
+    let held = hold_every_lane(&lost_server, 16);
+    let lost = lost_server.send(HEALTH, false);
+    expect_status(&lost, 503);
+    assert!(lost.contains(r#""status":"device_lost""#), "{lost}");
+    assert!(lost.len() < gufo_http_server::LIVENESS_REPLY_MAX);
+    drop(held);
 }
 
 /// Reads one Content-Length framed response. A read can return several
@@ -2455,6 +2702,10 @@ fn keep_alive(idle: Duration) -> HttpServerOptions {
 }
 
 const HEALTH: &str = "GET /health HTTP/1.1\r\n\r\n";
+
+/// A complete business request, which a full server refuses; a health poll
+/// would be answered off the liveness lane.
+const BUSY: &str = "POST /echo HTTP/1.1\r\nContent-Length: 4\r\n\r\nping";
 
 /// Sequential, pipelined and streamed requests share one kept-alive
 /// connection until a request says close (`TestKeepAlive`).
@@ -2600,7 +2851,7 @@ fn keep_alive_pipelined_connection_counts() {
     let mut buffered = Vec::new();
     expect_status(&read_framed_response(&mut stream, &mut buffered), 200);
     let mut next = server.connect();
-    next.write_all(HEALTH.as_bytes()).expect("send");
+    next.write_all(BUSY.as_bytes()).expect("send");
     expect_status(&read_one(&mut next), 503);
     drop(next);
     stream.write_all(b"lth HTTP/1.1\r\nConnection: close\r\n\r\n").expect("send");
@@ -2622,7 +2873,7 @@ fn keep_alive_streaming_connection_counts() {
         String::from_utf8_lossy(&read_until(&mut stream, b"data: first\n\n")).into_owned();
     expect_status(&streamed, 200);
     let mut next = server.connect();
-    next.write_all(HEALTH.as_bytes()).expect("send");
+    next.write_all(BUSY.as_bytes()).expect("send");
     expect_status(&read_one(&mut next), 503);
     drop(next);
     server.held_stream.release();
@@ -4214,6 +4465,26 @@ fn raw_completion_cache_persist() {
             assert!(rejected.contains("'cache_persist' must be a boolean"), "{rejected}");
         }
         assert_eq!(server.backend.calls.load(Ordering::SeqCst), before);
+        // `cache_capture` likewise, leaving the other two flags alone (Gufo
+        // #1773).
+        let captured = || server.backend.last_cache_capture.load(Ordering::SeqCst);
+        expect_status(&server.post(path, r#"{"prompt":"hello","cache_capture":false}"#), 200);
+        assert!(!captured());
+        assert!(server.backend.last_cache_prompt.load(Ordering::SeqCst));
+        assert!(persisted());
+        expect_status(&server.post(path, r#"{"prompt":"hello"}"#), 200);
+        assert!(captured());
+        expect_status(&server.post(path, r#"{"prompt":"hello","cache_capture":false}"#), 200);
+        expect_status(&server.post(path, r#"{"prompt":"hello","cache_capture":null}"#), 200);
+        assert!(captured());
+        let before_capture = server.backend.calls.load(Ordering::SeqCst);
+        for value in [r#""false""#, "0"] {
+            let rejected =
+                server.post(path, &format!(r#"{{"prompt":"hello","cache_capture":{value}}}"#));
+            expect_status(&rejected, 400);
+            assert!(rejected.contains("'cache_capture' must be a boolean"), "{rejected}");
+        }
+        assert_eq!(server.backend.calls.load(Ordering::SeqCst), before_capture);
     }
 }
 

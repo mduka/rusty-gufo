@@ -92,6 +92,7 @@ fn bench_session<B: TextGenerationBackend>(
                         false,
                         false,
                         false,
+                        true,
                     )
                     .and_then(|request| match request {
                         Some(mut request) => request.wait(None),
@@ -105,6 +106,7 @@ fn bench_session<B: TextGenerationBackend>(
                             &[],
                             false,
                             false,
+                            true,
                         ),
                     })?;
                 if result.prefill_ms > 0.0 {
@@ -170,6 +172,7 @@ mod tests {
             _: bool,
             _: bool,
             _: bool,
+            _: bool,
         ) -> Result<Option<Box<dyn GenerationRequest>>> {
             // The fixture's raw completion has no end-of-sequence token.
             Ok(None)
@@ -184,6 +187,7 @@ mod tests {
             _: Option<TokenCallback<'_>>,
             _: &str,
             _: &[String],
+            _: bool,
             _: bool,
             _: bool,
         ) -> Result<GenerationResult> {

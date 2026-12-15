@@ -45,6 +45,7 @@ pub(crate) fn load_backend(
             vision_model,
         )?;
         let runner = gufo_inkling2::runner::new(&options)?;
+        crate::serve::record_device_arch();
         let pool = TextRunnerPool::with_ram_cache(
             Arc::new(runner),
             1,

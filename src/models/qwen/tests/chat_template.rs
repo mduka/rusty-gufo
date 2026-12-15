@@ -1214,6 +1214,18 @@ fn tool_replay_arguments_are_content() {
         ];
         let rendered = render(&messages, &[], &options).unwrap();
         let text = &rendered.text;
+        // Replayed function and parameter names are content (Gufo #1881).
+        let call = text.find("<tool_call>").unwrap();
+        for name in ["write", "content"] {
+            let offset = call + text[call..].find(name).unwrap();
+            assert!(
+                rendered
+                    .content_spans
+                    .iter()
+                    .any(|span| span.offset == offset && span.size == name.len()),
+                "replayed function and parameter names are content: {name}"
+            );
+        }
         let argument = text.find(value).unwrap();
         let result = argument + value.len() + text[argument + value.len()..].find(value).unwrap();
         let encode = |begin: usize| {

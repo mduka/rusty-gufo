@@ -19,6 +19,7 @@ pub mod backing;
 pub mod checkpoint;
 pub mod completion;
 pub mod cost;
+pub mod device_arch;
 pub mod disk;
 pub mod error;
 pub mod events;

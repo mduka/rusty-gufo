@@ -596,7 +596,9 @@ impl<'a> Downloader<'a> {
     /// Links a matching blob of the Hugging Face cache instead of downloading
     /// it (a reflink where no hard link reaches it, as across btrfs
     /// subvolumes; a copy only where neither can); it is verified like a
-    /// download.
+    /// download. The candidate is staged beside the part file and replaces
+    /// it only once complete, so a reuse that fails keeps a resumable part
+    /// and its progress.
     fn reuse(&mut self, index: usize) -> Result<bool> {
         let Some(hub) = &self.client.hub_cache else {
             return Ok(false);
@@ -612,16 +614,33 @@ impl<'a> Downloader<'a> {
         {
             return Ok(false);
         }
-        let _ = fs::remove_file(&job.part);
-        let _ = fs::remove_file(&job.progress);
-        // A copy does not replace what a failed reflink left, as
-        // `fs::copy_file` refused to in Gufo.
-        if fs::hard_link(&cached, &job.part).is_err()
-            && store::clone_file(&cached, &job.part).is_err()
-            && (job.part.exists() || fs::copy(&cached, &job.part).is_err())
+        // A blob may be a symlink into a shared store, often relative: link
+        // its target, since a link to the symlink dangles once moved.
+        let Ok(cached) = fs::canonicalize(&cached) else {
+            return Ok(false);
+        };
+        // Stage beside the resumable file. Only replace it once the complete
+        // cached candidate is available for verification.
+        let staged = job.part.with_extension("reuse");
+        if let Err(error) = fs::remove_file(&staged)
+            && error.kind() != io::ErrorKind::NotFound
         {
             return Ok(false);
         }
+        // A copy does not replace what a failed reflink left, as
+        // `fs::copy_file` refused to in Gufo.
+        if fs::hard_link(&cached, &staged).is_err()
+            && store::clone_file(&cached, &staged).is_err()
+            && (staged.exists() || fs::copy(&cached, &staged).is_err())
+        {
+            let _ = fs::remove_file(&staged);
+            return Ok(false);
+        }
+        if fs::rename(&staged, &job.part).is_err() {
+            let _ = fs::remove_file(&staged);
+            return Ok(false);
+        }
+        let _ = fs::remove_file(&job.progress);
         self.reused_files += 1;
         self.reused_bytes += job.item.size;
         self.start_hash(index)?;

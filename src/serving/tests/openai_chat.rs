@@ -182,6 +182,7 @@ impl TextGenerationBackend for FakeBackend {
         _: &[String],
         _: bool,
         _: bool,
+        _: bool,
     ) -> Result<GenerationResult> {
         Ok(GenerationResult::default())
     }
@@ -3312,6 +3313,46 @@ fn cache_persist_option() {
                 assert!(
                     body_text(&response).contains("invalid_cache_persist"),
                     "a non-boolean cache_persist names its error code"
+                );
+            }
+        }
+    }
+}
+
+/// `cache_capture` accepts only JSON booleans or null and reaches both
+/// buffered and streaming backends, leaving `cache_prompt` and
+/// `cache_persist` as they were (`TestCacheCaptureOption`).
+#[test]
+fn cache_capture_option() {
+    for stream in [false, true] {
+        for value in ["true", "false", "null", "0", r#""false""#] {
+            let backend = FakeBackend::new();
+            let mut response = chat(
+                &backend,
+                &format!(
+                    r#"{{"model":"test-model","messages":[{{"role":"user","content":"hello"}}],"stream":{stream},"cache_capture":{value}}}"#
+                ),
+            );
+            let valid = matches!(value, "true" | "false" | "null");
+            assert_eq!(
+                response.status,
+                if valid { 200 } else { 400 },
+                "cache_capture accepts only JSON booleans or null: {value}"
+            );
+            if valid {
+                drain(&mut response);
+                let request = backend.last_request();
+                assert_eq!(
+                    request.cache_capture,
+                    value != "false",
+                    "cache_capture reaches both buffered and streaming backends"
+                );
+                assert!(request.cache_prompt, "cache_capture leaves prompt reuse enabled");
+                assert!(request.cache_persist, "cache_capture leaves cache_persist unchanged");
+            } else {
+                assert!(
+                    body_text(&response).contains("invalid_cache_capture"),
+                    "a non-boolean cache_capture names its error code"
                 );
             }
         }

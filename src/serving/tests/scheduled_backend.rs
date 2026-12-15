@@ -69,6 +69,9 @@ struct EchoRunner {
     /// Content may open further thoughts
     /// ([`TextModelRunner::reasoning_repeats`]).
     repeats: bool,
+    /// The prompt spells `<think>` and `</think>` as the control tokens 300
+    /// and 301, as a chat template renders a history turn's thoughts.
+    prompt_controls: bool,
 }
 
 impl Default for EchoRunner {
@@ -86,6 +89,7 @@ impl Default for EchoRunner {
             grammar_markers: None,
             room_when_off: false,
             repeats: false,
+            prompt_controls: false,
         }
     }
 }
@@ -161,7 +165,24 @@ impl TextModelRunner for EchoRunner {
     }
 
     fn tokenize(&self, text: &str) -> Result<Vec<Token>> {
-        Ok(text.bytes().map(Token::from).collect())
+        if !self.prompt_controls {
+            return Ok(text.bytes().map(Token::from).collect());
+        }
+        let mut tokens = Vec::new();
+        let mut rest = text.as_bytes();
+        while let [byte, tail @ ..] = rest {
+            if let Some(after) = rest.strip_prefix(b"<think>") {
+                tokens.push(300);
+                rest = after;
+            } else if let Some(after) = rest.strip_prefix(b"</think>") {
+                tokens.push(301);
+                rest = after;
+            } else {
+                tokens.push(Token::from(*byte));
+                rest = tail;
+            }
+        }
+        Ok(tokens)
     }
 
     fn tokenize_control(&self, text: &str) -> Result<Vec<Token>> {
@@ -377,6 +398,7 @@ fn completion_and_chat_run_through_the_scheduler() {
             &[],
             true,
             true,
+            true,
         )
         .expect("complete");
     assert_eq!(result.text, b"abc");
@@ -402,7 +424,7 @@ fn prompts_without_tokens_return_empty_results() {
     assert_eq!(result.prompt_tokens, 0);
     assert!(result.text.is_empty());
     let result = backend
-        .complete("", 4, &SamplingConfig::default(), None, None, "", &[], true, true)
+        .complete("", 4, &SamplingConfig::default(), None, None, "", &[], true, true, true)
         .expect("complete");
     assert_eq!(result.prompt_tokens, 0);
 
@@ -422,7 +444,18 @@ fn cancellation_before_submission_skips_generation() {
     let flag = cancelled.clone();
     let check: CancellationCheck = Arc::new(move || flag.load(Ordering::Acquire));
     let result = backend
-        .complete("abc", 4, &SamplingConfig::default(), Some(&check), None, "c", &[], true, true)
+        .complete(
+            "abc",
+            4,
+            &SamplingConfig::default(),
+            Some(&check),
+            None,
+            "c",
+            &[],
+            true,
+            true,
+            true,
+        )
         .expect("complete");
     assert!(result.cancelled);
     assert_eq!(result.completion_tokens, 0);
@@ -644,6 +677,26 @@ fn reasoning_budgets_reach_the_sampler() {
     request.reasoning.budget_tokens = None;
     backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
     assert!(runner.budget.lock().expect("budget").is_none());
+}
+
+/// A prompt-opened budget counts the prompt's open block, and a block the
+/// prompt already closed, such as a history turn that kept its thoughts,
+/// consumes no budget (Gufo #1876, `TestReasoningDelimitersFollowTheRunner`).
+#[test]
+fn a_closed_prompt_block_consumes_no_budget() {
+    let runner =
+        Arc::new(EchoRunner { reasoning: true, prompt_controls: true, ..EchoRunner::default() });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend = ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend");
+    let budget_of = |text: &str| {
+        let mut request = chat(text);
+        request.reasoning.budget_tokens = Some(4);
+        backend.chat(&request, 4, &SamplingConfig::default(), None, None).expect("chat");
+        runner.budget.lock().expect("budget").clone().expect("a budget")
+    };
+    assert_eq!(budget_of("a<think>b").prompt, [Token::from(b'b')]);
+    assert!(budget_of("<think>b</think>a").prompt.is_empty());
+    assert_eq!(budget_of("<think>b</think>a<think>c").prompt, [Token::from(b'c')]);
 }
 
 fn accepts(grammar: &JsonConstraint, text: &str) -> bool {

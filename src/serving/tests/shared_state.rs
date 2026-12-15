@@ -192,6 +192,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                     pinned_slot: &mut None,
                 }),
                 0,
+                true,
             )
             .expect("acquire")
             .expect("not cancelled");
@@ -234,7 +235,8 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             None,
             ComponentTextCache::<FakeRunner>::STATE_WRITE_WAIT,
             true,
-            usize::MAX
+            usize::MAX,
+            false
         ));
         {
             let trims = lock(&trims);
@@ -243,6 +245,20 @@ fn shared_state_reclaim_waits_for_disk_writes() {
         }
         assert_eq!(account.mapped_bytes(), 5 * PAGE);
         assert_eq!(ledger.chargeable_bytes(), 2 * PAGE);
+        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_some());
+        // A lossless reclaim (a read-only request fitting beside a frontier,
+        // Gufo #1773) skips that frontier even with no wait at all, instead
+        // of dropping it with its write.
+        assert!(!cache.reclaim_state(
+            7 * PAGE,
+            &other,
+            None,
+            Duration::ZERO,
+            true,
+            usize::MAX,
+            true
+        ));
+        assert_eq!(account.mapped_bytes(), 5 * PAGE);
         assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_some());
 
         // Once the write has published, the frontier goes too when the
@@ -258,6 +274,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                 ComponentTextCache::<FakeRunner>::STATE_WRITE_WAIT,
                 true,
                 usize::MAX,
+                false,
             );
             if !reclaimed {
                 std::thread::sleep(Duration::from_millis(1));
@@ -329,12 +346,13 @@ fn shared_state_reserve_credits_continued_frontier() {
                             pinned_slot: &mut claim.pinned_slot,
                         }),
                         0,
+                        true,
                     )
                     .expect("acquire")
                     .expect("not cancelled")
             };
         let reserve = |bytes: usize, prompt: &[Token], reuse: bool| {
-            cache.reserve_state(bytes, prompt, None, Duration::ZERO, reuse, usize::MAX)
+            cache.reserve_state(bytes, prompt, None, Duration::ZERO, reuse, usize::MAX, true)
         };
 
         let turn1 = iota(5000, 100);
@@ -364,7 +382,15 @@ fn shared_state_reserve_credits_continued_frontier() {
             // another prompt touch the frontier.
             let cold = vec![99; 4000];
             assert_eq!(cache.reclaimable_state_bytes(), 0);
-            assert!(!cache.reclaim_state(4 * PAGE, &cold, None, Duration::ZERO, true, usize::MAX));
+            assert!(!cache.reclaim_state(
+                4 * PAGE,
+                &cold,
+                None,
+                Duration::ZERO,
+                true,
+                usize::MAX,
+                false
+            ));
             // Dropping the ticket, as a cancellation before the acquire
             // does, unpins the slot and returns the 2 pages.
         }
@@ -404,6 +430,86 @@ fn shared_state_reserve_credits_continued_frontier() {
         assert!(uncached.pinned_slot.is_none());
         let uncached_lease = acquire(&turn2, false, 7000, &mut uncached);
         assert_eq!(uncached_lease.cached_tokens(), 0);
+    }
+    assert_eq!(ledger.charged_bytes(), 0);
+    // A read-only request keeps no frontier when it ends (Gufo #1773). It
+    // first fits beside the frontier it matches by reclaiming another idle
+    // session, so that frontier survives. With nothing else to reclaim it is
+    // credited with the pinned frontier instead of waiting for state that
+    // never frees.
+    {
+        let hooks = SharedHooks::new(shape, 8000);
+        hooks.gate.release();
+        let runner = Arc::new(FakeRunner::with_hooks(hooks));
+        let cache = ComponentTextCache::new(runner.clone(), 2, 0, None, false, 0, false)
+            .expect("component cache");
+        let reserve = |bytes: usize, prompt: &[Token], capture: bool| {
+            cache.reserve_state(bytes, prompt, None, Duration::ZERO, true, usize::MAX, capture)
+        };
+        let acquire = |prompt: &[Token],
+                       claim: &mut gufo_serve::component_text_cache::ReservedState,
+                       capture: bool| {
+            cache
+                .acquire_claiming(
+                    prompt,
+                    None,
+                    None,
+                    true,
+                    0,
+                    true,
+                    false,
+                    None,
+                    Some(StateClaim {
+                        tokens: prompt.len(),
+                        reservation: &mut claim.reservation,
+                        pinned_slot: &mut claim.pinned_slot,
+                    }),
+                    0,
+                    capture,
+                )
+                .expect("acquire")
+                .expect("not cancelled")
+        };
+        let commit = |tokens: &[Token], pages: usize| {
+            let mut claim = reserve(pages * PAGE, tokens, true).expect("fits");
+            assert!(claim.pinned_slot.is_none());
+            let mut lease = acquire(tokens, &mut claim, true);
+            assert_eq!(lease.cached_tokens(), 0);
+            runner
+                .adapter()
+                .append(lease.state_mut().expect("state"), tokens, tokens)
+                .expect("append");
+            let account = lease.state().expect("state").account().expect("an account");
+            assert!(account.on_map(pages * PAGE));
+            lease.commit(tokens.to_vec(), None, tokens.to_vec()).expect("commit");
+        };
+        // The other session is older, so cold selection takes its slot.
+        commit(&vec![55; 2000], 4);
+        let conversation = iota(2000, 100);
+        commit(&conversation, 2);
+        assert_eq!(ledger.chargeable_bytes(), 2 * PAGE);
+
+        let mut side = conversation.clone();
+        side.push(42);
+        {
+            let mut claim = reserve(3 * PAGE, &side, false).expect("fits beside");
+            assert!(claim.pinned_slot.is_none());
+            assert_eq!(claim.reservation.bytes(), 3 * PAGE);
+            let mut lease = acquire(&side, &mut claim, false);
+            assert_eq!(lease.cached_tokens(), 0);
+            lease.commit(side.clone(), None, side.clone()).expect("commit");
+        }
+        {
+            let claim = reserve(7 * PAGE, &side, false).expect("credited");
+            assert!(claim.pinned_slot.is_some());
+            assert_eq!(claim.reservation.bytes(), 5 * PAGE);
+        }
+        // The conversation's next turn still continues its live frontier.
+        let mut next = conversation.clone();
+        next.push(43);
+        let mut claim = reserve(3 * PAGE, &next, true).expect("fits");
+        let lease = acquire(&next, &mut claim, true);
+        assert_eq!(lease.cached_tokens(), conversation.len());
     }
     assert_eq!(ledger.charged_bytes(), 0);
     ledger.set_promise_cap(0);

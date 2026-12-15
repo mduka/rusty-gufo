@@ -3,12 +3,12 @@
 //! streamed and SSE responses, and WebSocket sessions, with handlers on
 //! blocking threads.
 //!
-//! Gufo 0.39.0's `src/protocol/http_server` without its C ABI. Gufo's C++
+//! Gufo 0.42.0's `src/protocol/http_server` without its C ABI. Gufo's C++
 //! handlers reach the transport through `extern "C"` callbacks and views of
 //! raw pointers; here they are Rust closures and owned values, which changes
 //! `HandlerCallback` and the request in connection.rs, `HeartbeatCallback` in
-//! bridge.rs, `WsHandlerCallback` in websocket.rs and `DeviceLostCallback` in
-//! listener.rs. platform.rs drops `ignore_sigpipe` (Rust's runtime already
+//! bridge.rs, `WsHandlerCallback` in websocket.rs and `DeviceLostCallback` and
+//! `LivenessCallback` in listener.rs. platform.rs drops `ignore_sigpipe` (Rust's runtime already
 //! ignores SIGPIPE), reads interface indexes from sysfs instead of calling
 //! `if_nametoindex`, and has no Windows branch. Periodic wakeups cost GPU
 //! clock on Strix Halo, so websocket.rs sleeps until the idle deadline where
@@ -34,13 +34,14 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 
 pub use bridge::{GufoHttpCancel, GufoHttpResponder, GufoHttpStream};
+pub use connection::LIVENESS_REPLY_MAX;
 pub use listener::GufoHttpServer;
 pub use loading::GufoLoadingResponder;
 pub use websocket::GufoWsSession;
 
 use bridge::HeartbeatCallback;
 use connection::{ConnectionOptions, HandlerCallback};
-use listener::DeviceLostCallback;
+use listener::{DeviceLostCallback, LivenessCallback};
 use websocket::WsHandlerCallback;
 
 /// One request as the transport hands it to the handler (Gufo's
@@ -78,6 +79,12 @@ pub type GufoWsHandler = Box<dyn FnOnce(&mut GufoWsSession) + Send>;
 /// Receives the bytes of each SSE heartbeat (for `--trace`).
 pub type GufoHttpBytesSink = Box<dyn Fn(&[u8]) + Send>;
 
+/// Writes a whole health answer - status line, headers and body - into the
+/// transport's buffer and returns its byte count, or 0 having written nothing.
+/// The count is a length rather than a code, so 0 is the only way to say "no
+/// answer"; see `GufoHttpServerConfig::liveness`.
+pub type GufoHttpLivenessFn = Box<dyn Fn(&mut [u8]) -> usize + Send + Sync>;
+
 pub struct GufoHttpServerConfig {
     pub host: String,
     pub port: i32,
@@ -92,6 +99,12 @@ pub struct GufoHttpServerConfig {
     pub handler: GufoHttpHandler,
     /// Polled every 100 ms by the accept loop; true once the device is lost.
     pub device_lost: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+    /// Answers a health poll that arrives with the connection budget spent,
+    /// where no request slot exists to dispatch through; it is handed
+    /// [`LIVENESS_REPLY_MAX`] bytes. Absent is not the same as unanswered -
+    /// with no callback the transport keeps its ordinary refusal
+    /// byte-identical.
+    pub liveness: Option<GufoHttpLivenessFn>,
 }
 
 /// Converts response headers, skipping names or values HTTP cannot carry.
@@ -124,7 +137,8 @@ pub fn server_start(config: GufoHttpServerConfig) -> Result<GufoHttpServer, Stri
         handler: Arc::new(HandlerCallback(config.handler)),
     };
     let device_lost = config.device_lost.map(DeviceLostCallback);
-    GufoHttpServer::start(&config.host, config.port, options, device_lost)
+    let liveness = config.liveness.map(LivenessCallback);
+    GufoHttpServer::start(&config.host, config.port, options, device_lost, liveness)
 }
 
 /// The bound port, the chosen one for port 0.
@@ -359,6 +373,7 @@ mod tests {
                 counted.fetch_add(1, Ordering::SeqCst);
                 false
             })),
+            liveness: None,
         })
         .expect("start");
         std::thread::scope(|scope| {

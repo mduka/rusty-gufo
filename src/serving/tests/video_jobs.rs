@@ -775,9 +775,9 @@ fn generation_requests_name_the_job_paths() {
 }
 
 /// Keyframe anchors are staged in the job directory before `job.json`
-/// (schema v2) records their SHA-256; the model gets their paths, and
-/// recovery keeps the provenance. Gufo writes `parameters.json` without it:
-/// its `ParametersReportJson` has no caller.
+/// (schema v2) records their SHA-256; the model gets their paths, recovery
+/// keeps the provenance, and `parameters.json` ends with it as `keyframes`
+/// (Gufo #1944).
 #[test]
 fn keyframes_are_staged_with_their_sha256() {
     let base = tempfile::tempdir().expect("tempdir");
@@ -819,7 +819,8 @@ fn keyframes_are_staged_with_their_sha256() {
         assert_eq!(last.member_str("file", ""), "last_frame.img");
         assert_eq!(last.member_str("sha256", ""), sha256_hex(&last_bytes));
         let parameters = fs::read_to_string(directory.join("parameters.json")).expect("params");
-        assert!(!parameters.contains("keyframes"), "Gufo's parameters report has no provenance");
+        let report = gufo_core::json::parse(parameters.as_bytes()).expect("parameters.json");
+        assert_eq!(report.find("keyframes"), value.find("keyframes"), "{parameters}");
     }
     let recovered = VideoJobService::new(options(&root, 3100, failing_model()));
     assert!(recovered.ready(), "{}", recovered.initialization_error());

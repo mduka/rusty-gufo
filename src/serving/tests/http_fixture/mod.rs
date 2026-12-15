@@ -59,6 +59,7 @@ pub struct FakeBackend {
     /// `cache_prompt` of the last raw completion.
     pub last_cache_prompt: AtomicBool,
     pub last_cache_persist: AtomicBool,
+    pub last_cache_capture: AtomicBool,
     pub sessions: Mutex<Vec<SessionState>>,
     pub shared: Mutex<Option<SharedState>>,
     pub prompt_budget: Mutex<Option<PromptAdmissionBudget>>,
@@ -113,6 +114,7 @@ impl FakeBackend {
             last_ignore_eos: AtomicBool::new(false),
             last_cache_prompt: AtomicBool::new(true),
             last_cache_persist: AtomicBool::new(true),
+            last_cache_capture: AtomicBool::new(true),
             sessions: Mutex::new(Vec::new()),
             shared: Mutex::new(None),
             prompt_budget: Mutex::new(None),
@@ -349,6 +351,7 @@ impl TextGenerationBackend for FakeBackend {
         _: bool,
         cache_prompt: bool,
         cache_persist: bool,
+        cache_capture: bool,
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
         self.last_ignore_eos.store(ignore_eos, Ordering::SeqCst);
         let (prompt, sampling) = (prompt.to_owned(), sampling.clone());
@@ -365,6 +368,7 @@ impl TextGenerationBackend for FakeBackend {
                     &stop_sequences,
                     cache_prompt,
                     cache_persist,
+                    cache_capture,
                 )
             }),
             None,
@@ -404,10 +408,12 @@ impl TextGenerationBackend for FakeBackend {
         stop_sequences: &[String],
         cache_prompt: bool,
         cache_persist: bool,
+        cache_capture: bool,
     ) -> Result<GenerationResult> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.last_cache_prompt.store(cache_prompt, Ordering::SeqCst);
         self.last_cache_persist.store(cache_persist, Ordering::SeqCst);
+        self.last_cache_capture.store(cache_capture, Ordering::SeqCst);
         match self.failure.load(Ordering::SeqCst) {
             1 => return Err(Error::length("context exceeded")),
             2 => return Err(Error::invalid("invalid prompt")),
@@ -535,6 +541,7 @@ impl TextGenerationBackend for FakeBackend {
             &request.stop_sequences,
             request.cache_prompt,
             request.cache_persist,
+            request.cache_capture,
         )?;
         self.last.lock().expect("last").chat = request.clone();
         Ok(result)

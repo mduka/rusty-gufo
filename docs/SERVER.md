@@ -292,6 +292,14 @@ the flag. Streams carry it on the finishing chunk and the usage chunk (Chat and
 text completions) or on the final `response` object (Responses), never on a
 content delta.
 
+`cache_capture: false` on the same endpoints reuses matching checkpoints but
+keeps nothing new from the request in RAM or on disk, and no live frontier;
+when memory is short it can still use up another conversation's in-memory
+state. See [the cache reference](KV-CACHE.md#what-invalidates-reuse). `null`
+keeps the default, `true`. A non-boolean returns 400: `invalid_cache_capture`
+on Chat and Responses, `invalid_request` on the text completion endpoints, as
+for `cache_persist`.
+
 Qwen image identity is checked only for images consumed before each checkpoint.
 Appending an image reuses the preceding text/image state in RAM or on disk;
 changing, removing or moving an earlier image invalidates checkpoints after it.
@@ -1068,7 +1076,8 @@ its ID returns 404.
 
 Each job keeps its files in `<root>/<id>/`: `job.json` (the status, schema
 `gufo.video-job.v2`, with the SHA-256 of its keyframes), `parameters.json`
-(the generation parameters with the prompt's SHA-256), `telemetry.json`
+(the generation parameters with the prompt's SHA-256 and, for a job with
+keyframes, the same `keyframes` member), `telemetry.json`
 (timings, memory and the canvas generated), `output.mp4` or `output.ppm`, and
 the keyframes as uploaded (`first_frame.img`, `last_frame.img`). The prompt is
 never written to disk, and the server wipes its copy once generation has
@@ -1743,8 +1752,14 @@ Request bodies, prompts, generated text and credentials are not logged.
 Tool definitions and generated tool calls are treated as data. `gufo`
 never executes tools, shell commands, URLs, or generated code.
 
-The HTTP transport currently uses a wildcard CORS origin and the same listener
-and API key for inference and metrics.
+The HTTP transport uses a wildcard CORS origin on the answers its request
+pipeline and its health path produce; the two immediate refusals, the
+connection-limit 503 and the loading responder's 503, carry none. Every
+`OPTIONS` preflight answers 204 and allows the headers its
+`Access-Control-Request-Headers` names when each is a valid token (browser
+OpenAI SDKs send `x-stainless-*`), with `Vary: Access-Control-Request-Headers`;
+otherwise it allows `Content-Type, Authorization, X-Api-Key, Range`. One
+listener and one API key serve inference and metrics.
 
 `gufo eval` and `tools/serving/gufo-serving-bench.py` send `OPENAI_API_KEY`
 as the bearer credential when it is set.
@@ -1802,8 +1817,24 @@ participate in restoration and cache isolation.
 
 `GET /health` reports process liveness. `GET /ready` returns 503 until a model
 service is ready, then reports `status` and the active model. Both read the
-recorded device state without performing GPU work on each poll. HTTP model replacement and persistent Responses
-conversations are not implemented.
+recorded device state without performing GPU work on each poll.
+
+A health poll that arrives with every connection lane busy
+(`--max-connections`) is answered anyway, outside the request pipeline: the
+transport reads just its request line, within 500 ms, and the same function
+the dispatched route calls composes the reply, so a saturated server answers
+a poller like an idle one. A poll is never admitted as a request and never
+waits for a lane; up to eight such polls are answered at once. `GET /`,
+`/health`, `/v1/health` and `/healthz` take that lane; `/ready` does not,
+because readiness reads service state only the handler can see. The answer
+carries `Content-Type` and the three `Access-Control-*` headers plus
+`Content-Length` and `Connection: close`, but no `Date` or `X-Request-Id`,
+which the pipeline adds. Any other request at the limit keeps the 503
+`overloaded` refusal, written once its request line has been read or after
+500 ms.
+
+HTTP model replacement and persistent Responses conversations are not
+implemented.
 
 While `gufo serve llm` loads its model and walks the disk cache tier, the port
 already answers every request, `/health` included, with 503 and

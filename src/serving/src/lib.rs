@@ -18,6 +18,7 @@ pub mod backend;
 pub mod chat_request;
 pub mod component_text_cache;
 pub mod continuation_types;
+pub mod device_identity;
 pub mod embedding_metrics;
 pub mod embedding_service;
 pub mod embeddings_api;

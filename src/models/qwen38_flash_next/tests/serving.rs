@@ -52,7 +52,9 @@ fn complete(
     max_tokens: usize,
     config: &SamplingConfig,
 ) -> GenerationResult {
-    backend.complete(prompt, max_tokens, config, None, None, "quality", &[], true, true).unwrap()
+    backend
+        .complete(prompt, max_tokens, config, None, None, "quality", &[], true, true, true)
+        .unwrap()
 }
 
 fn prompt(name: &str) -> String {

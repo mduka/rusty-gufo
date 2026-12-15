@@ -68,6 +68,7 @@ pub(crate) fn load_backend(
                 .then(|| speculative.draft_model_path.into()),
             ..LoomOptions::default()
         })?;
+        crate::serve::record_device_arch();
         let pool = TextRunnerPool::with_ram_cache(
             Arc::new(runner),
             1,
@@ -225,6 +226,7 @@ pub(super) fn prompt_on<R: TextModelRunner>(
             Some(&mut print),
             "anonymous",
             &[],
+            true,
             true,
             true,
         )

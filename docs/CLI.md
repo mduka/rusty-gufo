@@ -314,7 +314,9 @@ These apply to every modality, before or after the subcommand:
   server is still closing the old connection. Connections that are only
   closing can briefly add to the count of open sockets. Idle kept-alive
   connections do not count either; at the limit the one idle longest is
-  closed to admit a new client.
+  closed to admit a new client. A health poll (`GET /`, `/health`,
+  `/v1/health`, `/healthz`) is still answered at the limit, so a supervisor
+  does not read a busy server as a dead one.
 - `--max-request-bytes` — maximum request body size, 8 MiB by default and
   32 MiB for `serve image`, whose edits carry up to 20 MiB of reference
   images. In practice: matters mostly for ASR, since requests carry whole

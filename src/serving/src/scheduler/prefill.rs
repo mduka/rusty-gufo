@@ -32,7 +32,6 @@ impl<R: TextModelRunner> Worker<R> {
         let decoder_runnable = prefill.beside_decoders;
         let peer_waiting = prefill.peer_waiting;
         work.shared.set_phase(TextRequestPhase::Prefilling);
-        self.last_prefill_request_id = work.shared.id;
         let mut max_tokens = prefill.max_tokens;
         let mut layer_groups = prefill.layer_groups;
         // While a GPU grant limits the share, realtime servers get the
@@ -51,6 +50,7 @@ impl<R: TextModelRunner> Worker<R> {
                 let request = PrefillingRequest {
                     remaining_tokens: work.prefill_remaining(),
                     position: work.runner()?.prefill_position(),
+                    ..PrefillingRequest::default()
                 };
                 layer_groups = self.policy.layer_groups(self.publication_estimate.rate(), &request);
             } else {
@@ -107,6 +107,7 @@ impl<R: TextModelRunner> Worker<R> {
         result.prefill_tokens += step.consumed_tokens;
         work.shared.live_prefill_tokens.store(result.prefill_tokens, Ordering::Relaxed);
         metrics::metrics().prompt_tokens.add(step.consumed_tokens as u64);
+        self.prefilled_tokens += step.consumed_tokens;
         result.prefill_chunks += 1;
         result.max_prefill_chunk_tokens = result.max_prefill_chunk_tokens.max(step.consumed_tokens);
         self.log_prefill_progress(work, step.consumed_tokens, step_ms);

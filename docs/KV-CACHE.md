@@ -669,7 +669,12 @@ files of shared rows and files of private state, all checksummed and
 published atomically. A checkpoint shares the chunk files of the checkpoints it
 extends. Startup reads the manifests, not the payloads; a restore checks each
 file's checksum before the model sees it, and a corrupt checkpoint gives way
-to the next candidate. Writes and restores stream each checkpoint through the
+to the next candidate. The compatibility identity names the GPU architecture
+on any device but gfx1151 (`device_arch=<arch>`, `unknown` when the device
+query failed), so a checkpoint written on another GPU never restores here;
+gfx1151 keeps the bare identity, so checkpoints written before the line
+existed still restore. Startup logs the architecture as
+`event=device_identity`. Writes and restores stream each checkpoint through the
 8 MiB staging buffer: writes move one 1 MiB piece at a time, restores read and
 check eight pieces in parallel while copying others out, and a piece is read
 again only after its copy finished. Files of the earlier rusty-gufo format
@@ -838,6 +843,27 @@ they are lost on eviction or restart. It still reads disk checkpoints, and it
 does not stop a later request without the flag from persisting the same
 prefix. `null` keeps the default, `true`. Responses echo the applied value as
 a top-level `cache_persist`; see [the server guide](SERVER.md).
+
+`cache_capture: false` on the same endpoints makes a request read-only with
+respect to the cache: it still restores matching RAM or disk checkpoints when
+`cache_prompt` is `true`, but captures no prompt, grid, shared-prefix or
+frontier checkpoints in RAM or on disk, does not split prefill passes for
+intermediate checkpoints, and releases its session state on completion or
+cancellation without indexing a live frontier. Continuing another session's
+idle live frontier in place would discard it on release, so the request takes
+another slot and recomputes whatever no RAM or disk checkpoint covers. With
+shared session state it first reclaims, while that frontier stays pinned, only
+state no disk write reads: it never waits for or drops a write to fit beside
+it, though a race with another admission can leave that reclaim short after it
+freed idle frontiers. It still takes a slot, so it can evict the coldest idle
+frontier like any other request; when that is the frontier it matched, or that
+state cannot make room, it continues that frontier in place instead of
+recomputing it. It can still wait behind a capturing peer's shared-prefix
+checkpoint, which that peer captures, and restoring a checkpoint refreshes its
+recency. On a model that is not split-invariant, its reply can differ in bits
+from the same request with capture, since it does not end prefill passes at
+checkpoint targets (as `cache_prompt` can already). `null` keeps the default,
+`true`.
 
 ## Observing it
 

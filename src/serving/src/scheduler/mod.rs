@@ -5,10 +5,10 @@
 //! admission, runner leases, prefill and decode work units, cancellation
 //! and reclamation. Pending requests queue per client and are admitted in
 //! round-robin order. The [policy](crate::sched::Policy) picks each work
-//! unit from the runner's scheduling profile: while any request decodes,
-//! prefill runs one pass of the profile's width, split by layers with a
-//! decode round between groups, and every due decoder runs before further
-//! prefill.
+//! unit from the runner's scheduling profile: prompts prefill shortest
+//! remaining first, with aging; while any request decodes, prefill runs one
+//! pass of the profile's width, split by layers with a decode round between
+//! groups, and every due decoder runs before further prefill.
 //! Decode is batched across requests at the smallest plan that covers them.
 //! Output pieces reach the waiting thread through bounded per-request
 //! queues. A panic on the scheduler thread fails every request, resident
@@ -211,6 +211,9 @@ pub struct RequestMetadata<C> {
     pub cache_prompt: bool,
     /// False keeps this request's checkpoints out of the disk cache.
     pub cache_persist: bool,
+    /// False reuses existing prefixes without capturing checkpoints or
+    /// retaining a live frontier.
+    pub cache_capture: bool,
     pub cache_prefix_tokens: usize,
     /// Output sequences that end the request; they require exact
     /// incremental text.
@@ -234,6 +237,7 @@ impl<C> Default for RequestMetadata<C> {
             prompt_context: None,
             cache_prompt: true,
             cache_persist: true,
+            cache_capture: true,
             cache_prefix_tokens: 0,
             stop_sequences: Vec::new(),
             stop_at_eos: true,
@@ -337,6 +341,7 @@ struct Work<R: TextModelRunner> {
     prompt_context: Option<Arc<R::PromptContext>>,
     cache_prompt: bool,
     cache_persist: bool,
+    cache_capture: bool,
     cache_prefix_tokens: usize,
     /// Align the prompt to a live frontier when admitted (#1154); the value
     /// says whether a chat template trimmed reply whitespace.
@@ -353,6 +358,9 @@ struct Work<R: TextModelRunner> {
     previous_token: Option<Instant>,
     inter_token_total: Duration,
     inter_token_samples: usize,
+    /// The scheduler's prefilled token count when it was admitted, from
+    /// which its prompt ages (`prefill_mark`).
+    prefill_mark: usize,
     decode_due: bool,
     /// The last decode step found the prompt snapshot still capturing, so
     /// the request did not step and waits for the capture.

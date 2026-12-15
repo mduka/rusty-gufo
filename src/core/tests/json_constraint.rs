@@ -7,6 +7,7 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard, PoisonError};
 use gufo_core::json::{Value, parse_str};
 use gufo_core::json_constraint::{
     ConstraintVocabulary, JsonConstraint, Piece, SchemaError, State, TokenConstraint, ToolFormat,
+    WhitespaceStyle,
 };
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenId};
 
@@ -2108,4 +2109,166 @@ fn tool_choice_none_forbids_calls() {
     }
     let mask = binding.allowed(&state).unwrap();
     assert!(!mask[usize::from(b'>')] && mask[usize::from(b's')] && mask[256]);
+}
+
+#[test]
+fn forced_prefix_and_trie_tokenization() {
+    let _serial = serial();
+    let grammar = compile(
+        r#"{
+    "type": "object",
+    "properties": {
+      "act": {"type": "string", "enum": ["schedule", "decline"]},
+      "urgent": {"type": "boolean"},
+      "note": {"type": "string"}
+    },
+    "required": ["act", "urgent", "note"],
+    "additionalProperties": false
+  }"#,
+        true,
+    );
+    let advance_all = |grammar: &JsonConstraint, text: &str| {
+        let mut state = grammar.start().unwrap();
+        for &byte in text.as_bytes() {
+            state = grammar.advance(&state, byte).unwrap();
+            assert!(!state.is_empty());
+        }
+        state
+    };
+    let forced = |state: &State, style: Option<&WhitespaceStyle>, previous: u8| {
+        String::from_utf8(grammar.forced_prefix(state, 128, style, previous).unwrap()).unwrap()
+    };
+
+    // Strict mode (no whitespace bridging) stops at optional whitespace,
+    // while still extracting forced literal key, enum and boolean spans.
+    assert_eq!(forced(&advance_all(&grammar, "{\""), None, 0), "act\"");
+    assert_eq!(forced(&advance_all(&grammar, "{\"act\":\"s"), None, 0), "chedule\"");
+    assert_eq!(
+        forced(&advance_all(&grammar, "{\"act\":\"schedule\",\"urgent\":t"), None, 0),
+        "rue"
+    );
+    // Choice states return nothing.
+    assert_eq!(forced(&advance_all(&grammar, "{\"act\":\""), None, 0), "");
+    assert_eq!(forced(&advance_all(&grammar, "{\"act\":\"schedule\",\"urgent\":"), None, 0), "");
+    // Complete states return nothing.
+    let complete = advance_all(&grammar, "{\"act\":\"schedule\",\"urgent\":true,\"note\":\"ok\"}");
+    assert_eq!(forced(&complete, None, 0), "");
+
+    // A compact style bridges across ':' and ',' into the next keys.
+    let compact = WhitespaceStyle {
+        has_open: true,
+        has_colon: true,
+        has_comma: true,
+        has_close: true,
+        ..WhitespaceStyle::default()
+    };
+    assert_eq!(
+        forced(&advance_all(&grammar, "{\"act\":\"s"), Some(&compact), b's'),
+        "chedule\",\"urgent\":"
+    );
+    assert_eq!(
+        forced(&advance_all(&grammar, "{\"act\":\"schedule\",\"urgent\":t"), Some(&compact), b't'),
+        "rue,\"note\":\""
+    );
+    assert_eq!(
+        forced(
+            &advance_all(&grammar, "{\"act\":\"schedule\",\"urgent\":true,\"note\":\"ok\""),
+            Some(&compact),
+            b'"'
+        ),
+        "}"
+    );
+
+    // A pretty-printed style bridges with the observed indentation and
+    // colon space.
+    let pretty = WhitespaceStyle {
+        after_open: "\n  ".into(),
+        after_colon: " ".into(),
+        after_comma: "\n  ".into(),
+        before_close: "\n".into(),
+        has_open: true,
+        has_colon: true,
+        has_comma: true,
+        has_close: true,
+    };
+    assert_eq!(
+        forced(&advance_all(&grammar, "{\n  \"act\": \"s"), Some(&pretty), b's'),
+        "chedule\",\n  \"urgent\": "
+    );
+    assert_eq!(
+        forced(
+            &advance_all(
+                &grammar,
+                "{\n  \"act\": \"schedule\",\n  \"urgent\": true,\n  \"note\": \"ok\""
+            ),
+            Some(&pretty),
+            b'"'
+        ),
+        "\n}"
+    );
+
+    // Nothing is forced until reasoning closes.
+    let with_reasoning = JsonConstraint::with_reasoning(grammar.clone());
+    assert!(
+        with_reasoning
+            .forced_prefix(&with_reasoning.start().unwrap(), 128, Some(&compact), 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Native Qwen tool tags have strictly forced bytes (no optional JSON
+    // whitespace).
+    let arguments = JsonConstraint::tool_parameters(
+        &parse(
+            r#"{"type":"object","properties":{
+    "city":{"type":"string"}},"required":["city"],"additionalProperties":false}"#,
+        ),
+        true,
+        ToolFormat::Qwen,
+    )
+    .unwrap()
+    .unwrap();
+    let tools = JsonConstraint::with_tools(
+        None,
+        vec![("book_visit".into(), arguments)],
+        true,
+        false,
+        ToolFormat::Qwen,
+    )
+    .unwrap()
+    .unwrap();
+    let tag = tools.forced_prefix(&advance_all(&tools, "<"), 128, None, 0).unwrap();
+    assert!(tag.starts_with(b"tool_call>\n<function=book_visit>\n"), "{:?}", tag.escape_ascii());
+
+    // The trie split takes the longest admitted tokens.
+    let pieces: [&[u8]; 9] =
+        [b"", b"c", b"chedule", b"\"", b",", b"\",\"", b"urgent", b":", b"\":"];
+    let trie = vocabulary(&pieces, 0);
+    let state = advance_all(&grammar, "{\"act\":\"s");
+    let literal = grammar.forced_prefix(&state, 128, Some(&compact), b's').unwrap();
+    assert_eq!(trie.tokenize_forced_prefix(&grammar, &state, &literal, 8).unwrap(), [2, 5, 6, 8]);
+    // It stops at `max_tokens`.
+    assert_eq!(trie.tokenize_forced_prefix(&grammar, &state, &literal, 2).unwrap(), [2, 5]);
+
+    // Among equally long splits the lower token IDs win (`customer` +
+    // `_record` over the late merge `customer_r` + `ecord`), and no token
+    // crosses a JSON quote and letter boundary (`"customer`).
+    let bpe_grammar = compile(
+        r#"{"type":"object","properties":{
+    "customer_record":{"type":"boolean"}},
+    "required":["customer_record"],"additionalProperties":false}"#,
+        true,
+    );
+    let bpe_pieces: [&[u8]; 8] =
+        [b"", b"customer", b"_record", b"\":", b"\"", b"ecord", b"customer_r", b"\"customer"];
+    let bpe_vocabulary = vocabulary(&bpe_pieces, 0);
+    let bpe_state = advance_all(&bpe_grammar, "{");
+    let bpe_compact =
+        WhitespaceStyle { has_open: true, has_colon: true, ..WhitespaceStyle::default() };
+    let bpe_literal = bpe_grammar.forced_prefix(&bpe_state, 128, Some(&bpe_compact), b'{').unwrap();
+    assert_eq!(bpe_literal, b"\"customer_record\":");
+    assert_eq!(
+        bpe_vocabulary.tokenize_forced_prefix(&bpe_grammar, &bpe_state, &bpe_literal, 8).unwrap(),
+        [4, 1, 2, 3]
+    );
 }

@@ -2492,7 +2492,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             Arc::new(|line: &str| logging::warn("cache", line)),
         );
         let mut resources = runner.create_cache_resources_for_sessions(&ledger, ram, count)?;
-        let identity = resources.adapter.compatibility_identity();
+        let identity =
+            crate::device_identity::on_this_device(resources.adapter.compatibility_identity());
         let index = PrefixIndex::new(&ledger)?;
         let mut retention = RetentionPolicy::new(
             &ledger,
@@ -3108,6 +3109,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             run_copies,
             None,
             0,
+            true,
         )
     }
 
@@ -3124,6 +3126,12 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// thread that runs it, not only on the caller's. That wait skips
     /// `waited_checkpoint`, a write the caller already waited for as long as
     /// it is worth; 0 skips none (Gufo #1480).
+    ///
+    /// Without `capture` the lease is read-only (`cache_capture: false`,
+    /// Gufo #1773): it restores as any other but captures nothing, and it
+    /// does not continue another session's idle live frontier in place,
+    /// which it would discard on release, unless it takes that frontier's
+    /// slot cold anyway or its reservation was credited with it.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire_claiming(
         &self,
@@ -3137,6 +3145,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         mut run_copies: Option<RestoreRunner<'_>>,
         state: Option<StateClaim<'_>>,
         waited_checkpoint: u64,
+        capture: bool,
     ) -> Result<Option<ComponentLease<R>>> {
         let is_cancelled = || cancelled.is_some_and(|check| check());
         if is_cancelled() {
@@ -3160,6 +3169,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 run_copies.as_mut(),
                 waited_checkpoint,
                 pinned_slot,
+                capture,
             )?
         else {
             return Ok(None);
@@ -3214,6 +3224,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             active: true,
             preserve_source: false,
             persist,
+            capture,
             generated_frontier: false,
             source: CheckpointId::default(),
             edit_boundaries: Vec::with_capacity(RetentionPolicy::RECORD_LIMIT),
@@ -3273,6 +3284,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         mut run_copies: Option<&mut RestoreRunner<'_>>,
         waited_checkpoint: u64,
         pinned_slot: Option<&mut Option<SlotPin>>,
+        capture: bool,
     ) -> Result<
         Option<(
             PrefixLookup,
@@ -3333,7 +3345,12 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                         .and_then(|s| s.live)
                         .filter(|location| location.slot.0 as usize - 1 == slot);
                 }
-            } else if let Some(location) = found.selected.as_ref().and_then(|s| s.live) {
+            } else if let Some(location) =
+                found.selected.as_ref().and_then(|s| s.live).filter(|_| capture)
+            {
+                // A read-only lease keeps no frontier when it ends, so
+                // continuing an idle one in place would discard that
+                // session's live state.
                 let index = location.slot.0 as usize - 1;
                 if !st.entries[index].busy && !st.entries[index].reserved {
                     selected = Some(index);
@@ -3426,6 +3443,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     if let Some((i, _)) = ready {
                         selected = Some(i);
                     }
+                }
+                // A read-only lease that takes the frontier it matches cold
+                // would discard it anyway: continue it in place instead of
+                // recomputing.
+                if !capture
+                    && let Some(location) = found.selected.as_ref().and_then(|s| s.live)
+                    && selected == Some(location.slot.0 as usize - 1)
+                {
+                    live = Some(location);
                 }
             }
             let Some(index) = selected else {
@@ -4098,8 +4124,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// beyond it is reserved, and neither reclaim nor another request takes
     /// that slot before this request's acquire does. Other sessions' state
     /// is reclaimed when short ([`reclaim_state`](Self::reclaim_state)).
-    /// `None` when the bytes do not fit now. Call where no model work is in
-    /// flight.
+    /// A read-only request (`capture` false, Gufo #1773) keeps that frontier
+    /// pinned while it first tries to fit beside it, reclaiming only state
+    /// no disk write reads, and is credited with it otherwise. `None` when
+    /// the bytes do not fit now. Call where no model work is in flight.
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve_state(
         &self,
         bytes: usize,
@@ -4108,6 +4137,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         write_wait: Duration,
         reuse: bool,
         stable: usize,
+        capture: bool,
     ) -> Option<ReservedState> {
         let reservation = StateReservation::new(bytes);
         if reservation.ok() {
@@ -4163,6 +4193,55 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 }
             }
         }
+        // A read-only request keeps no frontier when it ends, so continuing
+        // the pinned one in place would consume another session's live
+        // state. While the pin protects it, fit the whole claim beside it
+        // when state no disk write reads covers it: busy sessions' tails and
+        // idle sessions' state. That reclaim is lossless, so it never waits
+        // for or drops a write; otherwise continue the frontier as a
+        // capturing request would. A race after this estimate (a session
+        // committing, another reservation) can still leave the reclaim short
+        // after it freed idle frontiers.
+        if !capture && pinned_slot.is_some() {
+            let mut beside = StateReservation::new(bytes);
+            if !beside.ok() {
+                let ready: usize = {
+                    let mut state = lock(&shared.state);
+                    state
+                        .entries
+                        .iter_mut()
+                        .zip(&shared.accounts)
+                        .filter_map(|(entry, account)| {
+                            let account = account.as_ref()?;
+                            if entry.reserved || entry.observed_writes().since.is_some() {
+                                return None;
+                            }
+                            Some(if entry.busy {
+                                account.tail_bytes()
+                            } else {
+                                account.charged_bytes()
+                            })
+                        })
+                        .sum()
+                };
+                if StateLedger::process().chargeable_bytes().saturating_add(ready) >= bytes
+                    && self.reclaim_state(
+                        bytes,
+                        prompt,
+                        context,
+                        write_wait,
+                        reuse,
+                        lookup_stable,
+                        true,
+                    )
+                {
+                    beside = StateReservation::new(bytes);
+                }
+            }
+            if beside.ok() {
+                return Some(ReservedState { reservation: beside, pinned_slot: None });
+            }
+        }
         let needed = bytes.saturating_sub(continued);
         if needed == 0 {
             return Some(ReservedState { reservation: StateReservation::new(0), pinned_slot });
@@ -4176,7 +4255,15 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 .chargeable_bytes()
                 .saturating_add(self.reclaimable_state_bytes())
                 < needed
-                || !self.reclaim_state(needed, prompt, context, write_wait, reuse, lookup_stable)
+                || !self.reclaim_state(
+                    needed,
+                    prompt,
+                    context,
+                    write_wait,
+                    reuse,
+                    lookup_stable,
+                    false,
+                )
             {
                 return None;
             }
@@ -4201,7 +4288,10 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// stays while the write is younger than `write_wait`: dropping it would
     /// fail the write. Admission waits for such writes
     /// ([`Self::STATE_WRITE_WAIT`]); a running request's decode does not
-    /// wait.
+    /// wait. `lossless` skips such frontiers whatever their age, so no write
+    /// is waited for or dropped (a read-only request fitting beside a
+    /// frontier, Gufo #1773).
+    #[allow(clippy::too_many_arguments)]
     pub fn reclaim_state(
         &self,
         bytes: usize,
@@ -4210,6 +4300,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         write_wait: Duration,
         reuse: bool,
         stable: usize,
+        lossless: bool,
     ) -> bool {
         let ledger = StateLedger::process();
         if !self.shared_state() || ledger.chargeable_bytes() >= bytes {
@@ -4328,7 +4419,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         order.sort_by_key(|&(_, writing, rank)| (writing.is_some(), rank));
         let now = Instant::now();
         for (i, writing, _) in order {
-            if writing.is_some_and(|since| now.duration_since(since) < write_wait) {
+            if writing.is_some_and(|since| lossless || now.duration_since(since) < write_wait) {
                 done.deferred += 1;
                 continue;
             }
@@ -4341,7 +4432,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 if st.entries[i].busy || st.entries[i].reserved {
                     continue;
                 }
-                if writing.is_some() && st.entries[i].observed_writes().since.is_some() {
+                let still_writing = st.entries[i].observed_writes().since.is_some();
+                if lossless && still_writing {
+                    continue;
+                }
+                if writing.is_some() && still_writing {
                     done.dropped_writes += 1;
                 }
                 let entry = &mut st.entries[i];
@@ -4486,6 +4581,7 @@ impl<R: TextModelRunner> FrontierTask<R> {
             active: false,
             preserve_source: false,
             persist: self.persist,
+            capture: true,
             generated_frontier: true,
             source: self.source,
             edit_boundaries: Vec::new(),
@@ -4543,6 +4639,9 @@ pub struct ComponentLease<R: TextModelRunner> {
     preserve_source: bool,
     /// False keeps every checkpoint this lease captures in RAM only.
     persist: bool,
+    /// False skips all RAM, disk and live-frontier retention for this lease
+    /// (`cache_capture: false`, Gufo #1773).
+    capture: bool,
     /// Captures the executed frontier (prompt and generated tokens) after
     /// its commit, as a generated checkpoint.
     generated_frontier: bool,
@@ -4682,6 +4781,12 @@ impl<R: TextModelRunner> ComponentLease<R> {
 
     pub fn restore_ms(&self) -> f64 {
         self.restore_time
+    }
+
+    /// Whether this lease keeps what it captures; false for a read-only
+    /// request (`cache_capture: false`).
+    pub fn capturing(&self) -> bool {
+        self.capture
     }
 
     pub fn restored_from_disk(&self) -> bool {
@@ -5215,12 +5320,14 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // while the restore reads, along with the backing of restores not
         // captured yet.
         self.settle_capture(); // An earlier candidate that failed.
-        self.pending_capture = payload_bytes(durable.manifest());
-        let pending =
-            shared.pending_capture_bytes.fetch_add(self.pending_capture, Ordering::AcqRel)
-                + self.pending_capture;
-        if let Some(prepare) = &shared.resources.prepare_capture {
-            prepare(pending);
+        if self.capture {
+            self.pending_capture = payload_bytes(durable.manifest());
+            let pending =
+                shared.pending_capture_bytes.fetch_add(self.pending_capture, Ordering::AcqRel)
+                    + self.pending_capture;
+            if let Some(prepare) = &shared.resources.prepare_capture {
+                prepare(pending);
+            }
         }
         let failure_state = shared.state.clone();
         let mut dependency_failed = |private_file: bool, file: DiskFileId| {
@@ -5233,7 +5340,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let slot =
             self.slot.as_mut().ok_or(gufo_cache::Error::Logic("inactive component lease"))?;
         let estimate = restore_estimate(payload_bytes(durable.manifest()), true);
-        let await_capture = shared.resources.await_capture.clone();
+        // A read-only lease captures nothing: no backing to wait for.
+        let await_capture = shared.resources.await_capture.clone().filter(|_| self.capture);
         let mut beside = run_copies.as_mut().map(|run| {
             move |copies: &mut (dyn FnMut() -> CacheResult<()> + Send)| {
                 // Beside decoders the restore can outrun the backing its
@@ -5313,6 +5421,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         purpose: SnapshotPurpose,
         tokens: &[Token],
     ) -> bool {
+        if !self.capture {
+            return false;
+        }
         let shared = &self.shared;
         let disk = shared.queue.is_some();
         // Grids stay in RAM, except the one this lease persists.
@@ -6401,6 +6512,10 @@ impl<R: TextModelRunner> ComponentLease<R> {
         snapshot: Option<Arc<ComponentSnapshot>>,
         live_tokens: Vec<Token>,
     ) -> Result<usize> {
+        if !self.capture {
+            self.invalidate();
+            return Ok(0);
+        }
         let bytes = match snapshot {
             Some(snapshot) => self.publish_snapshot(tokens, snapshot, true),
             None => 0,
@@ -6646,8 +6761,8 @@ impl<R: TextModelRunner> ComponentLease<R> {
     /// Optional checkpoints planned for this prompt's prefill.
     pub fn planned_captures(&self, stable: usize) -> Vec<usize> {
         let shared = &self.shared;
-        // Off with no disk cache keeps no checkpoint.
-        if !shared.ram_enabled && shared.queue.is_none() {
+        // Off with no disk cache, or a read-only lease, keeps no checkpoint.
+        if !self.capture || (!shared.ram_enabled && shared.queue.is_none()) {
             return Vec::new();
         }
         let adapter = shared.adapter();
@@ -6692,7 +6807,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // the grid even when that question is up to an eighth of the prompt
         // long.
         self.disk_grid = 0;
-        if !self.persist || self.shared.queue.is_none() {
+        if !self.capture || !self.persist || self.shared.queue.is_none() {
             return;
         }
         let step = self.shared.disk_step;

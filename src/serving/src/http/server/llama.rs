@@ -29,6 +29,7 @@ pub(super) fn llama_completion(
             };
         let cache_prompt = try_response!(read_cache_prompt(&body));
         let cache_persist = try_response!(read_cache_persist(&body));
+        let cache_capture = try_response!(read_cache_capture(&body));
         let result = backend.complete(
             prompt,
             max_tokens,
@@ -39,6 +40,7 @@ pub(super) fn llama_completion(
             &stop_sequences,
             cache_prompt,
             cache_persist,
+            cache_capture,
         )?;
         let limited = result.finish_reason == FinishReason::Length;
         let matched = result.finish_reason == FinishReason::StopSequence;

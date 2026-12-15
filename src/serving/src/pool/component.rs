@@ -337,9 +337,10 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                 }
             }
         }
-        // A runner without prefix reuse captures nothing: an earlier snapshot
-        // target would only end the first prefill pass there.
-        if !request.capabilities.prefix_reuse {
+        // A runner without prefix reuse, or a read-only request, captures
+        // nothing: an earlier snapshot target would only end the first
+        // prefill pass there.
+        if !request.capabilities.prefix_reuse || !lease.capturing() {
             count = request.prompt.len();
         }
         request.snapshot_tokens = request.prompt[..count].to_vec();
@@ -501,6 +502,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
     pub(super) fn share_checkpoint(&mut self, common_tokens: usize) -> usize {
         if self.decode_ready
             || self.stopped
+            || !self.capturing()
             || !self.capabilities.incremental_prefill
             || !self.capabilities.prefix_reuse
         {
@@ -565,8 +567,17 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         position
     }
 
+    /// Whether the lease keeps what this request captures; false for a
+    /// read-only request (`cache_capture: false`, Gufo #1773).
+    fn capturing(&self) -> bool {
+        self.lease.as_ref().is_none_or(ComponentLease::capturing)
+    }
+
     /// `CapturePromptSnapshot(wait)`.
     pub(super) fn capture_prompt_snapshot(&mut self, wait: bool) {
+        if !self.capturing() {
+            return;
+        }
         if matches!(self.capture, Some(Capture::Boundary(_))) {
             if !wait && self.capture.as_ref().is_some_and(Capture::pending) {
                 return;
@@ -1430,6 +1441,9 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             self.invalidate();
             return Ok(CommitMetrics::default());
         }
+        if !self.capturing() {
+            return Ok(self.read_only_metrics());
+        }
         let mut checkpoint = self.prompt.clone();
         checkpoint.extend_from_slice(&self.generated);
         let position = self.runner.checkpoint_position(self.lease()?.state()?)?;
@@ -1467,6 +1481,9 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         if !self.capabilities.prefix_reuse {
             self.invalidate();
             return CommitMetrics::default();
+        }
+        if !self.capturing() {
+            return self.read_only_metrics();
         }
         let kept = (|| -> Result<Vec<Token>> {
             let mut checkpoint = Vec::new();
@@ -1510,6 +1527,18 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             return CommitMetrics::default();
         };
         self.finish(checkpoint).unwrap_or_default()
+    }
+
+    /// A read-only request keeps nothing, but still reports what it reused
+    /// (Gufo #1773); its state is discarded.
+    fn read_only_metrics(&mut self) -> CommitMetrics {
+        let metrics = CommitMetrics {
+            component_cache: self.component_cache_metrics(),
+            ngram_rows: self.ngram_rows(),
+            ..CommitMetrics::default()
+        };
+        self.invalidate();
+        metrics
     }
 
     /// Discards the request's state.

@@ -109,7 +109,9 @@ fn complete(
     max_tokens: usize,
     sampling: &SamplingConfig,
 ) -> GenerationResult {
-    backend.complete(prompt, max_tokens, sampling, None, None, "quality", &[], true, true).unwrap()
+    backend
+        .complete(prompt, max_tokens, sampling, None, None, "quality", &[], true, true, true)
+        .unwrap()
 }
 
 fn chat(
@@ -396,7 +398,18 @@ fn serve_autoregressive() -> Served {
     let cancel: CancellationCheck =
         Arc::new(move || counter.fetch_add(1, Ordering::SeqCst) + 1 > 2);
     let cancelled = backend
-        .complete(CANCEL_PROMPT, 4, &greedy(), Some(&cancel), None, "quality", &[], true, true)
+        .complete(
+            CANCEL_PROMPT,
+            4,
+            &greedy(),
+            Some(&cancel),
+            None,
+            "quality",
+            &[],
+            true,
+            true,
+            true,
+        )
         .unwrap();
     assert!(cancelled.cancelled, "cancellation status");
     assert!(cancelled.completion_tokens <= 1, "cancellation token bound");

@@ -73,6 +73,7 @@ pub(super) fn openai_completions(
             };
         let cache_prompt = try_response!(read_cache_prompt(&body));
         let cache_persist = try_response!(read_cache_persist(&body));
+        let cache_capture = try_response!(read_cache_capture(&body));
         let Some(Value::String(prompt)) = body.find("prompt") else {
             return Ok(invalid_compatibility_request("'prompt' must be a single string"));
         };
@@ -98,6 +99,7 @@ pub(super) fn openai_completions(
             return_progress,
             cache_prompt,
             cache_persist,
+            cache_capture,
         )?;
         let id = random_id("cmpl-", 12);
         let created = unix_time();

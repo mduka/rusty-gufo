@@ -716,6 +716,8 @@ fn resume_reuse_and_mismatch() {
         ("cached.bin", noise(3, 5000)),
         ("damaged.bin", noise(4, 6000)),
         ("bad.bin", noise(5, 7000)),
+        ("staged.bin", noise(6, (2 * CHUNK + 77) as usize)),
+        ("linked.bin", noise(7, 4000)),
     ]
     .into_iter()
     .map(|(path, data)| (path.to_owned(), data))
@@ -735,6 +737,8 @@ fn resume_reuse_and_mismatch() {
             model("cached-model", "cached.bin"),
             model("damaged-model", "damaged.bin"),
             model("bad-model", "bad.bin"),
+            model("staged-model", "staged.bin"),
+            model("linked-model", "linked.bin"),
         ],
         &files,
     );
@@ -814,6 +818,56 @@ fn resume_reuse_and_mismatch() {
             .count(),
         1
     );
+
+    // A reuse that cannot be staged keeps the partial download and its
+    // progress, which then resume (Gufo #1883): a directory stands where the
+    // staged copy would go.
+    let staged = &files["staged.bin"];
+    std::fs::write(cache.join(sha256(staged)), staged).unwrap();
+    let mut part = vec![0; staged.len()];
+    part[..CHUNK as usize].copy_from_slice(&staged[..CHUNK as usize]);
+    std::fs::write(downloads.join(format!("{}.part", sha256(staged))), part).unwrap();
+    std::fs::write(
+        downloads.join(format!("{}.progress", sha256(staged))),
+        json!({"size": staged.len(), "chunk": CHUNK, "done": [0]}).to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(downloads.join(format!("{}.reuse", sha256(staged))).join("held"))
+        .unwrap();
+    hub.clear();
+    let kept = ok(&context, &["install", "staged-model"]);
+    assert!(kept.err.contains("Resuming staged.bin\n"), "{}", kept.err);
+    assert!(!kept.err.contains("Reusing"), "{}", kept.err);
+    assert_eq!(std::fs::read(store.join("staged-model/staged.bin")).unwrap(), *staged);
+    let ranges: Vec<Option<String>> = hub
+        .requests()
+        .iter()
+        .filter(|r| r.path.starts_with("/cdn/"))
+        .map(|r| r.range.clone())
+        .collect();
+    assert!(!ranges.contains(&Some(format!("bytes=0-{}", CHUNK - 1))), "{ranges:?}");
+
+    // A Hugging Face cache whose blob is a relative symlink into a shared
+    // store, as deduplicating tools leave it, is reused through its target
+    // (Gufo #1908).
+    let linked = &files["linked.bin"];
+    let linked_sha = sha256(linked);
+    let shared = root.path().join("hf/hub/blobs").join(&linked_sha[..2]).join(&linked_sha);
+    std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
+    std::fs::write(&shared, linked).unwrap();
+    let link = cache.join(&linked_sha);
+    std::os::unix::fs::symlink(
+        std::path::Path::new("../../blobs").join(&linked_sha[..2]).join(&linked_sha),
+        &link,
+    )
+    .unwrap();
+    hub.clear();
+    let reused = ok(&context, &["install", "linked-model"]);
+    assert!(reused.err.starts_with("Reusing 1 files"), "{}", reused.err);
+    assert!(hub.requests().is_empty(), "{:?}", hub.requests());
+    assert_eq!(std::fs::read(store.join("linked-model/linked.bin")).unwrap(), *linked);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(&shared).unwrap(), *linked);
 
     // A file that never matches its pin fails after one fresh download.
     hub.clear();

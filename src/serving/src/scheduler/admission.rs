@@ -60,7 +60,8 @@ impl<R: TextModelRunner> Worker<R> {
             else {
                 continue;
             };
-            if resident.shared.is_terminal() {
+            // A read-only resident shares no checkpoint.
+            if resident.shared.is_terminal() || !resident.cache_capture {
                 continue;
             }
             let shared =
@@ -424,16 +425,9 @@ impl<R: TextModelRunner> Worker<R> {
                 work.decode_due = true;
                 decoding.push_back(work);
             } else {
-                // The last-served prefill just moved to the back of its
-                // round. Give an arrival its first turn before repeating that
-                // work, while keeping the order of peers already waiting.
-                let at = match prefilling.back() {
-                    Some(last) if last.shared.id == self.last_prefill_request_id => {
-                        prefilling.len() - 1
-                    }
-                    _ => prefilling.len(),
-                };
-                prefilling.insert(at, work);
+                // The policy picks the order; it ages from here.
+                work.prefill_mark = self.prefilled_tokens;
+                prefilling.push_back(work);
             }
         }
     }
@@ -489,6 +483,7 @@ impl<R: TextModelRunner> Worker<R> {
                 context: work.prompt_context.take(),
                 reuse_prompt: work.cache_prompt,
                 persist: work.cache_persist,
+                capture: work.cache_capture,
                 cache_prefix_tokens: work.cache_prefix_tokens,
                 stop_at_eos: work.stop_at_eos,
                 // What the session does not claim returns to the budget.

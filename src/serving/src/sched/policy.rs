@@ -20,6 +20,13 @@ pub const PREFILL_UNIT_TOKENS: usize = 512;
 /// as deep.
 pub const TARGET_DECODER_WAIT_MS: f64 = 250.0;
 
+/// Prompts prefill shortest remaining first, which minimises the mean time
+/// to first token. A prompt that has waited while others prefilled this many
+/// times its own remaining tokens goes before every shorter one, so a stream
+/// of shorter prompts delays it by at most that much work
+/// (`kPrefillAging`).
+pub const PREFILL_AGING: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PolicyOptions {
     /// The runner's profile; every field must be at least one.
@@ -47,6 +54,10 @@ pub struct PrefillingRequest {
     /// Tokens already in its context: the depth its next pass attends
     /// over.
     pub position: usize,
+    /// Prompt tokens other requests prefilled since it was admitted.
+    pub waited_tokens: usize,
+    /// Arrival order: a lower value arrived first and wins ties.
+    pub arrival: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -90,8 +101,8 @@ impl Default for WorkQueues<'_> {
 /// Prefill one request of `prefilling`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillWork {
-    /// Index of that request in [`WorkQueues::prefilling`]; the front unless
-    /// a pass beside decoders lets a peer that one pass finishes go first.
+    /// Index of that request in [`WorkQueues::prefilling`]
+    /// ([`Policy::next_prefill`]).
     pub request: usize,
     /// Decoders are runnable and wait for this unit.
     pub beside_decoders: bool,
@@ -167,13 +178,15 @@ impl Policy {
         if queues.prefilling.is_empty() && queues.decoding.is_empty() {
             return None;
         }
+        let next =
+            if queues.prefilling.is_empty() { 0 } else { self.next_prefill(queues.prefilling) };
         let due = queues.decoding.iter().filter(|r| r.due).count();
         // Give simultaneous new requests one bounded chunk to form their
         // first batch. Once decoding starts, every due decoder runs before
         // more prefill.
         let assemble_initial_batch = queues.forming_batch
             && queues.after_decode
-            && queues.prefilling.first().is_some_and(|r| self.short(r))
+            && queues.prefilling.get(next).is_some_and(|r| self.short(r))
             && !queues.decoding.iter().any(|r| r.started);
         if !queues.prefilling.is_empty()
             && !queues.decoding.is_empty()
@@ -182,27 +195,18 @@ impl Policy {
             // A runner that cannot stop a prompt mid-way runs all of it.
             if !self.options.incremental_prefill {
                 return Some(Work::Prefill(PrefillWork {
+                    request: next,
                     beside_decoders: true,
                     ..PrefillWork::default()
                 }));
             }
             // The runner keeps its efficient pass width and splits the pass
-            // by layers, so decoders wait for one group, not one pass. Full
-            // passes would make a prompt that one pass finishes wait a whole
-            // pass of each longer peer per turn; it goes first, in queue
-            // order, and a longer prompt waits at most one pass per such
-            // peer.
-            let profile = self.options.profile;
-            let request = queues
-                .prefilling
-                .iter()
-                .position(|r| r.remaining_tokens <= profile.pass_tokens)
-                .unwrap_or(0);
+            // by layers, so decoders wait for one group, not one pass.
             return Some(Work::Prefill(PrefillWork {
-                request,
+                request: next,
                 beside_decoders: true,
-                max_tokens: Some(profile.pass_tokens),
-                layer_groups: self.layer_groups(rate, &queues.prefilling[request]),
+                max_tokens: Some(self.options.profile.pass_tokens),
+                layer_groups: self.layer_groups(rate, &queues.prefilling[next]),
                 ..PrefillWork::default()
             }));
         }
@@ -219,8 +223,8 @@ impl Policy {
         // a free session could admit an arrival, which then waits for one
         // such pass, not a wider one the runner takes when nobody can join
         // (Gufo #470). Otherwise it retains the runner's own widest pass.
-        let peer_waiting =
-            queues.capturing || queues.prefilling[1..].iter().any(|peer| self.short(peer));
+        let peer_waiting = queues.capturing
+            || queues.prefilling.iter().enumerate().any(|(peer, r)| peer != next && self.short(r));
         let incremental = self.options.incremental_prefill;
         let max_tokens = if incremental && peer_waiting {
             Some(self.options.unit_tokens)
@@ -229,7 +233,39 @@ impl Policy {
         } else {
             None
         };
-        Some(Work::Prefill(PrefillWork { peer_waiting, max_tokens, ..PrefillWork::default() }))
+        Some(Work::Prefill(PrefillWork {
+            request: next,
+            peer_waiting,
+            max_tokens,
+            ..PrefillWork::default()
+        }))
+    }
+
+    /// The prompt that prefills next, as an index into `prefilling` (not
+    /// empty): one a unit finishes, the shortest first; then any aged one
+    /// ([`PREFILL_AGING`]), the earliest arrival first; then the shortest
+    /// remaining prompt. Ties go to the earlier arrival. Only the order of
+    /// units changes with it, never how a unit is sized (`NextPrefill`).
+    pub fn next_prefill(&self, prefilling: &[PrefillingRequest]) -> usize {
+        // A prompt one unit finishes costs its peers at most that unit and
+        // goes first even ahead of an aged one, which would otherwise take
+        // every unit in unit-sized passes while short peers wait. Sessions
+        // bound how many such prompts can overtake.
+        let rank = |request: &PrefillingRequest| {
+            if self.short(request) {
+                (0, request.remaining_tokens, request.arrival)
+            } else if request.waited_tokens >= PREFILL_AGING * request.remaining_tokens {
+                (1, 0, request.arrival)
+            } else {
+                (2, request.remaining_tokens, request.arrival)
+            }
+        };
+        // The first of equal ranks, as `std::ranges::min_element`.
+        prefilling
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, request)| rank(request))
+            .map_or(0, |(index, _)| index)
     }
 
     /// One decode step of the round between two layer groups of a pass, from
@@ -327,7 +363,19 @@ mod tests {
     fn prefilling(remaining: &[usize]) -> Vec<PrefillingRequest> {
         remaining
             .iter()
-            .map(|&remaining_tokens| PrefillingRequest { remaining_tokens, position: 0 })
+            .map(|&remaining_tokens| PrefillingRequest { remaining_tokens, ..Default::default() })
+            .collect()
+    }
+
+    /// Requests with their arrival order.
+    fn arriving(requests: &[(usize, u64)]) -> Vec<PrefillingRequest> {
+        requests
+            .iter()
+            .map(|&(remaining_tokens, arrival)| PrefillingRequest {
+                remaining_tokens,
+                arrival,
+                ..Default::default()
+            })
             .collect()
     }
 
@@ -404,10 +452,13 @@ mod tests {
         // Every session taken: nobody can join, so the runner's widest pass.
         let work = prefill(next(&policy, with_prefilling(WorkQueues::default(), &queue)));
         assert_eq!(work.max_tokens, None);
-        // A waiting short peer still bounds it to one unit.
-        let short_peer = prefilling(&[12000, 25]);
-        let work = prefill(next(&policy, open(&short_peer)));
-        assert!(work.peer_waiting && work.max_tokens == Some(PREFILL_UNIT_TOKENS));
+        // A short prompt goes first; another one waiting bounds it to one
+        // unit.
+        let short_peers = prefilling(&[12000, 25, 30]);
+        let work = prefill(next(&policy, open(&short_peers)));
+        assert!(
+            work.request == 1 && work.peer_waiting && work.max_tokens == Some(PREFILL_UNIT_TOKENS)
+        );
         // A runner that prefills whole prompts is not bounded.
         let whole = Policy::new(PolicyOptions {
             profile: TextSchedulingProfile { pass_tokens: 4096, ..UNIT },
@@ -420,11 +471,19 @@ mod tests {
     #[test]
     fn waiting_peers_bound_prefill() {
         let policy = incremental();
-        // A short prompt behind a long one bounds the long one's unit.
+        // A short prompt goes before a long one, which does not bound its
+        // unit.
         let short_peer = prefilling(&[9000, 512]);
         let work =
             prefill(next(&policy, WorkQueues { prefilling: &short_peer, ..WorkQueues::default() }));
-        assert!(work.peer_waiting && work.max_tokens == Some(512));
+        assert!(work.request == 1 && !work.peer_waiting && work.max_tokens.is_none());
+        // A second short prompt waiting for it does.
+        let short_peers = prefilling(&[9000, 512, 400]);
+        let work = prefill(next(
+            &policy,
+            WorkQueues { prefilling: &short_peers, ..WorkQueues::default() },
+        ));
+        assert!(work.request == 2 && work.peer_waiting && work.max_tokens == Some(512));
         // A long peer does not; the front request is not its own peer.
         let long_peer = prefilling(&[100, 513]);
         let work =
@@ -522,10 +581,15 @@ mod tests {
             &whole,
             WorkQueues { prefilling: &queue, decoding: &decoding, ..WorkQueues::default() },
         ));
-        assert!(beside.beside_decoders && beside.max_tokens.is_none() && beside.layer_groups == 1);
+        assert!(
+            beside.request == 1
+                && beside.beside_decoders
+                && beside.max_tokens.is_none()
+                && beside.layer_groups == 1
+        );
         let work =
             prefill(next(&whole, WorkQueues { prefilling: &queue, ..WorkQueues::default() }));
-        assert!(work.peer_waiting && work.max_tokens.is_none());
+        assert!(work.request == 1 && work.max_tokens.is_none());
     }
 
     #[test]
@@ -536,10 +600,10 @@ mod tests {
             unit_tokens: 2048,
         })
         .unwrap();
-        let queue = prefilling(&[9000, 2048]);
+        let queue = prefilling(&[9000, 2048, 2000]);
         let work =
             prefill(next(&policy, WorkQueues { prefilling: &queue, ..WorkQueues::default() }));
-        assert_eq!(work.max_tokens, Some(2048));
+        assert!(work.request == 2 && work.max_tokens == Some(2048));
     }
 
     #[test]
@@ -593,8 +657,8 @@ mod tests {
         assert_eq!(groups(tail_queues, &PrefillRate::default()), 2);
         assert_eq!(groups(with_prefilling(queues, &continuation), &PrefillRate::default()), 1);
 
-        // Alone, or beside a waiting short peer, the profile does not apply:
-        // a short peer bounds the long prompt to one unit.
+        // Without decoders the profile does not apply: passes run unsplit,
+        // and a short peer goes first.
         let work = prefill(
             policy.next(&WorkQueues { prefilling: &queue, ..WorkQueues::default() }, &fast),
         );
@@ -603,7 +667,7 @@ mod tests {
         let work = prefill(
             policy.next(&WorkQueues { prefilling: &short_peer, ..WorkQueues::default() }, &fast),
         );
-        assert!(work.max_tokens == Some(512) && work.layer_groups == 1);
+        assert!(work.request == 1 && work.max_tokens.is_none() && work.layer_groups == 1);
     }
 
     /// The policy part of `ShortPassesFollowTheirContext` of
@@ -614,7 +678,8 @@ mod tests {
         let policy = profiled(4096, 4, 2);
         let decoding = started(1);
         let groups = |remaining: usize, position: usize, measured: &PrefillRate| {
-            let queue = [PrefillingRequest { remaining_tokens: remaining, position }];
+            let queue =
+                [PrefillingRequest { remaining_tokens: remaining, position, ..Default::default() }];
             prefill(policy.next(
                 &WorkQueues { prefilling: &queue, decoding: &decoding, ..WorkQueues::default() },
                 measured,
@@ -642,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn one_pass_peers_go_first() {
+    fn shortest_remaining_goes_first() {
         let policy = profiled(4096, 8, 1);
         let decoding = started(1);
         let measured = rate(4096, 2100.0);
@@ -652,27 +717,59 @@ mod tests {
                 &measured,
             ))
         };
-        // A 12K prompt ahead of two that one pass finishes: the first of
-        // those goes, with groups sized for its own 800 tokens (about
-        // 410 ms, two).
-        let burst = prefilling(&[12000, 800, 3000]);
+        // The shortest remaining prompt goes, beside decoders with groups
+        // sized for its own 800 tokens (about 410 ms, two), and without them.
+        let burst = arriving(&[(12000, 1), (3000, 2), (800, 3)]);
         let work = next_with(&burst, &decoding);
         assert!(
-            work.request == 1
+            work.request == 2
                 && work.beside_decoders
                 && work.max_tokens == Some(4096)
                 && work.layer_groups == 2
         );
-        // Exactly one pass still fits; only longer peers keep queue order.
-        assert_eq!(next_with(&prefilling(&[9000, 4097, 4096]), &decoding).request, 2);
-        assert_eq!(next_with(&prefilling(&[9000, 5000]), &decoding).request, 0);
-        // Without decoders, or when no peer fits one pass, the front runs.
-        assert_eq!(next_with(&burst, &[]).request, 0);
-        let work = prefill(next(
-            &incremental(),
-            WorkQueues { prefilling: &burst, decoding: &decoding, ..WorkQueues::default() },
-        ));
-        assert_eq!(work.request, 0);
+        assert_eq!(next_with(&burst, &[]).request, 2);
+        assert_eq!(policy.next_prefill(&burst), 2);
+        // Longer than a pass, too: equal prompts go in arrival order,
+        // whatever their queue order, so the first finishes first.
+        let equal = arriving(&[(9000, 5), (9000, 4), (9001, 3)]);
+        assert_eq!(policy.next_prefill(&equal), 1);
+        assert_eq!(next_with(&equal, &decoding).request, 1);
+    }
+
+    #[test]
+    fn waiting_prompts_age() {
+        let policy = profiled(4096, 8, 1);
+        // A long prompt goes before a shorter one once others prefilled
+        // twice its remaining tokens while it waited.
+        let mut queue = vec![
+            PrefillingRequest {
+                remaining_tokens: 9000,
+                waited_tokens: 17999,
+                arrival: 1,
+                ..Default::default()
+            },
+            PrefillingRequest { remaining_tokens: 3000, arrival: 2, ..Default::default() },
+        ];
+        assert_eq!(policy.next_prefill(&queue), 1);
+        queue[0].waited_tokens = 18000;
+        assert_eq!(policy.next_prefill(&queue), 0);
+        // Aged, it keeps its turn as it progresses and runs whole passes.
+        queue[0].remaining_tokens = 4904;
+        let work =
+            prefill(next(&policy, WorkQueues { prefilling: &queue, ..WorkQueues::default() }));
+        assert!(work.request == 0 && !work.peer_waiting && work.max_tokens.is_none());
+        // A prompt one unit finishes still goes first, and two aged prompts
+        // go in arrival order, not by length.
+        queue.push(PrefillingRequest { remaining_tokens: 300, arrival: 3, ..Default::default() });
+        assert_eq!(policy.next_prefill(&queue), 2);
+        queue.pop();
+        queue.push(PrefillingRequest {
+            remaining_tokens: 600,
+            waited_tokens: 1200,
+            arrival: 0,
+            ..Default::default()
+        });
+        assert_eq!(policy.next_prefill(&queue), 2);
     }
 
     #[test]

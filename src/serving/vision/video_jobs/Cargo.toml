@@ -1,7 +1,7 @@
 [package]
 name = "gufo-video-jobs"
 version = "0.1.0"
-description = "The MiniMax H3 video job service of gufo serve video (Gufo 0.41.0's src/serving/vision/video_jobs without its C interface): queue, worker, job directories and recovery"
+description = "The MiniMax H3 video job service of gufo serve video (Gufo 0.42.0's src/serving/vision/video_jobs without its C interface): queue, worker, job directories and recovery"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

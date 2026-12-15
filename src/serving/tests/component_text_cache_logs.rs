@@ -702,6 +702,7 @@ fn in_place_write_wait(next: Next, cost: CostEstimate) -> WaitResult {
                         Some(&mut run_copies),
                         None,
                         waited,
+                        true,
                     )
                     .expect("acquire")
             };

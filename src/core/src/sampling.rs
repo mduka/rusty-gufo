@@ -6,14 +6,18 @@
 //! token sequences. A JSON grammar (`constraint`) masks the logits before
 //! every filter.
 
+mod grammar_style;
 mod logit_row;
 
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, OnceLock};
 
-use crate::json_constraint::{State as ConstraintState, TokenBitmask, TokenConstraint};
+use crate::json_constraint::{
+    State as ConstraintState, TokenBitmask, TokenConstraint, WhitespaceStyle,
+};
 use crate::text::{Error, Result};
 
+use grammar_style::GrammarStyle;
 use logit_row::LogitRow;
 
 #[derive(Debug, Clone)]
@@ -1054,6 +1058,8 @@ pub struct SamplerState {
     constraint_state: ConstraintState,
     constraint_start: ConstraintState,
     constraint_mask: MaskCache,
+    /// The JSON formatting of the accepted output, for grammar drafts.
+    grammar_style: GrammarStyle,
     history: Vec<TokenId>,
     penalty_counts: Vec<TokenPenalty>,
     rng_state: u64,
@@ -1069,6 +1075,7 @@ impl Default for SamplerState {
             constraint_state: ConstraintState::new(),
             constraint_start: ConstraintState::new(),
             constraint_mask: MaskCache::default(),
+            grammar_style: GrammarStyle::default(),
             history: Vec::new(),
             penalty_counts: Vec::new(),
             rng_state: 0,
@@ -1110,6 +1117,7 @@ impl SamplerState {
             constraint_state: ConstraintState::new(),
             constraint_start: ConstraintState::new(),
             constraint_mask: MaskCache::default(),
+            grammar_style: GrammarStyle::default(),
             history: initial_history.to_vec(),
             penalty_counts: Vec::new(),
             rng_state,
@@ -1139,6 +1147,7 @@ impl SamplerState {
         copy.constraint_state.clear();
         copy.constraint_start.clear();
         copy.constraint_mask = MaskCache::default();
+        copy.grammar_style = GrammarStyle::default();
         copy
     }
 
@@ -1192,6 +1201,45 @@ impl SamplerState {
             return None;
         }
         self.config.constraint.as_ref()?.lookup_cached_bitmask(&self.constraint_state)
+    }
+
+    /// Lossless speculative draft tokens the grammar implies
+    /// (`DraftGrammarTokens`): forced literals, enum and boolean suffixes,
+    /// schema keys and tool tags, at most `max_tokens`. Empty without a
+    /// grammar, while a token is forced, in reasoning, or where the grammar
+    /// offers a choice.
+    pub fn draft_grammar_tokens(&self, max_tokens: usize) -> Result<Vec<TokenId>> {
+        let Some(constraint) = &self.config.constraint else {
+            return Ok(Vec::new());
+        };
+        if self.forced_token().is_some() || max_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        let style = self.whitespace_style();
+        let max_bytes = max_tokens.saturating_mul(16).min(256);
+        let forced = constraint.grammar().forced_prefix(
+            &self.constraint_state,
+            max_bytes,
+            Some(&style),
+            self.grammar_style.last_byte,
+        )?;
+        if forced.is_empty() {
+            return Ok(Vec::new());
+        }
+        constraint.vocabulary().tokenize_forced_prefix(
+            constraint.grammar(),
+            &self.constraint_state,
+            &forced,
+            max_tokens,
+        )
+    }
+
+    /// The whitespace grammar drafts bridge with (`CurrentWhitespaceStyle`).
+    /// A sampled request's draws depend on its drafts, so only requests
+    /// without random sampling guess one separator's spacing from the
+    /// other's: seeded output stays as it was.
+    fn whitespace_style(&self) -> WhitespaceStyle {
+        self.grammar_style.whitespace(!self.config.uses_random_sampling())
     }
 
     /// Restarts the budget, counting the reasoning already in the prompt,
@@ -1391,6 +1439,7 @@ impl SamplerState {
     pub fn reset_history(&mut self, tokens: &[TokenId]) {
         self.constraint_state = self.constraint_start.clone();
         self.constraint_mask = MaskCache::default();
+        self.grammar_style = GrammarStyle::default();
         self.pending_sample = None;
         self.start_reasoning();
         self.penalty_counts.clear();
@@ -1407,7 +1456,12 @@ impl SamplerState {
         let mut next = self.constraint_state.clone();
         for &token in tokens {
             if let Some(constraint) = &self.config.constraint {
-                next = constraint.vocabulary().accept(constraint.grammar(), &next, token)?;
+                let grammar = constraint.grammar();
+                let was_reasoning = grammar.in_reasoning(&next);
+                next = constraint.vocabulary().accept(grammar, &next, token)?;
+                if !was_reasoning && !grammar.in_reasoning(&next) {
+                    self.grammar_style.observe(constraint.vocabulary().piece_text(token));
+                }
             }
             if self.reasoning.phase == ReasoningPhase::Off {
                 continue;

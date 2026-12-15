@@ -202,6 +202,16 @@ pub(super) fn read_cache_persist(body: &Value) -> std::result::Result<bool, Http
     }
 }
 
+/// `cache_capture`: a boolean, default (and null) true.
+#[allow(clippy::result_large_err)]
+pub(super) fn read_cache_capture(body: &Value) -> std::result::Result<bool, HttpResponse> {
+    match body.find("cache_capture") {
+        None | Some(Value::Null) => Ok(true),
+        Some(Value::Bool(cache_capture)) => Ok(*cache_capture),
+        Some(_) => Err(invalid_compatibility_request("'cache_capture' must be a boolean")),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 pub(super) fn parse_body(request: &HttpRequest) -> std::result::Result<Value, HttpResponse> {
     json::parse(&request.body)

@@ -21,8 +21,8 @@ pub(super) struct Worker<R: TextModelRunner> {
     pub(super) device_probe_interval: Duration,
     pub(super) idle_interval: Duration,
     pub(super) consecutive_active_prefill_chunks: usize,
-    /// The request whose prefill ran last.
-    pub(super) last_prefill_request_id: u64,
+    /// Prompt tokens prefilled since startup; prompts age by others' share.
+    pub(super) prefilled_tokens: usize,
     /// The cost of recent prefill steps that ran alone.
     pub(super) publication_estimate: PublicationWaitEstimate,
     /// The queues as the policy sees them, reused by every decision.
@@ -565,16 +565,7 @@ impl<R: TextModelRunner> Worker<R> {
                 work.decode_due = true;
                 decoding.push_back(work);
             } else if let Some(prefilling) = prefilling.as_deref_mut() {
-                // A ready capture has already waited through its peer's
-                // turn. Keep older waiters' order, but resume before the
-                // last peer repeats.
-                let at = match prefilling.back() {
-                    Some(last) if last.shared.id == self.last_prefill_request_id => {
-                        prefilling.len() - 1
-                    }
-                    _ => prefilling.len(),
-                };
-                prefilling.insert(at, work);
+                prefilling.push_back(work);
             }
         }
     }
@@ -865,10 +856,19 @@ impl<R: TextModelRunner> Worker<R> {
                 }
             }
             self.prefilling_view.clear();
-            self.prefilling_view.extend(prefilling.iter().map(|work| PrefillingRequest {
-                remaining_tokens: work.prefill_remaining(),
-                position:
-                    work.runner_request.as_ref().map_or(0, |request| request.prefill_position()),
+            let prefilled_tokens = self.prefilled_tokens;
+            self.prefilling_view.extend(prefilling.iter().map(|work| {
+                PrefillingRequest {
+                    remaining_tokens: work.prefill_remaining(),
+                    position: work
+                        .runner_request
+                        .as_ref()
+                        .map_or(0, |request| request.prefill_position()),
+                    waited_tokens: prefilled_tokens
+                        .saturating_sub(work.prefill_mark)
+                        .saturating_sub(work.result.prefill_tokens),
+                    arrival: work.shared.id,
+                }
             }));
             self.decoding_view.clear();
             self.decoding_view.extend(decoding.iter().map(|work| decoding_request(work)));

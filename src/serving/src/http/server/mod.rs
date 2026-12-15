@@ -407,6 +407,7 @@ impl HttpServer {
         let options = &self.shared.options;
         let handler_shared = self.shared.clone();
         let failure_shared = self.shared.clone();
+        let liveness_shared = self.shared.clone();
         let server = gufo_http_server::server_start(GufoHttpServerConfig {
             host: self.host.clone(),
             port: self.requested_port,
@@ -422,6 +423,9 @@ impl HttpServer {
             // Polled even while every request worker blocks writing to a
             // slow client, so a lost device is acted on.
             device_lost: Some(Box::new(move || fatal_failure(&failure_shared).is_some())),
+            // Answers a health poll the connection budget refused, from the
+            // function the dispatched route calls.
+            liveness: Some(Box::new(move |buf| liveness_answer(&liveness_shared, buf))),
         })?;
         self.port.store(gufo_http_server::server_port(&server), Ordering::Release);
         self.server
@@ -500,6 +504,17 @@ impl Drop for HttpServer {
     }
 }
 
+/// Health and the transport's slot-free poll both answer from here
+/// (`health_answer`), so a poller cannot read a busy server as a dead one.
+/// Loss is consulted, not assumed: `fatal_failure` is also where the hook
+/// fires.
+fn health_answer(shared: &Shared) -> HttpResponse {
+    if let Some(code) = fatal_failure(shared) {
+        return fatal_failure_response(code);
+    }
+    ok(&Value::object().with("status", "ok"))
+}
+
 fn service_unavailable(message: &str, code: &str) -> HttpResponse {
     err(503, "Service Unavailable", message, "server_error", code)
 }
@@ -524,10 +539,7 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
     // answers like `/health`, so llama-swap's Load button and startup
     // preload, which request the upstream root, succeed once loading ends.
     if method == "GET" && matches!(path, "/" | "/health" | "/v1/health" | "/healthz") {
-        if let Some(code) = fatal_failure(shared) {
-            return Ok(fatal_failure_response(code));
-        }
-        return Ok(ok(&Value::object().with("status", "ok")));
+        return Ok(health_answer(shared));
     }
     if let Some(arbiter) = &services.arbiter {
         return Ok(arbiter.handle(request));

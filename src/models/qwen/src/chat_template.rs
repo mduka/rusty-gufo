@@ -643,12 +643,14 @@ fn append_tool_calls(
         if index > 0 {
             output.push('\n');
         }
+        // Historical tool and parameter names are message content too: one
+        // that spells a control token reads as text (Gufo #1881).
         output.push_str("<tool_call>\n<function=");
-        output.push_str(&call.name);
+        append_content(output, spans, &call.name);
         output.push_str(">\n");
         for argument in &call.arguments {
             output.push_str("<parameter=");
-            output.push_str(&argument.name);
+            append_content(output, spans, &argument.name);
             output.push_str(">\n");
             let value = if dialect == Dialect::Qwen36 && !argument.is_string {
                 python_scalar(&argument.value)

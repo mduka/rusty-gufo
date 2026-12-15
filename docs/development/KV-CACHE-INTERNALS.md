@@ -24,6 +24,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Cancellation and wakeups | `gufo-cache`: `stop.rs` (`StopSource`, `StopToken`, `StopWake`), `signal.rs` (`Signal`) |
 | Pinned pages, transfer streams, copies | `gufo-hip`: `src/runtime/hip/src/cache_backing.rs` (feature `cache`; `PinnedPages`, `TransferPool`, `TransferStream`, `Settled`, `DeviceRows`, `CopyRuns`), Gufo's snapshot copy kernel in `src/runtime/hip/shim/snapshot_copy.hip` |
 | Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/serving/src/component_text_cache.rs` |
+| The device in the compatibility identity | `gufo-cache`: `device_arch.rs`; `src/serving/src/device_identity.rs`, which the binary tells the device's `gcnArchName` (`record_device_arch` in `src/cli/src/serve.rs`) |
 | Text matching of a re-tokenized answer against a frontier | `frontier_text_end`, `src/serving/src/frontier_text.rs` |
 | Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/serving/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
 | Shared types (purposes, lookup, input identity) | `src/serving/src/continuation_types.rs` |

@@ -345,8 +345,9 @@ fn arrival_does_not_wait_for_another_long_chunk() {
     }
 }
 
+/// Gufo #1861 (`TestEqualLongPrefillsGoInArrivalOrder`).
 #[test]
-fn long_prefills_keep_wide_fair_turns() {
+fn equal_long_prefills_go_in_arrival_order() {
     let control =
         FakeControl::with_gate(Config { prefill_capacity: 4, ..Config::default() }, |g| {
             g.block_prefill_label = Some(1)
@@ -359,16 +360,59 @@ fn long_prefills_keep_wide_fair_turns() {
     assert!(
         wait(&mut first).tokens == expected_tokens(1, 2)
             && wait(&mut second).tokens == expected_tokens(2, 2),
-        "interleaved prefills preserve both outputs"
+        "ordered prefills preserve both outputs"
     );
     let events = control.events();
-    let a = event_index(&events, EventKind::Prefill, 1, 1);
-    let b = event_index(&events, EventKind::Prefill, 2, 0);
-    let next_b = event_index(&events, EventKind::Prefill, 2, 1);
-    assert!(b < a && a < next_b, "the newcomer gets one turn, then the older prefill progresses");
+    let last_first = events
+        .iter()
+        .rposition(|e| e.kind == EventKind::Prefill && e.label == 1)
+        .expect("the first prompt prefills");
     assert!(
-        events[a].count == 4 && events[b].count == 4 && events[next_b].count == 4,
-        "long waiting prefills keep wide chunks before any decoder is ready"
+        last_first < event_index(&events, EventKind::Prefill, 2, 0),
+        "the older prompt, now the shorter, finishes before the newcomer"
+    );
+    assert_eq!(
+        events[event_index(&events, EventKind::Prefill, 1, 1)].count,
+        4,
+        "a waiting long prefill keeps wide chunks before a decoder is ready"
+    );
+}
+
+/// A long prompt ages past a stream of shorter arrivals (Gufo #1861,
+/// `TestLongPrefillAgesPastShorterArrivals`).
+#[test]
+fn long_prefill_ages_past_shorter_arrivals() {
+    let control =
+        FakeControl::with_gate(Config { prefill_capacity: 8, ..Config::default() }, |g| {
+            g.block_prefill_label = Some(1)
+        });
+    let scheduler = make_scheduler(
+        &control,
+        2,
+        2,
+        TextSchedulerPolicy {
+            max_pending_requests_per_client: 16,
+            ..TextSchedulerPolicy::default()
+        },
+    );
+    let mut long = submit(&scheduler, &labeled_prompt(1, 10), 1);
+    control.wait_for_prefill(1);
+    // Shorter prompts keep arriving: each takes the free session as the one
+    // before it ends, and each is shorter than the long prompt's remaining 8.
+    let mut shorter: Vec<_> =
+        (2..=7).map(|label| submit(&scheduler, &labeled_prompt(label, 5), 1)).collect();
+    control.release_prefill();
+    assert_eq!(wait(&mut long).tokens.len(), 1, "the long prompt completes");
+    for request in &mut shorter {
+        assert_eq!(wait(request).tokens.len(), 1, "every shorter prompt completes");
+    }
+    let events = control.events();
+    // Four of them prefill 20 tokens, twice its remaining 8: it goes next.
+    let resumed = event_index(&events, EventKind::Prefill, 1, 1);
+    assert!(
+        event_index(&events, EventKind::Prefill, 5, 0) < resumed
+            && resumed < event_index(&events, EventKind::Prefill, 6, 0),
+        "a long prompt ages past a stream of shorter ones"
     );
 }
 
@@ -392,15 +436,15 @@ fn short_arrival_behind_waiting_prefill() {
     );
     let events = control.events();
     let second_start = event_index(&events, EventKind::Prefill, 2, 0);
-    assert_eq!(
-        events[second_start].count, 2,
-        "a long peer gets bounded work ahead of a waiting short request"
-    );
     assert!(
-        second_start < event_index(&events, EventKind::Prefill, 3, 0)
+        event_index(&events, EventKind::Prefill, 3, 0) < second_start
             && event_index(&events, EventKind::Advance, 3, 0)
                 < event_index(&events, EventKind::Prefill, 1, 1),
-        "the short newcomer gets its first token without repeating the round"
+        "the short newcomer prefills first and gets its first token"
+    );
+    assert!(
+        second_start < event_index(&events, EventKind::Prefill, 1, 1),
+        "the shorter remaining prompt goes before the older, longer one"
     );
 }
 
@@ -2099,6 +2143,83 @@ fn concurrent_shared_prefixes_prefill_once() {
     );
 }
 
+/// A read-only resident shares no checkpoint. A request whose prompt it
+/// shares longest still parks behind the capturing peer that shares a
+/// shorter prefix, instead of picking the read-only one and prefilling
+/// alone (Gufo #1773, `TestSharedPrefixWaitSkipsReadOnlyLeader`).
+#[test]
+fn shared_prefix_wait_skips_read_only_leader() {
+    let control = shared_prefix_control(true);
+    let scheduler = scheduler(&control, 4);
+    let prompt = shared_prompt(1200, 8000, 100);
+    let read_only = RequestMetadata { cache_capture: false, ..RequestMetadata::default() };
+    let mut reader = scheduler
+        .submit(prompt.clone(), 2, &SamplingConfig::default(), None, false, read_only)
+        .expect("submit");
+    control.wait_for_prefill(1);
+    let mut peer = submit(&scheduler, &shared_prompt(1200, 7000, 100), 2);
+    let mut follower = submit(&scheduler, &prompt, 2);
+    control.release_prefill();
+    let r = wait(&mut reader);
+    let p = wait(&mut peer);
+    let f = wait(&mut follower);
+    for result in [&r, &p, &f] {
+        assert_eq!(result.tokens, expected_tokens(1, 2), "read-only peers preserve every output");
+    }
+    assert!(
+        p.shared_prefix_wait_ms == 0.0 && p.prefill_tokens == 1300,
+        "nobody parks behind a read-only request: {} {}",
+        p.shared_prefix_wait_ms,
+        p.prefill_tokens
+    );
+    assert!(
+        f.cached_prompt_tokens == 1200 && f.shared_prefix_wait_ms > 0.0,
+        "a peer parks behind the capturing request, not the read-only one: {} {}",
+        f.cached_prompt_tokens,
+        f.shared_prefix_wait_ms
+    );
+}
+
+/// A scheduled read-only request captures no checkpoint and keeps no
+/// frontier, so the same prompt sent next reuses nothing (Gufo #1773,
+/// `TestReadOnlyRequestRetainsNothing`).
+#[test]
+fn read_only_request_retains_nothing() {
+    let captures = Arc::new(AtomicUsize::new(0));
+    let counted = captures.clone();
+    let control = FakeControl::new(Config {
+        max_context: 4096,
+        prefill_capacity: 256,
+        snapshot_callback: Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })),
+        ..Config::default()
+    });
+    let scheduler = scheduler(&control, 1);
+    let prompt = shared_prompt(1200, 7000, 100);
+    let read_only = RequestMetadata { cache_capture: false, ..RequestMetadata::default() };
+    let first = wait(
+        &mut scheduler
+            .submit(prompt.clone(), 2, &SamplingConfig::default(), None, false, read_only)
+            .expect("submit"),
+    );
+    assert_eq!(captures.load(Ordering::SeqCst), 0, "a read-only request captures nothing");
+    let second = wait(&mut submit(&scheduler, &prompt, 2));
+    assert!(
+        first.tokens == expected_tokens(1, 2) && second.tokens == expected_tokens(1, 2),
+        "read-only output matches"
+    );
+    assert_eq!(
+        second.cached_prompt_tokens, 0,
+        "a read-only request leaves no checkpoint or frontier to reuse"
+    );
+    assert_eq!(
+        first.prefill_tokens,
+        prompt.len(),
+        "a read-only request prefills its whole prompt cold"
+    );
+}
+
 /// A follower admitted after its leader's cancellation prefills alone
 ///.
 #[test]
@@ -3451,7 +3572,11 @@ fn shared_state_waits_in_order() {
         prefill(12) > advance(10).min(advance(11)),
         "the third long prompt waits until an earlier one ends"
     );
-    assert!(prefill(13) > prefill(12), "a short prompt does not pass the waiting long one");
+    // Admitted together, the short one then prefills first.
+    assert!(
+        prefill(13) > advance(10).min(advance(11)),
+        "a short prompt does not pass the waiting long one"
+    );
     let after = scheduler.shared_state_snapshot().expect("shared state");
     assert!(after.waits >= 2 && after.preemptions == 0, "waits are counted");
     drop(scheduler);

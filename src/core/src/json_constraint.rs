@@ -8,6 +8,7 @@
 //! along with its sampler during speculative verification.
 
 mod compiler;
+mod forced;
 mod lexeme;
 mod regex;
 mod unicode_set;
@@ -22,6 +23,8 @@ use crate::text::{Error, Result};
 
 use compiler::{Compiler, SharedRegexCache};
 use lexeme::{JsonSchemaLexeme, LexemeState, ReasoningEnd, dump};
+
+pub use forced::WhitespaceStyle;
 
 const TERMINAL: u32 = 1 << 31;
 const LEXEME: u32 = 1 << 30;
@@ -125,6 +128,20 @@ impl ByteClass {
 
     fn none(&self) -> bool {
         self.0 == [0; 4]
+    }
+
+    fn insert_all(&mut self, other: &ByteClass) {
+        for (word, other) in self.0.iter_mut().zip(other.0) {
+            *word |= other;
+        }
+    }
+
+    /// The class's byte when it holds exactly one.
+    fn only(&self) -> Option<u8> {
+        if self.0.iter().map(|word| word.count_ones()).sum::<u32>() != 1 {
+            return None;
+        }
+        (0..=u8::MAX).find(|&byte| self.test(byte))
     }
 }
 
@@ -1709,6 +1726,11 @@ impl ConstraintVocabulary {
 
     pub fn is_empty(&self) -> bool {
         self.pieces.is_empty()
+    }
+
+    /// The text of `token`; empty outside the vocabulary (`PieceText`).
+    pub fn piece_text(&self, token: u32) -> &[u8] {
+        self.pieces.get(token as usize).map_or(&[], |piece| &piece.text)
     }
 
     /// Per token whether its text ends inside a UTF-8 character, as

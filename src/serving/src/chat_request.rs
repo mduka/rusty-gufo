@@ -400,6 +400,7 @@ impl Host for Decoder<'_, '_> {
             Op::IncludeUsage => self.pending.include_usage = on,
             Op::CachePrompt => chat.cache_prompt = on,
             Op::CachePersist => chat.cache_persist = on,
+            Op::CacheCapture => chat.cache_capture = on,
             Op::ReturnProgress => chat.return_progress = on,
             Op::AddVisionId => chat.add_vision_id = on,
             Op::ReasoningEnabled => chat.reasoning.enabled = optional_flag,

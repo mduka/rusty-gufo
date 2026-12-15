@@ -102,6 +102,61 @@ pub(super) fn is_event_stream(response: &HttpResponse) -> bool {
     })
 }
 
+/// Headers a browser may send cross-origin when its preflight names none
+/// (`kDefaultCorsAllowHeaders`). Authorization is accepted so browser SDKs
+/// that always send it still pass their CORS preflight; rusty-gufo adds
+/// X-Api-Key, which `--api-key` accepts beside a bearer credential.
+const DEFAULT_CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization, X-Api-Key, Range";
+
+/// RFC 9110 5.6.2 tchar.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c)
+}
+
+/// The header names a preflight asks for (`Access-Control-Request-Headers`,
+/// every field joined), normalised to "a, b, c", or `None` when the request
+/// names none or any entry is not an RFC 9110 token (`RequestedCorsHeaders`).
+/// Empty list elements are skipped, as RFC 9110 5.6.1.2 requires of a
+/// recipient. Browser SDKs add their own headers (the OpenAI SDK sends
+/// `x-stainless-*`), so echoing the checked names lets every such client
+/// through without a list to keep current; the wildcard `*` would not do,
+/// because it never covers Authorization.
+fn requested_cors_headers(request: &HttpRequest) -> Option<String> {
+    let mut out = String::new();
+    let requested = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("access-control-request-headers"));
+    for (_, value) in requested {
+        for entry in value.split(',') {
+            let entry = entry.trim_matches([' ', '\t']);
+            if entry.is_empty() {
+                continue;
+            }
+            if !entry.chars().all(is_token_char) {
+                return None;
+            }
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(entry);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The reply to a CORS preflight (`PreflightResponse`): 204 for every path,
+/// so each route a browser calls (models, chat, audio, images, ...) passes
+/// without a route list here.
+fn preflight_response(request: &HttpRequest) -> HttpResponse {
+    let allowed =
+        requested_cors_headers(request).unwrap_or_else(|| DEFAULT_CORS_ALLOW_HEADERS.into());
+    // The allowed headers follow the request; the origin is always `*`.
+    HttpResponse::new(204, "No Content", Vec::new())
+        .with_header("Access-Control-Allow-Headers", allowed)
+        .with_header("Vary", "Access-Control-Request-Headers")
+}
+
 /// The headers every response carries before its own
 /// (`BuildResponseHeaders`): a JSON content type unless it names one, and
 /// CORS. The transport adds `Content-Length` and `Connection`.
@@ -112,12 +167,56 @@ fn build_response_headers(response: &HttpResponse) -> Vec<(String, String)> {
     }
     out.push(("Access-Control-Allow-Origin".into(), "*".into()));
     out.push(("Access-Control-Allow-Methods".into(), "GET, POST, DELETE, OPTIONS".into()));
-    out.push((
-        "Access-Control-Allow-Headers".into(),
-        "Content-Type, Authorization, X-Api-Key, Range".into(),
-    ));
+    if !response.has_header("access-control-allow-headers") {
+        out.push(("Access-Control-Allow-Headers".into(), DEFAULT_CORS_ALLOW_HEADERS.into()));
+    }
     out.extend(response.headers.iter().cloned());
     out
+}
+
+/// Frames a response for a caller that writes the bytes itself instead of
+/// handing them to the transport (`WriteAnswerBytes`): status line, every
+/// header from [`build_response_headers`] - so the header set has the one
+/// home the pipeline uses - then `Content-Length` and `Connection`, the two
+/// fields the transport normally adds. Returns the byte count, or 0 having
+/// written nothing when `buf` cannot hold the whole reply. Assumes `response`
+/// carries neither `Content-Length` nor `Connection` itself - true of the
+/// health answers, the only ones framed here - because a second copy would
+/// be a duplicate header on the wire.
+fn write_answer_bytes(response: &HttpResponse, buf: &mut [u8]) -> usize {
+    let mut head = format!("HTTP/1.1 {} {}\r\n", response.status, response.reason);
+    for (name, value) in build_response_headers(response) {
+        head.push_str(&name);
+        head.push_str(": ");
+        head.push_str(&value);
+        head.push_str("\r\n");
+    }
+    head.push_str(&format!("Content-Length: {}\r\nConnection: close\r\n\r\n", response.body.len()));
+    let total = head.len() + response.body.len();
+    if total > buf.len() {
+        logging::error(
+            "http",
+            &format!("event=liveness_reply_too_small bytes={total} capacity={}", buf.len()),
+        );
+        return 0;
+    }
+    buf[..head.len()].copy_from_slice(head.as_bytes());
+    buf[head.len()..total].copy_from_slice(&response.body);
+    total
+}
+
+/// Answers a health poll the connection budget refused, for the transport's
+/// liveness lane. No request slot exists on this path, so the answer reaches
+/// the failure flags only, never a queue, a batch or a device call, which is
+/// what keeps it from taking work past the budget; the device-loss watcher
+/// makes the same call every 100 ms. A reply that cannot be framed, or a
+/// panic, returns 0 and the poll is closed unanswered.
+pub(super) fn liveness_answer(shared: &Shared, buf: &mut [u8]) -> usize {
+    catch_unwind(AssertUnwindSafe(|| write_answer_bytes(&health_answer(shared), buf)))
+        .unwrap_or_else(|_| {
+            logging::error("http", "event=liveness_reply_failed");
+            0
+        })
 }
 
 /// A handler's panic, as Gufo's dispatcher reports an exception that is not
@@ -127,7 +226,8 @@ fn panic_error() -> Error {
 }
 
 /// Answers one request on the transport's handler thread: a refused request
-/// with its error, `OPTIONS` with 204, any other through the routes; then
+/// with its error, `OPTIONS` with the 204 preflight, any other through the
+/// routes; then
 /// the response as a WebSocket session, a stream or one buffer, and the
 /// request log line.
 pub(super) fn dispatch_request(
@@ -200,7 +300,7 @@ pub(super) fn dispatch_request(
             "internal_error",
             "server_exception",
         )),
-        None if request.method == "OPTIONS" => Ok(HttpResponse::new(204, "No Content", Vec::new())),
+        None if request.method == "OPTIONS" => Ok(preflight_response(&request)),
         None => catch_unwind(AssertUnwindSafe(|| handle_request(shared, &request)))
             .unwrap_or_else(|_| Err(panic_error())),
     };

@@ -35,6 +35,7 @@ impl<R: TextModelRunner> Worker<R> {
             work.prompt_context.as_deref(),
             work.cache_prompt,
             work.cache_prefix_tokens,
+            work.cache_capture,
         ) else {
             return Ok(false);
         };
