@@ -19,8 +19,20 @@ is refused too. In-pass prompt checkpoints (`checkpoint.rs`) equal passes
 ending at their boundaries: one near a pass end, behind tails the selection
 block alignment lengthens, and without device headroom for their storage;
 with `--ignored` also several deep inside long passes at 32K context
-(`CheckDeepPrefillCheckpoints`). Capacity-limited serving steps from an
-unaligned frontier end on the selection block (`prefill_steps.rs`,
+(`CheckDeepPrefillCheckpoints`). One shape of
+`in_pass_checkpoint_covers_every_shape` fails in both modes, as the same
+shape of Gufo v0.42.0's `qwen38_flash_next_snapshot_test` does: a
+2,051-token pass after a 4,095-token warm prefix, with its checkpoint seven
+tokens before the end, gives other final logits than passes split at the
+checkpoint. The checkpoint lies a multiple of four rows past the pass's
+first sparse query, so the pass keeps its one attention launch (Gufo #1829);
+with a launch per segment, as before Gufo #1829, every shape is bit-equal.
+After a 4,096-token prefix the same shape is bit-equal too: only a pass that
+starts off the four-token grid differs, and the server's prompt checkpoints,
+on the grid or at the prompt's end, never take the single launch there.
+The test stays as Gufo's until Gufo fixes it
+([open work](../../PARITY.md#open-work)). Capacity-limited serving steps
+from an unaligned frontier end on the selection block (`prefill_steps.rs`,
 `CheckUnalignedContinuationPasses`). Batched chains, also wider than one
 vector tile, equal their sessions' own forwards (`batch.rs`), also with
 separate attention projections, which a model file whose Q/K/V are not all

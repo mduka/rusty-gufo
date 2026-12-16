@@ -931,12 +931,21 @@ impl EngineState for Qwen4expSession {
     /// Refuses a frontier with a verification in flight and counts the
     /// layout cannot hold; then the recurrent state a chained decode pass
     /// left gets its rows (Gufo's `CaptureState` calls `MaterializeGdn`).
+    /// A state with neither chained rows nor a DFlash2 window is captured
+    /// as the last pass left it, without waiting for the model: decoding
+    /// peers take it again between their steps, which could hold a prompt's
+    /// capture, and its first decode step, for seconds (Gufo's capture runs
+    /// beside their passes without the model's lock).
     fn prepare_capture(&mut self) -> Result<bool> {
         if self.session.native().spec_tokens != 0 {
             return Err(Error::logic("cannot capture a speculative Flash-Next frontier"));
         }
         let c = self.counts();
         self.layout.positions(c.target, c.draft, c.blocks, c.draft_blocks).map_err(Error::logic)?;
+        if !self.session.capture_needs_model() {
+            self.window = None;
+            return Ok(false);
+        }
         let queued = self.session.native().gdn_deferred();
         let (position, checkpoint) = (self.position(), self.checkpoint().map(|c| c.dflash_rows));
         let model = lock(&self.model);

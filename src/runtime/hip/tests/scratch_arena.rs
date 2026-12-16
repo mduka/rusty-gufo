@@ -134,7 +134,10 @@ fn resident_rows_survive_transient_cycles() {
         arena.map_resident(arena.base() + 40 * PAGE_BYTES, PAGE_BYTES),
         Err(ScratchError::OutsideArena)
     );
-    // The arena goes with its last buffer, through the deferred frees.
+    // The arena goes with its last buffer, through the deferred frees. The
+    // last release's thread frees its pages under the deferred queue's gate,
+    // which a collect running beside it skips: wait for it first.
+    arena.finish_release();
     drop((a, b));
     gufo_hip::collect_deferred_frees();
     assert_eq!(Arc::strong_count(&arena), 1);

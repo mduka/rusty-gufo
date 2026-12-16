@@ -508,6 +508,14 @@ not the runtime it loads; check that with `ldd`.
   texts and about the same total time. The width check of the `batch` suite
   therefore fails on the 27B with DFlash2; earlier builds of this code did the
   same.
+- **Flash-Next in-pass checkpoints (Gufo #1829):** a checkpoint a multiple
+  of four rows into a pass that starts off the four-token grid (after a
+  4,095-token warm prefix) keeps the pass's one attention launch, and the
+  logits after it differ from those of passes split there. Gufo v0.42.0 does
+  the same, and its own snapshot test fails on that shape as ours does
+  ([checks](models/qwen3.8-flash-next/CHECKS.md)). Only the session API
+  reaches it: the server's prompt checkpoints lie on the grid or at the
+  prompt's end. Outputs equal C++; the fix follows Gufo's.
 - **Performance gaps:** the open causes under [results](#results); also the
   17 MiB of additional anonymous memory in the speech servers.
 - **Small dense Qwen:** decode stays 0.2 to 0.4% behind C++ below the 9B

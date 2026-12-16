@@ -32,6 +32,13 @@ impl Session {
         &mut self.native
     }
 
+    /// Whether a capture's preparation needs the model: chained recurrent
+    /// rows to apply first, or a DFlash2 window whose header the capture
+    /// writes. Without either it reads the state the last pass left.
+    pub(crate) fn capture_needs_model(&self) -> bool {
+        self.native.gdn_deferred() || self.d2.is_some()
+    }
+
     /// The token history, also while a sync runs or after a failed step
     /// (the public accessor hides it then): a boundary capture and a guard
     /// read it.
