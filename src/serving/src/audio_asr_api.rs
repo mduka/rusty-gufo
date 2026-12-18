@@ -1,7 +1,7 @@
 //! `/v1/audio/transcriptions` (`src/serving/api/audio_asr_api.cpp`):
-//! multipart validation, the upload decoded to 16 kHz mono for every
-//! provider, JSON, text and verbose JSON responses, and streamed SSE
-//! transcript deltas.
+//! multipart validation, the upload decoded to mono at every model's input
+//! rate, JSON, text and verbose JSON responses, and streamed SSE transcript
+//! deltas.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -14,15 +14,15 @@ use gufo_core::text::{Error, Result};
 use gufo_ext_asr::{TranscriptionRequest, TranscriptionTimings};
 
 use crate::asr_service::AsrService;
+use crate::audio_asr_result::append_transcription_timestamps;
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
 use crate::multipart::{self, Failure, Limits};
-use crate::transcription_audio::{decode_transcription_audio, resample_mono_16k};
+use crate::transcription_audio::{decode_transcription_audio, resample_for_transcription};
 
 pub const AUDIO_ASR_API_SCHEMA: &str = "gufo.audio-asr-api.v1";
 
 const TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
 const MAXIMUM_TEXT_FIELD_BYTES: usize = 16 << 10;
-const MAXIMUM_NEW_TOKENS: usize = 512;
 const MAXIMUM_FIELDS: usize = 12;
 
 /// A form field's content (`MultipartPart`).
@@ -233,26 +233,39 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             "invalid_response_format",
         ));
     }
-    let mut maximum_tokens = 256;
+    // The model's budget and limit (Gufo #1869).
+    let mut maximum_tokens = service.default_new_tokens();
     if let Some(value) = parts.get("max_tokens") {
-        match parse_positive_size(&value.body, MAXIMUM_NEW_TOKENS) {
+        match parse_positive_size(&value.body, service.maximum_new_tokens()) {
             Some(parsed) => maximum_tokens = parsed,
             None => {
                 return Ok(error(
                     400,
                     "Bad Request",
-                    "max_tokens must be between 1 and 512",
+                    &format!("max_tokens must be between 1 and {}", service.maximum_new_tokens()),
                     "invalid_max_tokens",
                 ));
             }
         }
     }
-    // Every provider gets 16 kHz mono PCM, whatever the client uploaded:
-    // Open WebUI sends MP3, browsers record WebM (Gufo #1418).
+    // Every model gets mono audio at its declared rate, whatever the client
+    // uploaded: Open WebUI sends MP3, browsers record WebM (Gufo #1418). The
+    // upload is resampled once, straight to that rate; 16 kHz goes in
+    // `pcm16k`, any other rate in a mono float32 WAV (Gufo #1870).
     let cancelled = || request.is_cancelled.as_ref().is_some_and(|c| c());
     let decode_begin = Instant::now();
-    let pcm = match decode_transcription_audio(&file.body, &mut || cancelled()) {
-        Ok(audio) => resample_mono_16k(&audio).map_err(Error::runtime)?,
+    let audio = match decode_transcription_audio(
+        &file.body,
+        &mut || cancelled(),
+        service.maximum_audio_seconds(),
+    ) {
+        // Out-of-range float samples can resample past the float range.
+        Ok(audio) => match resample_for_transcription(&audio, service.input_sample_rate()) {
+            Ok(audio) => audio,
+            Err(message) => {
+                return Ok(error(400, "Bad Request", &message, "invalid_audio_input"));
+            }
+        },
         Err(message) => {
             if cancelled() {
                 return Ok(error(
@@ -267,13 +280,13 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
     };
     let decode_ms = decode_begin.elapsed().as_secs_f64() * 1000.0;
     let input = TranscriptionRequest {
-        wav: Vec::new(),
+        wav: audio.wav,
         context: text(prompt),
         language: language
             .filter(|l| !l.body.is_empty())
             .map(|l| String::from_utf8_lossy(&l.body).into_owned()),
         max_new_tokens: maximum_tokens,
-        pcm16k: pcm,
+        pcm16k: audio.pcm16k,
     };
     if stream {
         return Ok(streaming_transcription(request, service, input));
@@ -309,8 +322,14 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         if format == "verbose_json" {
             body.set("task", "transcribe");
             body.set("language", result.language.to_ascii_lowercase());
-            body.set("duration", result.audio_samples as f64 / f64::from(result.sample_rate));
-            body.set("segments", Value::array());
+            if let Err(message) = append_transcription_timestamps(&result, &mut body) {
+                return Ok(error(
+                    500,
+                    "Internal Server Error",
+                    &message,
+                    "invalid_transcription_result",
+                ));
+            }
         }
         HttpResponse::new(200, "OK", body.dump()?)
     };
@@ -324,7 +343,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         service.model_id(),
         result.chunks,
         result.audio_tokens,
-        result.generated_ids.len(),
+        result.generated_tokens(),
         1000 * result.audio_samples as u64 / u64::from(result.sample_rate.max(1)),
         result.timings.feature_extraction_ms,
         result.timings.audio_encoder_ms,
@@ -343,7 +362,8 @@ fn streaming_transcription(
         .with_header("Content-Type", "text/event-stream")
         .with_header("Cache-Control", "no-cache")
         .with_header("X-Accel-Buffering", "no")
-        .with_header("X-Gufo-Schema", AUDIO_ASR_API_SCHEMA);
+        .with_header("X-Gufo-Schema", AUDIO_ASR_API_SCHEMA)
+        .with_header("X-Gufo-ASR-Backend", service.backend_name());
     response.stream_log = Some(log.clone());
     let service = service.clone();
     let cancelled = request.is_cancelled.clone();
@@ -406,21 +426,35 @@ fn streaming_transcription(
                 return Ok(());
             }
         };
+        let fail = |code: &str, message: &str| {
+            log.lock().unwrap_or_else(|e| e.into_inner()).error_code = code.into();
+            let sent = send(
+                Value::object().with("type", "error").with("code", code).with("message", message),
+            );
+            log.lock().unwrap_or_else(|e| e.into_inner()).error_event_sent = sent;
+        };
+        let mut done =
+            Value::object().with("type", "transcript.text.done").with("text", result.text.as_str());
+        if let Err(message) = append_transcription_timestamps(&result, &mut done) {
+            fail("invalid_transcription_result", &message);
+            return Ok(());
+        }
+        // A final text that revises the streamed prefix fails the stream with
+        // an error event (Gufo #1869).
         let committed = progress(&result.text);
         if prefix_changed.get() {
-            return Err(Error::runtime("ASR transcript changed its committed prefix"));
+            fail("transcription_failed", "ASR transcript changed its committed prefix");
+            return Ok(());
         }
         if !committed {
             return Ok(());
         }
-        send(
-            Value::object().with("type", "transcript.text.done").with("text", result.text.as_str()),
-        );
+        send(done);
         log.lock().unwrap_or_else(|e| e.into_inner()).details = format!(
             "model={} chunks={} generated_tokens={}",
             service.model_id(),
             result.chunks,
-            result.generated_ids.len()
+            result.generated_tokens()
         );
         Ok(())
     }));

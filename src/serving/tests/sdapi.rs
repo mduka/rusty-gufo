@@ -37,7 +37,8 @@ struct Recorder {
     silent_guidance: bool,
 }
 
-const ALL: ImageCapabilities = ImageCapabilities { guidance: true, image_to_image: true };
+const ALL: ImageCapabilities =
+    ImageCapabilities { guidance: true, image_to_image: true, inpainting: true };
 
 fn make_service(
     recorder: &Arc<Mutex<Recorder>>,
@@ -79,6 +80,19 @@ fn tuned_service(
         steps_default,
     })
     .expect("service")
+}
+
+/// Black on the left, white from column `white` (`width / 2` when `None`).
+fn mask_base64(width: i32, height: i32, white: Option<i32>) -> String {
+    let white = white.unwrap_or(width / 2);
+    let mut image = Image { width, height, rgba: vec![255; width as usize * height as usize * 4] };
+    for y in 0..height {
+        for x in 0..white {
+            let pixel = (y * width + x) as usize * 4;
+            image.rgba[pixel..pixel + 3].fill(0);
+        }
+    }
+    encoded(&image)
 }
 
 fn post(service: &ImageService, route: &str, body: &str) -> HttpResponse {
@@ -458,6 +472,7 @@ fn img2img() {
         400,
         "init_images entries must be base64 images or data URLs",
     );
+    // Inpainting: white repaints, as in A1111 and sd.cpp, unless inverted.
     require_error(
         &post(
             &service,
@@ -465,13 +480,71 @@ fn img2img() {
             &format!(r#"{{"prompt":"p","mask":"x","init_images":["{init}"]}}"#),
         ),
         400,
-        "mask (inpainting) is not supported",
+        "mask must be a base64 image",
+    );
+    let mask = mask_base64(100, 60, None);
+    for invert in [0, 1] {
+        let response = post(
+            &service,
+            "img2img",
+            &format!(
+                r#"{{"prompt":"p","init_images":["{init}"],"mask":"data:image/png;base64,{mask}","inpainting_mask_invert":{invert}}}"#
+            ),
+        );
+        assert_eq!(response.status, 200, "{}", text(&response));
+        let masked = last(&recorder);
+        let mask = masked.mask.as_ref().expect("img2img mask");
+        assert!(
+            mask.width == 100
+                && mask.height == 60
+                && masked.strength == 0.75
+                && mask.values[0] == if invert == 1 { 255 } else { 0 }
+                && mask.values[99] == if invert == 1 { 0 } else { 255 },
+            "img2img mask"
+        );
+    }
+    require_error(
+        &post(
+            &service,
+            "img2img",
+            &format!(
+                r#"{{"prompt":"p","init_images":["{init}"],"mask":"{}"}}"#,
+                mask_base64(50, 30, None)
+            ),
+        ),
+        400,
+        "start image's size",
+    );
+    require_error(
+        &post(
+            &service,
+            "img2img",
+            &format!(
+                r#"{{"prompt":"p","init_images":["{init}"],"mask":"{}"}}"#,
+                mask_base64(100, 60, Some(100))
+            ),
+        ),
+        400,
+        "no pixels to repaint",
+    );
+    // Inverted, an all-white mask repaints nothing either.
+    require_error(
+        &post(
+            &service,
+            "img2img",
+            &format!(
+                r#"{{"prompt":"p","init_images":["{init}"],"mask":"{}","inpainting_mask_invert":1}}"#,
+                mask_base64(100, 60, Some(0))
+            ),
+        ),
+        400,
+        "black with inpainting_mask_invert",
     );
 
     let plain_recorder: Arc<Mutex<Recorder>> = Arc::default();
     let plain = make_service(
         &plain_recorder,
-        ImageCapabilities { guidance: true, image_to_image: false },
+        ImageCapabilities { guidance: true, image_to_image: false, inpainting: false },
         ImageLoraOptions::default(),
     );
     require_error(
@@ -482,6 +555,17 @@ fn img2img() {
         ),
         400,
         "model Qwen-Image-2.1 does not support image to image (strength)",
+    );
+    require_error(
+        &post(
+            &plain,
+            "img2img",
+            &format!(
+                r#"{{"prompt":"p","denoising_strength":1,"init_images":["{init}"],"mask":"{mask}"}}"#
+            ),
+        ),
+        400,
+        "does not support inpainting",
     );
 }
 
@@ -494,7 +578,7 @@ fn loras() {
     let recorder: Arc<Mutex<Recorder>> = Arc::default();
     let service = make_service(
         &recorder,
-        ImageCapabilities { guidance: true, image_to_image: false },
+        ImageCapabilities { guidance: true, image_to_image: false, inpainting: false },
         ImageLoraOptions {
             files: [
                 ("style", "/x/one/lora.safetensors"),

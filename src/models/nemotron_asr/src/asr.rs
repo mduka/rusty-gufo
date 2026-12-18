@@ -142,6 +142,7 @@ fn transcribe(
             total_ms: since(total),
             queue_ms: None,
         },
+        ..TranscriptionResult::default()
     })
 }
 

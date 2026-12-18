@@ -13,6 +13,7 @@ pub mod config;
 pub mod decoder;
 pub mod encoders;
 pub mod features;
+pub mod prefix_cache;
 pub mod prompt;
 pub mod sampling;
 pub mod synthesis;

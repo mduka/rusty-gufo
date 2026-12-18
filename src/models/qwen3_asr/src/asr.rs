@@ -104,6 +104,7 @@ impl AsrModel for Qwen3Asr {
                 total_ms: timings.total_ms,
                 queue_ms: Some(timings.queue_ms),
             },
+            ..TranscriptionResult::default()
         })
     }
 

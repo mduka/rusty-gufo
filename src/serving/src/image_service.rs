@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use gufo_core::text::{CancellationCheck, Error, Result};
 use gufo_ext_image::{
-    Image, ImageCapabilities, ImageError, ImageLora, ImageLoraInfo, ImageMetrics, ImageModel,
-    ImageRequest, ImageResult,
+    Image, ImageCapabilities, ImageError, ImageLora, ImageLoraInfo, ImageMask, ImageMetrics,
+    ImageModel, ImageRequest, ImageResult,
 };
 use gufo_image_request::{Api, Failure, GufoImageLora, GufoImageOptions, Loras, Outcome, Source};
 
@@ -144,6 +144,26 @@ pub fn validate_image_request(request: &ImageRequest) -> Result<()> {
     }
     if let Some(init) = &request.init_image {
         check_image(init)?;
+    }
+    if let Some(mask) = &request.mask {
+        let Some(init) = &request.init_image else {
+            return Err(Error::invalid("mask requires a start image"));
+        };
+        if mask.width != init.width
+            || mask.height != init.height
+            || mask.values.len() != mask.width as usize * mask.height as usize
+        {
+            return Err(Error::invalid(format!(
+                "mask must have the start image's size ({}x{})",
+                init.width, init.height
+            )));
+        }
+        if mask.values.iter().all(|&value| value == 0) {
+            return Err(Error::invalid(
+                "mask selects no pixels to repaint (transparent pixels on /v1/images/edits; \
+                 white pixels on img2img, black with inpainting_mask_invert)",
+            ));
+        }
     }
     validate_loras(&request.loras)
 }
@@ -359,7 +379,13 @@ impl ImageService {
                 self.model_id
             )));
         }
-        Ok(())
+        if request.mask.is_some() && !capabilities.inpainting {
+            return Err(Error::invalid(format!(
+                "model {} does not support inpainting (mask)",
+                self.model_id
+            )));
+        }
+        self.model.validate_request(request)
     }
 
     /// `generate` calls waiting for or holding the model.
@@ -480,6 +506,9 @@ pub fn generate_images(
                 format_general(request.strength)
             );
         }
+        if request.mask.is_some() {
+            details.push_str(" mask=1");
+        }
         if let Some(scale) = request.guidance_scale.or(m.guidance_scale) {
             let _ = write!(details, " guidance_scale={}", shortest_f32(scale));
         }
@@ -559,7 +588,7 @@ impl ImageDecoder<'_> {
     /// are never fetched. `None` for inline text that is not base64.
     fn load(&self, source: Source, bytes: &[u8]) -> Result<Option<Image>> {
         let service = self.service;
-        if source == Source::Upload {
+        if matches!(source, Source::Upload | Source::MaskUpload) {
             return service.decode_image(bytes).map(Some);
         }
         if bytes.starts_with(b"data:") {
@@ -573,6 +602,25 @@ impl ImageDecoder<'_> {
             Err(_) => Ok(None),
         }
     }
+}
+
+/// `ToMask`: OpenAI edit masks repaint transparent pixels; A1111 masks
+/// repaint white ones, by Pillow's integer luma (mode "L").
+fn to_mask(image: &Image, alpha: bool) -> ImageMask {
+    let (pixels, _) = image.rgba.as_chunks::<4>();
+    let values = pixels
+        .iter()
+        .map(|&[r, g, b, a]| {
+            if alpha {
+                255 - a
+            } else {
+                // The weights sum to 65536, so a byte.
+                ((u32::from(r) * 19595 + u32::from(g) * 38470 + u32::from(b) * 7471 + 0x8000) >> 16)
+                    as u8
+            }
+        })
+        .collect();
+    ImageMask { width: image.width, height: image.height, values }
 }
 
 impl gufo_image_request::Host for ImageDecoder<'_> {
@@ -592,6 +640,9 @@ impl gufo_image_request::Host for ImageDecoder<'_> {
         };
         let size = (image.width, image.height);
         match source {
+            Source::MaskUpload | Source::MaskInline => {
+                self.request.mask = Some(to_mask(&image, source == Source::MaskUpload));
+            }
             Source::Upload => self.request.images.push(image),
             Source::Inline => self.request.init_image = Some(image),
         }
@@ -696,9 +747,16 @@ pub fn decode_image_request(
         // range.
         generation.loras.push(ImageLora { name: name.clone(), scale: lora.scale as f32 });
     }
+    if options.mask_invert != 0
+        && let Some(mask) = &mut generation.mask
+    {
+        for value in &mut mask.values {
+            *value = 255 - *value;
+        }
+    }
     if options.init_from_upload != 0 {
-        // Below full strength, the first upload is the start image; any
-        // further images stay references.
+        // Below full strength or with a mask, the first upload is the start
+        // image; any further images stay references.
         if generation.images.is_empty() {
             return Err(Error::logic("image decoder chose a missing upload"));
         }

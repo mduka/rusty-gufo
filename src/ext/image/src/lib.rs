@@ -25,6 +25,15 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+/// One byte per pixel, row-major: 255 repaints the pixel, 0 keeps it
+/// (`ext::ImageMask`). Models may threshold values in between.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImageMask {
+    pub width: i32,
+    pub height: i32,
+    pub values: Vec<u8>,
+}
+
 /// A LoRA adapter registered at startup, selected by name (`ImageLora`);
 /// the scale multiplies the adapter's own alpha/rank.
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +80,11 @@ pub struct ImageRequest {
     /// [`ImageCapabilities::image_to_image`].
     pub init_image: Option<Image>,
     pub strength: f64,
+    /// Inpainting: the region of `init_image` to repaint, at its size, with
+    /// at least one nonzero value. The rest of the start image is kept.
+    /// Applies at any `strength`; at 1 the region starts from pure noise.
+    /// Requires `init_image` and [`ImageCapabilities::inpainting`].
+    pub mask: Option<ImageMask>,
 }
 
 impl Default for ImageRequest {
@@ -87,6 +101,7 @@ impl Default for ImageRequest {
             guidance_scale: None,
             init_image: None,
             strength: 1.0,
+            mask: None,
         }
     }
 }
@@ -128,6 +143,8 @@ pub struct ImageCapabilities {
     pub guidance: bool,
     /// Accepts `init_image` with `strength` below 1.
     pub image_to_image: bool,
+    /// Accepts `mask` with `init_image`, at any `strength`.
+    pub inpainting: bool,
 }
 
 /// Why a generation failed.
@@ -198,6 +215,14 @@ pub trait ImageModel: Send + Sync {
         is_cancelled: Option<&dyn Fn() -> bool>,
         log: LogSink<'_>,
     ) -> std::result::Result<ImageResult, ImageError>;
+
+    /// Model-specific request validation (`ValidateRequest`), after the
+    /// host's bounds and capability checks and before the request queues;
+    /// an invalid-argument error rejects it with HTTP 400.
+    fn validate_request(&self, request: &ImageRequest) -> Result<()> {
+        let _ = request;
+        Ok(())
+    }
 
     /// Validates and registers an adapter file before serving (`AddLora`).
     fn add_lora(&self, name: &str, path: &Path) -> Result<ImageLoraInfo>;

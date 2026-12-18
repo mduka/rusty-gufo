@@ -8,10 +8,10 @@ use gufo_core::json;
 use gufo_core::text::ErrorKind;
 use gufo_qwen_image_21::image::{
     decode_image, encode_png, flow_sigmas, initial_noise_seed, resize_image, resolve_guidance,
-    strength_tail, validate_request,
+    strength_tail, token_mask, validate_request,
 };
 use gufo_qwen_image_21::weights::read_sampling_config;
-use gufo_qwen_image_21::{Image, Lora, Request, SamplingConfig};
+use gufo_qwen_image_21::{Image, Lora, Mask, Request, SamplingConfig};
 
 fn small() -> Image {
     Image {
@@ -304,4 +304,60 @@ fn guidance_and_strength_requests_are_validated() {
     }
     validate_request(&Request { init_image: Some(small()), strength: 0.5, ..Request::default() })
         .unwrap();
+}
+
+fn mask(width: i32, height: i32, values: Vec<u8>) -> Mask {
+    Mask { width, height, values }
+}
+
+/// Gufo #2081's inpainting cases: the mask needs the start image's size, at
+/// any strength, and selects 16 x 16 tokens after the resize to the output.
+#[test]
+fn inpainting_masks() {
+    assert!(gufo_qwen_image_21::image_model::info().capabilities.inpainting);
+    let pixel_mask = mask(2, 2, vec![0, 0, 255, 0]);
+    let masked = |mask: Option<Mask>, init: bool| Request {
+        init_image: init.then(small),
+        mask,
+        ..Request::default()
+    };
+    validate_request(&masked(Some(pixel_mask.clone()), true)).unwrap();
+    for invalid in [
+        masked(Some(pixel_mask), false),
+        masked(Some(mask(1, 2, vec![0, 255])), true),
+        masked(Some(mask(2, 2, vec![255])), true),
+        // Nonzero but never half selected (OpenAI alpha 200): no token.
+        masked(Some(mask(2, 2, vec![55; 4])), true),
+        masked(Some(mask(2, 2, vec![0; 4])), true),
+    ] {
+        let error = validate_request(&invalid).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    }
+    // One value per 16 x 16 token, max-pooled after the resize to the
+    // output.
+    let mut values = vec![0; 64 * 32];
+    values[5 * 64 + 40] = 255; // token (0, 2)
+    values[31 * 64 + 63] = 128; // token (1, 3), at the threshold
+    values[20 * 64 + 3] = 127; // below it
+    let grid = mask(64, 32, values);
+    assert_eq!(token_mask(&grid, 64, 32).unwrap(), [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
+    // A start image at another size resizes its mask with it.
+    let mut values = vec![0; 32 * 16];
+    for y in 0..16 {
+        values[y * 32 + 16..y * 32 + 32].fill(255);
+    }
+    assert_eq!(
+        token_mask(&mask(32, 16, values), 64, 32).unwrap(),
+        [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0]
+    );
+    // An invalid output size, or a mask whose selected pixels fall below the
+    // threshold after the resize, is refused.
+    let mut values = vec![0; 128 * 64];
+    values[10 * 128 + 10] = 255; // a lone pixel averages away at 1/2
+    let speck = mask(128, 64, values);
+    assert_eq!(token_mask(&speck, 128, 64).unwrap()[0], 1.0);
+    for (invalid, width) in [(grid, 72), (speck, 64), (mask(64, 32, vec![127; 64 * 32]), 64)] {
+        let error = token_mask(&invalid, width, width / 2).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    }
 }

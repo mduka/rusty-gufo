@@ -11,6 +11,7 @@ pub mod arbiter;
 pub mod asr_metrics;
 pub mod asr_service;
 pub mod audio_asr_api;
+pub mod audio_asr_result;
 pub mod audio_stream;
 pub mod audio_tts_api;
 pub mod audio_websocket;

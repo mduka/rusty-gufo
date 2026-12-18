@@ -7,9 +7,9 @@
 // (`image.rgba`). The Rust parity test
 // records its fixture from this directory.
 //
-// Build against a built Gufo v0.38.1 tree (its release preset, with the
-// qwen_image_21 extension; v0.36.0 linked -lpng instead of
-// libgufo_safetensors.a):
+// Build against a built Gufo v0.43.0 tree (its release preset, with the
+// qwen_image_21 extension; the inpainting cases' `mask` needs v0.43.0, and
+// trees before v0.40 keep the JSON header at src/core/json.hpp):
 //   R=/opt/rocm/core-10.1 S=<sources> B=$S/build/release
 //   X=$B/extensions/build/qwen_image_21/build
 //   $R/llvm/bin/clang++ -std=c++20 -O2 -DENGINE_ENABLE_HIP=1 \
@@ -17,14 +17,16 @@
 //     --gcc-install-dir=/usr/lib/gcc/x86_64-linux-gnu/15 cpp_reference.cpp \
 //     -o cpp_reference -Wl,--start-group $X/libgufo_qwen_image_21.a \
 //     $X/libgufo_qwen_image_21_hip.a \
+//     $B/src/families/qwen/eager/libgufo_qwen_eager.a \
 //     $B/src/families/qwen/text/libgufo_qwen_text.a $B/libgufo_core.a \
 //     $B/libgufo_safetensors.a \
-//     $B/libgufo_cache_hip.a $B/src/cache/libgufo_cache.a \
+//     $B/libgufo_cache_hip.a $B/src/runtime/cache/libgufo_cache.a \
 //     $B/src/ext/libgufo_ext_runtime.a $B/src/ext/libgufo_logging.a \
-//     $B/src/sched/libgufo_sched.a $B/libgufo_hip_host.a \
-//     $B/libgufo_mem_hip.a $B/src/mem/libgufo_mem.a $B/libgufo_json.a \
-//     $B/src/core/platform/libgufo_platform.a \
-//     $B/src/core/rust/cargo/relwithdebinfo/libgufo_rust.a -Wl,--end-group \
+//     $B/src/runtime/sched/libgufo_sched.a $B/libgufo_hip_host.a \
+//     $B/libgufo_mem_hip.a $B/src/runtime/mem/libgufo_mem.a $B/libgufo_json.a \
+//     $B/src/platform/os/libgufo_platform.a \
+//     $B/src/platform/ffi/rust_bundle/cargo/relwithdebinfo/libgufo_rust.a \
+//     -Wl,--end-group \
 //     -L$R/lib -Wl,-rpath,$R/lib -lhipblaslt -lhipblas -lrocblas \
 //     -lamdhip64 -licuuc -licui18n -lcrypto -lz -ljpeg -lwebp -lcurl \
 //     -lgomp -lpthread -ldl -lm
@@ -38,7 +40,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/json.hpp"
+#include "src/formats/json/cpp/json.hpp"
 #include "src/models/qwen_image_21/model.hpp"
 
 namespace image = gufo::models::qwen_image_21;
@@ -70,8 +72,22 @@ image::Image Pattern(int width, int height, int pattern) {
   return result;
 }
 
+// The inpainting mask of cases.json: `box` [x0, y0, x1, y1) repaints (255),
+// the rest of the start image is kept (0).
+image::Mask BoxMask(int width, int height, const json::Value& box) {
+  image::Mask mask{width, height, {}};
+  mask.values.resize(static_cast<std::size_t>(width) * height);
+  const auto bound = [&](std::size_t i) {
+    return static_cast<int>(box.items()[i].as_double());
+  };
+  for (int y = bound(1); y < bound(3); ++y)
+    for (int x = bound(0); x < bound(2); ++x)
+      mask.values[static_cast<std::size_t>(y) * width + x] = 255;
+  return mask;
+}
+
 bool Coarse(std::string_view name) {
-  if (name == "init.latent" || name.ends_with(".guided"))
+  if (name == "init.latent" || name == "mask" || name.ends_with(".guided"))
     return true;
   for (const std::string_view prefix : {"negative.", "init."})
     if (name.starts_with(prefix)) {
@@ -157,6 +173,9 @@ int main(int argc, char** argv) {
       if (const auto* init = item.find("init_image"))
         request.init_image = pattern(*init);
       request.strength = item.member_double("strength", 1);
+      if (const auto* mask = item.find("mask"))
+        request.mask = BoxMask(request.init_image->width,
+                               request.init_image->height, *mask->find("box"));
       const bool all = item.member_str("observe") == "all";
       std::ofstream shapes(directory / "tensors.txt");
       // Tensors observed again (one vision tower per reference image) get

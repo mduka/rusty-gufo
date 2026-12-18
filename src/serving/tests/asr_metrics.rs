@@ -112,10 +112,13 @@ impl AsrServer {
                 }
                 Ok(Box::new(FakeLive(String::new())))
             };
-        let service = Arc::new(AsrService::new(
-            fake_asr::with_live(runner, live),
-            AsrServiceOptions { model_id: "asr-test".into(), ..AsrServiceOptions::default() },
-        ));
+        let service = Arc::new(
+            AsrService::new(
+                fake_asr::with_live(runner, live),
+                AsrServiceOptions { model_id: "asr-test".into(), ..AsrServiceOptions::default() },
+            )
+            .expect("ASR service"),
+        );
         let server = ServiceServer::new(HttpServices {
             asr: Some(service.clone()),
             ..HttpServices::default()

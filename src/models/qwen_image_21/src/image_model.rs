@@ -1,31 +1,31 @@
 //! Qwen-Image-2.1 as an image generation model of `gufo serve image`
-//! (Gufo's `provider.cpp`): generation, edits, classifier-free guidance and
-//! image to image, the adapters registered at startup, and core's codec for
-//! the images of requests and results ([`crate::image`]). The model takes
-//! one request at a time, so the host admits them in turn.
+//! (Gufo's `provider.cpp`): generation, edits, classifier-free guidance,
+//! image to image and inpainting, the adapters registered at startup, and
+//! core's codec for the images of requests and results ([`crate::image`]).
+//! The model takes one request at a time, so the host admits them in turn.
 
 use std::path::Path;
 
 use gufo_core::text::Result;
 use gufo_ext_image::{
-    Image, ImageCapabilities, ImageError, ImageInfo, ImageLora, ImageLoraInfo, ImageMetrics,
-    ImageModel, ImageRequest, ImageResult, LogSink,
+    Image, ImageCapabilities, ImageError, ImageInfo, ImageLora, ImageLoraInfo, ImageMask,
+    ImageMetrics, ImageModel, ImageRequest, ImageResult, LogSink,
 };
 
-use crate::image::{decode_image, encode_rgba_png};
+use crate::image::{decode_image, encode_rgba_png, token_mask};
 use crate::pipeline::{GenerateError, Model};
 
 /// The model ID requests name by default.
 pub const MODEL_ID: &str = "Qwen-Image-2.1";
 
-/// What the model serves: its ID, and guidance and image to image beyond
-/// generation and edits.
+/// What the model serves: its ID, and guidance, image to image and
+/// inpainting beyond generation and edits.
 pub fn info() -> ImageInfo {
     ImageInfo {
         model_id: MODEL_ID.into(),
         aliases: Vec::new(),
         concurrent: false,
-        capabilities: ImageCapabilities { guidance: true, image_to_image: true },
+        capabilities: ImageCapabilities { guidance: true, image_to_image: true, inpainting: true },
     }
 }
 
@@ -44,6 +44,10 @@ impl QwenImage {
 
 fn model_image(image: &Image) -> crate::Image {
     crate::Image { width: image.width, height: image.height, rgba: image.rgba.clone() }
+}
+
+fn model_mask(mask: &ImageMask) -> crate::Mask {
+    crate::Mask { width: mask.width, height: mask.height, values: mask.values.clone() }
 }
 
 impl ImageModel for QwenImage {
@@ -75,6 +79,7 @@ impl ImageModel for QwenImage {
             guidance_scale: request.guidance_scale,
             init_image: request.init_image.as_ref().map(model_image),
             strength: request.strength,
+            mask: request.mask.as_ref().map(model_mask),
         };
         let generation = match self.model.generate(&native, is_cancelled, None) {
             Ok(generation) => generation,
@@ -107,6 +112,21 @@ impl ImageModel for QwenImage {
                 guidance_scale: Some(metrics.guidance_scale),
             },
         })
+    }
+
+    fn validate_request(&self, request: &ImageRequest) -> Result<()> {
+        // Refuse a mask that selects no latent token before the request
+        // queues. Other sizes are refused by the model's own checks in
+        // `generate`.
+        if let Some(mask) = &request.mask
+            && request.width > 0
+            && request.height > 0
+            && request.width % 16 == 0
+            && request.height % 16 == 0
+        {
+            token_mask(&model_mask(mask), request.width, request.height)?;
+        }
+        Ok(())
     }
 
     fn add_lora(&self, name: &str, path: &Path) -> Result<ImageLoraInfo> {

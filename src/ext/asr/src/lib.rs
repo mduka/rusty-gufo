@@ -16,8 +16,10 @@
 pub const AUDIO_SAMPLE_RATE: u32 = 16_000;
 
 /// `TranscriptionRequest`. Exactly one audio source is set: the bytes of an
-/// audio file, or normalized mono audio at 16 kHz. The C++ `on_text`
-/// callback is a separate argument of [`AsrModel::transcribe`].
+/// audio file (from serve, a mono float32 WAV at the model's
+/// [`AsrModel::input_sample_rate`] when that is not 16 kHz), or normalized
+/// mono audio at 16 kHz. The C++ `on_text` callback is a separate argument of
+/// [`AsrModel::transcribe`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionRequest {
     /// An audio file as uploaded; the model decodes it.
@@ -55,6 +57,77 @@ pub struct TranscriptionTimings {
     pub queue_ms: Option<f64>,
 }
 
+/// Origin of reported timestamps, not an accuracy guarantee
+/// (`TranscriptionTimestampSource`, Gufo #1869).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptionTimestampSource {
+    Native,
+    ForcedAlignment,
+    ChunkBounds,
+}
+
+impl TranscriptionTimestampSource {
+    /// The name results report.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::ForcedAlignment => "forced_alignment",
+            Self::ChunkBounds => "chunk_bounds",
+        }
+    }
+}
+
+/// Seconds from the beginning of the supplied audio
+/// (`TranscriptionSegment`). Overlap is permitted.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TranscriptionSegment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    /// Anonymous label stable for this transcription; `None` when unknown.
+    pub speaker: Option<String>,
+}
+
+/// One word's time (`TranscriptionWord`), as [`TranscriptionSegment`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TranscriptionWord {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    pub speaker: Option<String>,
+}
+
+/// Provider evidence from executed work, not merely a requested backend
+/// (`TranscriptionDeviceProof`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranscriptionDeviceProof {
+    pub backend: String,
+    pub device_type: String,
+    pub device_name: String,
+    pub execution_verified: bool,
+    pub cpu_fallback: bool,
+}
+
+impl Default for TranscriptionDeviceProof {
+    fn default() -> Self {
+        Self {
+            backend: String::new(),
+            device_type: String::new(),
+            device_name: String::new(),
+            execution_verified: false,
+            cpu_fallback: true,
+        }
+    }
+}
+
+/// `TranscriptionInferenceProvenance`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TranscriptionInferenceProvenance {
+    pub source: String,
+    pub audio_encoder: TranscriptionDeviceProof,
+    pub text_decoder: TranscriptionDeviceProof,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranscriptionResult {
     pub language: String,
@@ -68,6 +141,33 @@ pub struct TranscriptionResult {
     pub prompt_tokens: usize,
     pub chunks: usize,
     pub timings: TranscriptionTimings,
+    /// Optional timed results (Gufo #1869); empty keeps text-only providers
+    /// unchanged. Bounds must be finite, `0 <= start <= end <=
+    /// audio_samples / sample_rate`. The host clamps a bound at most one
+    /// second outside the audio; any other invalid row drops every time,
+    /// never the text, and marks the result incomplete. Provider order and
+    /// overlapping speakers are preserved. No chunk-local speaker
+    /// renumbering or generated word timing is performed by the host.
+    pub segments: Vec<TranscriptionSegment>,
+    pub words: Vec<TranscriptionWord>,
+    /// Required when the corresponding vector is non-empty.
+    pub segment_timestamp_source: Option<TranscriptionTimestampSource>,
+    pub word_timestamp_source: Option<TranscriptionTimestampSource>,
+    /// The decoder or alignment did not finish the requested transcription.
+    pub incomplete: bool,
+    /// Provider-reported alignment status; `None` when no alignment was run.
+    pub alignment_status: Option<String>,
+    pub unaligned_words: usize,
+    pub timestamp_failure_reason: Option<String>,
+    /// `None` when the provider cannot verify actual component execution.
+    pub inference_provenance: Option<TranscriptionInferenceProvenance>,
+    /// Exact generated-token usage when the provider does not expose token
+    /// IDs; `None`: `generated_ids.len()` is the available usage count.
+    pub generated_token_count: Option<usize>,
+    /// Reports a non-empty `decoded` as `raw_model_text` in JSON results.
+    /// Off by default: decoder output can hold internal markup clients
+    /// should not see.
+    pub report_raw_model_text: bool,
 }
 
 impl Default for TranscriptionResult {
@@ -84,7 +184,26 @@ impl Default for TranscriptionResult {
             prompt_tokens: 0,
             chunks: 0,
             timings: TranscriptionTimings::default(),
+            segments: Vec::new(),
+            words: Vec::new(),
+            segment_timestamp_source: None,
+            word_timestamp_source: None,
+            incomplete: false,
+            alignment_status: None,
+            unaligned_words: 0,
+            timestamp_failure_reason: None,
+            inference_provenance: None,
+            generated_token_count: None,
+            report_raw_model_text: false,
         }
+    }
+}
+
+impl TranscriptionResult {
+    /// The generated tokens to report: [`Self::generated_token_count`], else
+    /// the number of [`Self::generated_ids`].
+    pub fn generated_tokens(&self) -> usize {
+        self.generated_token_count.unwrap_or(self.generated_ids.len())
     }
 }
 
@@ -235,5 +354,47 @@ pub trait AsrModel: Send + Sync {
     /// Live transcription, for a model that decodes while audio arrives.
     fn live(&self) -> Option<&dyn LiveTranscriber> {
         None
+    }
+
+    /// Generation budget, in [`TranscriptionRequest::max_new_tokens`] units,
+    /// of a request that names none (`DefaultNewTokens`, Gufo #1869): an
+    /// OpenAI client that sends no `max_tokens`, a realtime turn or `gufo
+    /// transcribe` without `--max-tokens`. A model that splits audio into
+    /// chunks (Qwen3-ASR) applies it to each chunk; one that decodes the
+    /// whole input at once applies it to the request. Positive and at most
+    /// [`AsrModel::maximum_new_tokens`].
+    fn default_new_tokens(&self) -> usize {
+        256
+    }
+
+    /// Largest `max_tokens` an HTTP request may ask for, in the same units;
+    /// at least [`AsrModel::default_new_tokens`] (`MaximumNewTokens`). The
+    /// command line takes any `--max-tokens` that fits its `--context`.
+    fn maximum_new_tokens(&self) -> usize {
+        512
+    }
+
+    /// Maximum input duration in whole seconds; positive
+    /// (`MaximumAudioSeconds`).
+    fn maximum_audio_seconds(&self) -> u64 {
+        1800
+    }
+
+    /// Sample rate, 8000 to 192000 Hz, of the audio serve passes to
+    /// [`AsrModel::transcribe`] (`InputSampleRate`, Gufo #1870): uploads to
+    /// `POST /v1/audio/transcriptions` and committed realtime buffers are
+    /// resampled once, straight to it. At 16000 the request carries
+    /// [`TranscriptionRequest::pcm16k`]; any other rate arrives as mono IEEE
+    /// float32 WAV in [`TranscriptionRequest::wav`], with no 16 kHz step in
+    /// between. `gufo transcribe` passes the audio file in `wav` at its own
+    /// rate; live streams declare theirs.
+    fn input_sample_rate(&self) -> u32 {
+        AUDIO_SAMPLE_RATE
+    }
+
+    /// Execution backend reported by the model, not a dispatch qualification
+    /// (`BackendName`).
+    fn backend_name(&self) -> String {
+        "native-hip".into()
     }
 }

@@ -45,8 +45,13 @@ for formats, limits and language/sampling controls. Use `--context` to set token
 the public model ID. ASR runs separately with `gufo serve asr`; llama-swap
 can expose both processes under one API URL.
 Repeated Base requests reuse the same reference's encoder features and exact
-waveform-decoder state. One reference prefix is retained per runtime; changing
-voices replaces it. This preserves generated audio and reduces warm latency.
+waveform-decoder state: the features of the 8 most recent references (up to
+64 MiB of reference audio) and the decoder states of the 4 most recent
+reference prefixes are retained. A prompt identical to a recent one (same
+text, voice, instruction and reference) skips its talker prefill: the talker
+keeps the last prompt's state and BF16 snapshots of up to 4 recent prompts
+of up to 256 positions (at most 28 MiB each, 112 MiB in all, held while the
+model is loaded). This preserves generated audio and reduces warm latency.
 
 Concurrent requests share the GPU: up to 8 (or half of `--context`, if
 smaller) advance one codec frame per step together, and each produces the

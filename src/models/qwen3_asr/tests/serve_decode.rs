@@ -75,7 +75,9 @@ fn serve_decode_matches_qwen3() {
     ];
     let seen = Arc::new(Mutex::new(Vec::new()));
     let recorder = Recorder { info: AsrInfo::default(), seen: seen.clone() };
-    let service = Arc::new(AsrService::new(Box::new(recorder), AsrServiceOptions::default()));
+    let service = Arc::new(
+        AsrService::new(Box::new(recorder), AsrServiceOptions::default()).expect("ASR service"),
+    );
     for (name, file) in inputs {
         let qwen = decode_recording(&file).unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut body =

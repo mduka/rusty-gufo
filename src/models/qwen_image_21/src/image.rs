@@ -20,6 +20,15 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
+/// One byte per pixel, row-major: 255 repaints the pixel, 0 keeps it
+/// (`Mask`, `ext::ImageMask`); [`token_mask`] thresholds values in between.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mask {
+    pub width: i32,
+    pub height: i32,
+    pub values: Vec<u8>,
+}
+
 /// A LoRA adapter registered with [`crate::Model::add_lora`], selected by
 /// name (`ImageLora`); the scale multiplies the adapter's own alpha/rank.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,6 +71,10 @@ pub struct Request {
     /// `steps * strength` steps run). 1 starts from pure noise.
     pub init_image: Option<Image>,
     pub strength: f64,
+    /// Inpainting: the region of `init_image` to repaint, at its size. The
+    /// rest of the start image is kept, at any `strength`; at 1 the region
+    /// starts from pure noise.
+    pub mask: Option<Mask>,
 }
 
 impl Default for Request {
@@ -78,6 +91,7 @@ impl Default for Request {
             guidance_scale: None,
             init_image: None,
             strength: 1.0,
+            mask: None,
         }
     }
 }
@@ -189,7 +203,59 @@ pub fn validate_request(request: &Request) -> Result<()> {
     if let Some(image) = &request.init_image {
         check_image(image)?;
     }
+    if let Some(mask) = &request.mask {
+        let Some(init) = &request.init_image else {
+            return Err(Error::invalid("mask requires a start image"));
+        };
+        if mask.width != init.width
+            || mask.height != init.height
+            || mask.values.len() != mask.width as usize * mask.height as usize
+        {
+            return Err(Error::invalid("mask must have the start image's size"));
+        }
+        token_mask(mask, request.width, request.height)?;
+    }
     Ok(())
+}
+
+/// `TokenMask`: the inpainting mask on the latent token grid of a `width` x
+/// `height` output, one value per 16 x 16 pixel token, row-major: 1 repaints
+/// the token, 0 keeps it. The mask is resized to the output size as the
+/// start image is, then a token repaints when any of its pixels is at least
+/// 128 (max-pooled, so edges stay inside the repainted region). An
+/// invalid-argument error when no token repaints.
+pub fn token_mask(mask: &Mask, width: i32, height: i32) -> Result<Vec<f32>> {
+    if width % 16 != 0 || height % 16 != 0 || width <= 0 || height <= 0 {
+        return Err(Error::invalid("invalid inpainting output size"));
+    }
+    // Resize as the start image (Pillow Lanczos), through a gray RGBA copy.
+    let mut gray =
+        Image { width: mask.width, height: mask.height, rgba: vec![255; mask.values.len() * 4] };
+    for (pixel, &value) in gray.rgba.as_chunks_mut::<4>().0.iter_mut().zip(&mask.values) {
+        pixel[..3].fill(value);
+    }
+    let resized = resize_image(&gray, width, height)?;
+    // A token repaints when any of its pixels is at least half selected, the
+    // threshold of Diffusers' binarized mask.
+    let (width, height) = (width as usize, height as usize);
+    let columns = width / 16;
+    let mut tokens = vec![0.0f32; columns * (height / 16)];
+    let mut any = false;
+    for (y, row) in resized.rgba.chunks_exact(width * 4).enumerate() {
+        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[0] >= 128 {
+                tokens[y / 16 * columns + x / 16] = 1.0;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return Err(Error::invalid(
+            "mask repaints no 16 x 16 block: resized to the output size, no mask pixel is at \
+             least half selected",
+        ));
+    }
+    Ok(tokens)
 }
 
 /// `ResolveGuidance`: true CFG (`negative + scale * (positive - negative)`,

@@ -45,6 +45,15 @@ every fixture case through the worker as a lone request. The A/B workload
 `tts-customvoice-c8` streams eight requests at once beside the lone one and
 requires every stream's PCM to equal the lone stream's.
 
+The prompt-state caches (Gufo v0.43.0, #1781) replay only a whole,
+bit-identical prompt. `tests/prefix_cache.rs` holds the host helpers to
+Gufo's `prefix_cache_test.cpp` cases, `tests/operators.rs` the BF16 KV
+snapshot kernels to a bit-exact round trip, and
+`prompt_reuse_matches_cold_prefills` in `tests/device_predictor.rs`, greedy
+and sampled, a prompt run after others, replayed in place and restored from
+its snapshot to a fresh model's codes. The parity and concurrency tests
+above run repeated prompts through the same caches.
+
 ```sh
 cargo test --profile gpu-test -p gufo-qwen3-tts-kernels --features gpu
 cargo test --profile gpu-test -p gufo-qwen3-tts --features gpu,models

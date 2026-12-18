@@ -238,17 +238,22 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
     ) -> (std::result::Result<String, RunFailure>, usize, usize) {
         let audio =
             AudioBuffer { sample_rate: REALTIME_RATE, channels: 1, samples: decode_pcm16(pcm16) };
-        // What Gufo's `ResampleMono16k` throws.
-        let pcm = match transcription_audio::resample_mono_16k(&audio) {
-            Ok(pcm) => pcm,
+        // What Gufo's `ResampleForTranscription` throws; the model takes the
+        // buffer at its own rate (Gufo #1870).
+        let input = match transcription_audio::resample_for_transcription(
+            &audio,
+            self.service.input_sample_rate(),
+        ) {
+            Ok(input) => input,
             Err(message) => return (Err(RunFailure::Threw(message)), 0, 0),
         };
-        let samples = pcm.len();
+        let samples = input.samples;
         let request = TranscriptionRequest {
+            wav: input.wav,
             context: prompt.to_owned(),
             language: (!language.is_empty()).then(|| language.to_owned()),
-            pcm16k: pcm,
-            ..TranscriptionRequest::default()
+            max_new_tokens: self.service.default_new_tokens(),
+            pcm16k: input.pcm16k,
         };
         let socket = self.socket;
         let mut text = |text: &str| on_text(text.as_bytes());

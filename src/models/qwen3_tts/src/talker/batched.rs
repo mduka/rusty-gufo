@@ -551,8 +551,10 @@ impl Talker {
         Ok(caches)
     }
 
-    /// `PrefillSlot`: one request's prompt into slot `slot`'s caches (slot 0
-    /// is [`Talker::prefill`]).
+    /// `PrefillSlot`: one request's prompt into slot `slot`'s caches. Slot 0
+    /// is the single request's prefill, which replays or restores a whole,
+    /// identical prompt (Gufo #1781); the other slots restore a snapshot of
+    /// exactly this prompt instead of a prefill when one is held.
     pub fn prefill_slot(
         &mut self,
         slot: usize,
@@ -560,7 +562,7 @@ impl Talker {
         tokens: usize,
     ) -> Result<TalkerPrefillOutput, String> {
         if slot == 0 {
-            return self.prefill(input_embeddings, tokens);
+            return self.prefill_with(input_embeddings, tokens, false, true);
         }
         let config = self.config.talker.clone();
         if tokens == 0
@@ -571,18 +573,35 @@ impl Talker {
         }
         let result = (|| {
             self.ensure_slot(slot, tokens)?;
-            let Self { device, buffers, weights, extra_slots, .. } = self;
+            let Self { device, buffers, weights, extra_slots, prompt_cache, .. } = self;
             let extra = &mut extra_slots[slot - 1];
             if tokens > extra.capacity {
                 return Err("Qwen3-TTS prefill exceeds slot capacity".to_string());
             }
             extra.cache_tokens = 0;
+            let cache = extra.cache.as_mut().ok_or("Qwen3-TTS batch slot was not prefilled")?;
+            let restored = prompt_cache.restore_exact(
+                &device.stream,
+                input_embeddings,
+                tokens,
+                config.hidden_size as usize,
+                0,
+                cache.key.as_mut_slice(),
+                cache.value.as_mut_slice(),
+                (config.num_hidden_layers * config.num_key_value_heads) as usize,
+                extra.capacity,
+                config.head_dim as usize,
+            )?;
+            if let Some(output) = restored {
+                extra.cache_tokens = tokens;
+                return Ok(output);
+            }
+            // As in slot 0, only a whole, identical prompt reuses KV state.
             let elements = input_embeddings.len();
             device
                 .stream
                 .upload(input_embeddings, buffers.hidden.slice_mut(0..elements))
                 .map_err(hip("hipMemcpyAsync prefill embeddings"))?;
-            let cache = extra.cache.as_mut().ok_or("Qwen3-TTS batch slot was not prefilled")?;
             run_stack(
                 device,
                 buffers,

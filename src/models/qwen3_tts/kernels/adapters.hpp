@@ -1,9 +1,10 @@
 // Flat forms of Qwen3-TTS launchers whose signatures the Rust launcher
 // contract cannot describe directly (docs/development/DESIGN.md,
 // "launch.toml"): an array of structs, an enum class, a device array of
-// table pointers, device memory of a struct and a double, and a struct of
-// per-slot cache pointers passed by value. Each adapter only forwards; it
-// belongs to the trusted base like the launchers.
+// table pointers, device memory of a struct and a double, a struct of
+// per-slot cache pointers passed by value, and BF16 bits as uint16 pointers.
+// Each adapter only forwards; it belongs to the trusted base like the
+// launchers.
 
 #ifndef GUFO_MODELS_QWEN3_TTS_KERNELS_ADAPTERS_HPP_
 #define GUFO_MODELS_QWEN3_TTS_KERNELS_ADAPTERS_HPP_
@@ -69,6 +70,22 @@ void LaunchBfloat16AttentionBatchedList(
     const float* logits, std::uint32_t vocab_size, bool round_bfloat16,
     const std::uint32_t* params, const std::uint64_t* uniform,
     std::uint32_t* out_code, std::uint32_t* nonfinite_flag, hipStream_t stream);
+
+/// LaunchSaveKvPrefixBf16 with the BF16 snapshots as untyped pointers.
+void LaunchSaveKvPrefixBf16Flat(const float* key_cache,
+                                const float* value_cache, void* snapshot_key,
+                                void* snapshot_value, std::size_t total_heads,
+                                std::size_t capacity, std::size_t tokens,
+                                std::size_t head_dim, hipStream_t stream);
+
+/// LaunchRestoreKvPrefixBf16 with the BF16 snapshots as untyped pointers.
+void LaunchRestoreKvPrefixBf16Flat(const void* snapshot_key,
+                                   const void* snapshot_value, float* key_cache,
+                                   float* value_cache, std::size_t total_heads,
+                                   std::size_t capacity,
+                                   std::size_t snapshot_tokens,
+                                   std::size_t copy_tokens,
+                                   std::size_t head_dim, hipStream_t stream);
 
 }  // namespace gufo::models::qwen3_tts::hip
 

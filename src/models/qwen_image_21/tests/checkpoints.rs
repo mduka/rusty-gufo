@@ -85,6 +85,7 @@ fn replay(model: &Model, cases: &[Value]) -> Vec<String> {
             guidance_scale: case.find("guidance_scale").map(|scale| scale.as_double(0.0) as f32),
             init_image: case.find("init_image").map(pattern),
             strength: case.member_double("strength", 1.0),
+            mask: None,
             prompt: case.member_str("prompt", ""),
             width: case.member_double("width", 0.0) as i32,
             height: case.member_double("height", 0.0) as i32,

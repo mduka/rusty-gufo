@@ -285,7 +285,8 @@ fn convolve3_shape(channels: usize, output_channels: usize) -> bool {
         || ((channels == 576 || channels == 1152) && matches!(output_channels, 288 | 576 | 1152))
 }
 
-/// The hipBLASLt plan policy of `blas.cpp`: a fixed heuristic rank per
+/// The hipBLASLt plan policy of the Qwen family's eager `blas.cpp` (Gufo
+/// #1233; YuE2's `rank` override has no caller here): a fixed heuristic rank per
 /// shape class, measured on the DiT and VAE shapes (the default choices of
 /// the FP32-output shapes are 4–6x slower on gfx1151); the result must need
 /// no workspace.
@@ -361,7 +362,7 @@ impl Runtime {
         let blas = Blas::with_default_atomics(&stream)
             .map_err(|e| Error::runtime(format!("Qwen-Image hipBLAS failed: {e}")))?;
         let lt = BlasLt::new(&stream, 0)
-            .map_err(|e| Error::runtime(format!("Qwen-Image hipBLASLt failed: {e}")))?;
+            .map_err(|e| Error::runtime(format!("hipBLASLt failed: {e}")))?;
         Ok(Self {
             pool: Arc::default(),
             device_weights: HashMap::new(),
@@ -1910,6 +1911,43 @@ impl Runtime {
         let size = out.size();
         k::noise_mix(&self.stream, noise.bf16()?, image.bf16()?, out.bf16_mut()?, size, sigma)
             .map_err(launch_error)?;
+        Ok(out)
+    }
+
+    /// `Runtime::MaskBlend`: inpainting after a step. Rows whose `mask`
+    /// (rows x 1) is 1 keep `latent`; rows at 0 take
+    /// `noise_mix(noise, image, sigma)`.
+    pub fn mask_blend(
+        &mut self,
+        latent: &Matrix,
+        noise: &Matrix,
+        image: &Matrix,
+        mask: &Matrix,
+        sigma: f32,
+    ) -> Result<Matrix> {
+        if latent.rows != noise.rows
+            || latent.cols != noise.cols
+            || latent.rows != image.rows
+            || latent.cols != image.cols
+            || mask.rows != latent.rows
+            || mask.cols != 1
+        {
+            return Err(logic("Qwen-Image inpainting shape mismatch"));
+        }
+        let mut out = self.new_matrix(latent.rows, latent.cols)?;
+        let size = out.size();
+        k::inpaint_blend(
+            &self.stream,
+            latent.bf16()?,
+            noise.bf16()?,
+            image.bf16()?,
+            mask.bf16()?,
+            out.bf16_mut()?,
+            size,
+            latent.cols as u32,
+            sigma,
+        )
+        .map_err(launch_error)?;
         Ok(out)
     }
 

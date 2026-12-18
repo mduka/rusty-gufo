@@ -1,11 +1,14 @@
 #include <cstddef>
 #include <stdexcept>
 
+#include "src/families/qwen/eager/eager_ops.hpp"
 #include "src/models/qwen3_tts/hip/encoder_ops.hpp"
-#include "src/models/qwen3_tts/hip/talker_ops.hpp"
 #include "src/models/qwen3_tts/kernels/adapters.hpp"
 
 namespace gufo::models::qwen3_tts::hip {
+
+// The talker is a Qwen3 decoder: its BF16 operators are the shared ones.
+using namespace ::gufo::qwen::eager;
 
 bool LaunchBfloat16GemvGroupedFlat(const void* weights0, float* output0,
                                    std::size_t rows0, const void* weights1,
@@ -85,9 +88,8 @@ bool LaunchBfloat16QkNormRoPEBatchedList(
     float* const* value_caches, const std::uint32_t* positions,
     const std::uint32_t* capacities, std::uint32_t slots,
     std::uint32_t tokens_per_slot, std::uint32_t num_heads,
-    std::uint32_t num_key_value_heads, std::uint32_t head_dim,
-    float rope_theta, float epsilon, std::uint32_t layer_index,
-    hipStream_t stream) {
+    std::uint32_t num_key_value_heads, std::uint32_t head_dim, float rope_theta,
+    float epsilon, std::uint32_t layer_index, hipStream_t stream) {
   BatchedSlotAttentionArgs args{};
   if (!SlotArgs(key_caches, value_caches, positions, capacities, slots,
                 tokens_per_slot, &args))
@@ -98,12 +100,11 @@ bool LaunchBfloat16QkNormRoPEBatchedList(
 }
 
 void LaunchBfloat16AttentionBatchedList(
-    const float* query, void* output_bfloat16,
-    const float* const* key_caches, const float* const* value_caches,
-    const std::uint32_t* positions, const std::uint32_t* capacities,
-    std::uint32_t slots, std::uint32_t tokens_per_slot, std::size_t layer,
-    std::size_t heads, std::size_t kv_heads, std::size_t head_dim,
-    hipStream_t stream) {
+    const float* query, void* output_bfloat16, const float* const* key_caches,
+    const float* const* value_caches, const std::uint32_t* positions,
+    const std::uint32_t* capacities, std::uint32_t slots,
+    std::uint32_t tokens_per_slot, std::size_t layer, std::size_t heads,
+    std::size_t kv_heads, std::size_t head_dim, hipStream_t stream) {
   BatchedSlotAttentionArgs args{};
   if (!SlotArgs(key_caches, value_caches, positions, capacities, slots,
                 tokens_per_slot, &args))
@@ -131,6 +132,30 @@ bool LaunchSamplePredictorTokenFlat(
       reinterpret_cast<const PredictorSampleParams*>(params),
       reinterpret_cast<const double*>(uniform), out_code, nonfinite_flag,
       stream);
+}
+
+void LaunchSaveKvPrefixBf16Flat(const float* key_cache,
+                                const float* value_cache, void* snapshot_key,
+                                void* snapshot_value, std::size_t total_heads,
+                                std::size_t capacity, std::size_t tokens,
+                                std::size_t head_dim, hipStream_t stream) {
+  LaunchSaveKvPrefixBf16(key_cache, value_cache,
+                         static_cast<std::uint16_t*>(snapshot_key),
+                         static_cast<std::uint16_t*>(snapshot_value),
+                         total_heads, capacity, tokens, head_dim, stream);
+}
+
+void LaunchRestoreKvPrefixBf16Flat(const void* snapshot_key,
+                                   const void* snapshot_value, float* key_cache,
+                                   float* value_cache, std::size_t total_heads,
+                                   std::size_t capacity,
+                                   std::size_t snapshot_tokens,
+                                   std::size_t copy_tokens,
+                                   std::size_t head_dim, hipStream_t stream) {
+  LaunchRestoreKvPrefixBf16(static_cast<const std::uint16_t*>(snapshot_key),
+                            static_cast<const std::uint16_t*>(snapshot_value),
+                            key_cache, value_cache, total_heads, capacity,
+                            snapshot_tokens, copy_tokens, head_dim, stream);
 }
 
 }  // namespace gufo::models::qwen3_tts::hip

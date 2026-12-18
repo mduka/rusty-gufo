@@ -67,9 +67,10 @@ jq -r '.data[0].b64_json' response.json | base64 --decode > output.png
 | `guidance_scale` | 0 to 100, default 1 (off). Above 1 turns on true classifier-free guidance; each step runs twice, so it takes about twice as long. Without `negative_prompt`, the negative side is an empty prompt. |
 | `strength` | 0.01 to 1 (the default). Below 1, as Diffusers' image to image, only the last `steps` × `strength` steps run, from the noised start image. With `size` `auto`, the output keeps the start image's size, rounded to multiples of 32. |
 | `image` | Start image of a JSON generation: base64 PNG or JPEG, or a `data:` URL. URLs are not fetched. |
+| `mask` | Edits only: a PNG the size of the first image. rusty-gufo resizes it to the output size and repaints every 16 × 16 block holding a pixel with alpha below 128; the rest is kept, at any `strength` (at 1 from pure noise). A mask that repaints no block is refused. Describe the whole new image; upload the image twice to also keep it as a reference. |
 
 Edit noise combines `seed` with the resized reference pixels, image to image
-noise also with the resized start image. The same edit replays exactly,
+and inpainting noise also with the resized start image. The same edit replays exactly,
 including after restarting the server, while editing an image with its
 generation seed does not reuse its original noise.
 
@@ -83,12 +84,13 @@ then loads the text encoder again (16 GB).
 
 The official repository recommends 2048²; rusty-gufo follows the pinned Diffusers
 1024² default. Set `size` explicitly for larger output. Output is PNG/base64;
-URL output, separate masks, streaming and `input_fidelity` are unsupported.
+URL output, streaming and `input_fidelity` are unsupported.
 OpenAI SDK clients use the local `/v1` base URL; `seed`, `steps`,
 `negative_prompt`, `guidance_scale` and `strength` are extensions supplied
-through `extra_body` (both endpoints). Below full `strength`, an edit's first
-image is the start image and further images stay references. Unknown fields
-are ignored.
+through `extra_body` (both endpoints). Below full `strength` or with a `mask`,
+an edit's first image is the start image and further images stay references.
+Unknown fields are ignored. The A1111 `img2img` route takes a `mask` too
+(white repaints, `inpainting_mask_invert` swaps the sides).
 
 For llama-swap, add this model and send the same requests to the proxy:
 

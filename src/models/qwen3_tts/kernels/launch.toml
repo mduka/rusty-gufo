@@ -9,14 +9,17 @@ name = "qwen3_tts"
 root = "../../../.."
 namespace = "gufo::models::qwen3_tts::hip"
 headers = [
-  "src/models/qwen3_tts/hip/talker_ops.hpp",
+  "src/families/qwen/eager/eager_ops.hpp",
   "src/models/qwen3_tts/hip/speech_decoder_ops.hpp",
   "src/models/qwen3_tts/hip/encoder_ops.hpp",
   "src/models/qwen3_tts/kernels/adapters.hpp",
 ]
 
+# The talker's BF16 operators are the Qwen family's eager ones (Gufo #1233),
+# in the `gufo::qwen::eager` namespace, built with the default flags as before
+# the move (src/families/qwen/eager/CMakeLists.txt).
 [[source]]
-path = "src/models/qwen3_tts/hip/talker_ops.hip"
+path = "src/families/qwen/eager/eager_ops.hip"
 
 [[source]]
 path = "src/models/qwen3_tts/hip/speech_decoder_ops.hip"
@@ -31,7 +34,7 @@ path = "src/models/qwen3_tts/kernels/adapters.hip"
 
 [[launcher]]
 name = "bf16_attention"
-cpp = "LaunchBfloat16Attention"
+cpp = "::gufo::qwen::eager::LaunchBfloat16Attention"
 returns = "void"
 doc = "Causal attention over the f32 cache `[layer][kv_head][capacity][head_dim]` with BF16 scores, probabilities and output; writes this step's K/V unless `cache_written`."
 params = [
@@ -59,7 +62,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_per_head_rms_norm"
-cpp = "LaunchBfloat16PerHeadRMSNorm"
+cpp = "::gufo::qwen::eager::LaunchBfloat16PerHeadRMSNorm"
 returns = "void"
 doc = "BF16 RMSNorm of every head in place (the separate q/k path when the fused kernel declines)."
 params = [
@@ -77,7 +80,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_rope_and_round_v"
-cpp = "LaunchBfloat16RoPEAndRoundV"
+cpp = "::gufo::qwen::eager::LaunchBfloat16RoPEAndRoundV"
 returns = "void"
 doc = "BF16 rotation of q and k and BF16 rounding of v, in place."
 params = [
@@ -98,7 +101,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_qk_norm_rope"
-cpp = "LaunchBfloat16QkNormRoPE"
+cpp = "::gufo::qwen::eager::LaunchBfloat16QkNormRoPE"
 returns = "supported"
 doc = "Fused q/k BF16 RMSNorm and RoPE and v rounding; with a cache also stores K/V at `start_position` of layer `layer_index` (`[layer][kv_head][max_context][head_dim]`). Declines heads wider than one workgroup and a cache window overrun."
 params = [
@@ -126,9 +129,9 @@ probes = [
 
 [[launcher]]
 name = "bf16_residual_add_rms_norm"
-cpp = "LaunchBfloat16ResidualAddRMSNorm"
+cpp = "::gufo::qwen::eager::LaunchBfloat16ResidualAddRMSNorm"
 returns = "void"
-doc = "Optionally adds the BF16-rounded `update` into `hidden`, then writes the BF16 RMSNorm (normalization rounded before the weight)."
+doc = "Optionally adds the BF16-rounded `update` into `hidden`, then writes the BF16 RMSNorm (normalization rounded before the weight). Rows of 2048 values keep the row and its weights in registers, with the same index order and sum tree (Gufo #1233)."
 params = [
   { name = "hidden", kind = "inout", elem = "f32", len = "batch_size * dimension" },
   { name = "update", kind = "in", elem = "f32", len = "batch_size * dimension", optional = true },
@@ -137,6 +140,9 @@ params = [
   { name = "batch_size", kind = "scalar", type = "usize" },
   { name = "dimension", kind = "scalar", type = "usize" },
   { name = "epsilon", kind = "scalar", type = "f32" },
+  { name = "stream", kind = "stream" },
+  # HF Qwen3's FP32 scale (Gufo #1233's `RmsScale`); `kBfloat16` is YuE2's.
+  { name = "scale", kind = "const", cpp_type = "::gufo::qwen::eager::RmsScale", value = "::gufo::qwen::eager::RmsScale::kFloat" },
 ]
 probes = [
   { batch_size = 3, dimension = 2048, epsilon = 1e-6, with = ["update", "weight"] },
@@ -145,7 +151,7 @@ probes = [
 
 [[launcher]]
 name = "round_bf16_in_place"
-cpp = "LaunchRoundBfloat16InPlace"
+cpp = "::gufo::qwen::eager::LaunchRoundBfloat16InPlace"
 returns = "void"
 doc = "Rounds every value to BF16 in place."
 params = [
@@ -156,7 +162,7 @@ probes = [{ count = 3072 }, { count = 1 }]
 
 [[launcher]]
 name = "bf16_to_f32"
-cpp = "LaunchBfloat16ToFloat"
+cpp = "::gufo::qwen::eager::LaunchBfloat16ToFloat"
 returns = "void"
 doc = "Widens BF16 values to f32."
 params = [
@@ -168,7 +174,7 @@ probes = [{ count = 2048 }, { count = 257 }]
 
 [[launcher]]
 name = "bf16_swiglu"
-cpp = "LaunchBfloat16SwiGlu"
+cpp = "::gufo::qwen::eager::LaunchBfloat16SwiGlu"
 returns = "void"
 doc = "BF16 SiLU(gate) times up, written as f32 and/or BF16."
 params = [
@@ -185,7 +191,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_bias_silu"
-cpp = "LaunchBfloat16BiasSilu"
+cpp = "::gufo::qwen::eager::LaunchBfloat16BiasSilu"
 returns = "void"
 doc = "BF16 SiLU of `input` plus a BF16 bias per column, written as f32 and/or BF16."
 params = [
@@ -203,7 +209,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_bias"
-cpp = "LaunchBfloat16Bias"
+cpp = "::gufo::qwen::eager::LaunchBfloat16Bias"
 returns = "void"
 doc = "BF16 sum of `input` and a BF16 bias per column."
 params = [
@@ -217,7 +223,7 @@ probes = [{ rows = 3, columns = 2048 }, { rows = 1, columns = 5 }]
 
 [[launcher]]
 name = "bf16_bias_in_place"
-cpp = "LaunchBfloat16Bias"
+cpp = "::gufo::qwen::eager::LaunchBfloat16Bias"
 returns = "void"
 doc = "`bf16_bias` with `values` as input and output."
 params = [
@@ -275,7 +281,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_gemv"
-cpp = "LaunchBfloat16Gemv"
+cpp = "::gufo::qwen::eager::LaunchBfloat16Gemv"
 returns = "supported"
 doc = "`output[b * rows + m] = sum_k weights[m * columns + k] * inputs[b * columns + k]` with a fixed f32 reduction; declines batches above 8 and weights or inputs without 8-byte alignment."
 params = [
@@ -317,7 +323,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_gemv_swiglu"
-cpp = "LaunchBfloat16GemvSwiGlu"
+cpp = "::gufo::qwen::eager::LaunchBfloat16GemvSwiGlu"
 returns = "supported"
 doc = "`output[b * rows + m] = bf16(silu(gate) * up)` of the gate and up rows of `bf16_gemv` in one launch, with its reduction order, so the result equals `bf16_gemv_grouped` followed by `bf16_swiglu` bit for bit; declines batches above 4 and weights or inputs without 8-byte alignment."
 params = [
@@ -338,7 +344,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_qk_norm_rope_indirect_pos"
-cpp = "LaunchBfloat16QkNormRoPEIndirectPos"
+cpp = "::gufo::qwen::eager::LaunchBfloat16QkNormRoPEIndirectPos"
 returns = "supported"
 doc = "`bf16_qk_norm_rope` of one token at the cache position `*device_position`, read on the device, so a captured graph replays across decode steps. Declines heads wider than one workgroup."
 params = [
@@ -365,7 +371,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_attention_indirect_pos"
-cpp = "LaunchBfloat16AttentionIndirectPos"
+cpp = "::gufo::qwen::eager::LaunchBfloat16AttentionIndirectPos"
 returns = "void"
 doc = "`bf16_attention` of one token at the cache position `*device_position`, read on the device, with scores for `shared_capacity` positions in shared memory, so a captured graph replays across decode steps of one capacity bucket."
 params = [
@@ -393,7 +399,7 @@ probes = [
 
 [[launcher]]
 name = "bf16_bias_to_bf16"
-cpp = "LaunchBfloat16BiasToBfloat16"
+cpp = "::gufo::qwen::eager::LaunchBfloat16BiasToBfloat16"
 returns = "void"
 doc = "BF16 of each f32 `input` value plus a BF16 bias per column, stored as BF16."
 params = [
@@ -407,7 +413,7 @@ probes = [{ rows = 3, columns = 1024 }, { rows = 1, columns = 5 }]
 
 [[launcher]]
 name = "precompute_projected_embeddings"
-cpp = "LaunchPrecomputeProjectedEmbeddings"
+cpp = "::gufo::qwen::eager::LaunchPrecomputeProjectedEmbeddings"
 returns = "supported"
 doc = "`output[v][r] = bf16(sum_k weights[r][k] * table[v][k] + bias[r])` with `bf16_gemv`'s products and reduction order, so a looked-up row equals the projection of that embedding. Declines weights or table without 8-byte alignment."
 params = [
@@ -427,7 +433,7 @@ probes = [
 
 [[launcher]]
 name = "projected_predictor_lookup_indirect"
-cpp = "LaunchProjectedPredictorLookupIndirect"
+cpp = "::gufo::qwen::eager::LaunchProjectedPredictorLookupIndirect"
 returns = "void"
 doc = "Widens row `*device_code` of a BF16 table to f32, the code read on the device."
 params = [
@@ -518,7 +524,7 @@ probes = [
 
 [[launcher]]
 name = "batched_bf16_embedding_lookup"
-cpp = "LaunchBatchedBfloat16EmbeddingLookup"
+cpp = "::gufo::qwen::eager::LaunchBatchedBfloat16EmbeddingLookup"
 returns = "void"
 doc = "Row `token_ids[r]` of a BF16 table widened to f32 row `r` of `output`, for `count` rows (`LaunchEmbeddingLookup` per row)."
 params = [
@@ -533,7 +539,7 @@ probes = [{ count = 8, hidden_size = 2048, rows = 3 }, { count = 1, hidden_size 
 
 [[launcher]]
 name = "gather_strided_bf16_rows"
-cpp = "LaunchGatherStridedBfloat16Rows"
+cpp = "::gufo::qwen::eager::LaunchGatherStridedBfloat16Rows"
 returns = "void"
 doc = "BF16 row `s * row_stride + row_offset` of `input` into row `s` of `output`, for `slots` rows (each slot's last predictor row)."
 params = [
@@ -552,7 +558,7 @@ probes = [
 
 [[launcher]]
 name = "batched_projected_predictor_lookup_indirect"
-cpp = "LaunchBatchedProjectedPredictorLookupIndirect"
+cpp = "::gufo::qwen::eager::LaunchBatchedProjectedPredictorLookupIndirect"
 returns = "void"
 doc = "`projected_predictor_lookup_indirect` for `batch` slots: row `frame_codes[b * code_stride + code_offset]` of a BF16 table (row 0 for a code at or above `vocab_size`) widened to f32 row `b * out_row_stride + out_row_offset`; the other rows keep their values."
 params = [
@@ -575,7 +581,7 @@ probes = [
 
 [[launcher]]
 name = "scatter_strided_f32_rows"
-cpp = "LaunchScatterStridedFloatRows"
+cpp = "::gufo::qwen::eager::LaunchScatterStridedFloatRows"
 returns = "void"
 doc = "f32 row `b` of `input` into row `b * out_row_stride + out_row_offset` of `output`, for `batch` rows; the other rows keep their values."
 params = [
@@ -590,6 +596,51 @@ requires = ["batch > 0"]
 probes = [
   { batch = 8, out_row_stride = 2, out_row_offset = 0, hidden_size = 1024 },
   { batch = 1, out_row_stride = 1, out_row_offset = 0, hidden_size = 3 },
+]
+
+# --- Talker KV prefix snapshots (Gufo #1781) ----------------------------------
+
+[[launcher]]
+name = "save_kv_prefix_bf16"
+cpp = "LaunchSaveKvPrefixBf16Flat"
+returns = "void"
+doc = "Packs positions `0..tokens` of the `[total_heads][capacity][head_dim]` f32 caches into `[total_heads][tokens][head_dim]` BF16 bit snapshots (the high halves: lossless for the talker's BF16-rounded keys and values)."
+params = [
+  { name = "key_cache", kind = "in", elem = "f32", len = "total_heads * capacity * head_dim" },
+  { name = "value_cache", kind = "in", elem = "f32", len = "total_heads * capacity * head_dim" },
+  { name = "snapshot_key", kind = "out", elem = "bf16", len = "total_heads * tokens * head_dim" },
+  { name = "snapshot_value", kind = "out", elem = "bf16", len = "total_heads * tokens * head_dim" },
+  { name = "total_heads", kind = "scalar", type = "usize" },
+  { name = "capacity", kind = "scalar", type = "usize" },
+  { name = "tokens", kind = "scalar", type = "usize" },
+  { name = "head_dim", kind = "scalar", type = "usize" },
+]
+requires = ["tokens <= capacity"]
+probes = [
+  { total_heads = 4, capacity = 32, tokens = 11, head_dim = 128 },
+  { total_heads = 3, capacity = 9, tokens = 9, head_dim = 200 },
+]
+
+[[launcher]]
+name = "restore_kv_prefix_bf16"
+cpp = "LaunchRestoreKvPrefixBf16Flat"
+returns = "void"
+doc = "Restores positions `0..copy_tokens` of `[total_heads][snapshot_tokens][head_dim]` BF16 bit snapshots into the `[total_heads][capacity][head_dim]` f32 caches; the other positions keep their values."
+params = [
+  { name = "snapshot_key", kind = "in", elem = "bf16", len = "total_heads * snapshot_tokens * head_dim" },
+  { name = "snapshot_value", kind = "in", elem = "bf16", len = "total_heads * snapshot_tokens * head_dim" },
+  { name = "key_cache", kind = "inout", elem = "f32", len = "total_heads * capacity * head_dim" },
+  { name = "value_cache", kind = "inout", elem = "f32", len = "total_heads * capacity * head_dim" },
+  { name = "total_heads", kind = "scalar", type = "usize" },
+  { name = "capacity", kind = "scalar", type = "usize" },
+  { name = "snapshot_tokens", kind = "scalar", type = "usize" },
+  { name = "copy_tokens", kind = "scalar", type = "usize" },
+  { name = "head_dim", kind = "scalar", type = "usize" },
+]
+requires = ["copy_tokens <= snapshot_tokens", "copy_tokens <= capacity"]
+probes = [
+  { total_heads = 4, capacity = 32, snapshot_tokens = 11, copy_tokens = 7, head_dim = 128 },
+  { total_heads = 2, capacity = 5, snapshot_tokens = 9, copy_tokens = 5, head_dim = 130 },
 ]
 
 # --- Speech-tokenizer decoder (f32) -------------------------------------------

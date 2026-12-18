@@ -3,12 +3,13 @@
 //! contract, so a request replays the C++ image bit for bit
 //! (tests/parity.rs). The same engine runs the eight-step
 //! Qwen-Image-2.1-Turbo checkpoint, merges LoRA adapters per request, and
-//! runs true classifier-free guidance, image to image and multi-reference
-//! edits whose condition caches fit into the free GPU memory.
+//! runs true classifier-free guidance, image to image, inpainting with a
+//! mask and multi-reference edits whose condition caches fit into the free
+//! GPU memory.
 //!
 //! - [`weights`], [`tokenizer`]: the Diffusers directory and its tokenizer;
 //! - [`image`]: decoding, PNG encoding, resizing, validation, the
-//!   schedules;
+//!   inpainting token mask, the schedules;
 //! - [`lora`]: adapter files and the transformer modules they patch;
 //! - [`memory`]: the device memory checks of large requests;
 //! - [`random`]: the request's noise (`std::mt19937_64` and libstdc++'s
@@ -30,7 +31,7 @@ pub mod runtime;
 pub mod tokenizer;
 pub mod weights;
 
-pub use image::{Image, Lora, LoraInfo, Request, SamplingConfig};
+pub use image::{Image, Lora, LoraInfo, Mask, Request, SamplingConfig};
 pub use memory::{DeviceMemory, MemoryEvent};
 pub use pipeline::{GenerateError, Generation, Metrics, Model};
 pub use runtime::Observer;

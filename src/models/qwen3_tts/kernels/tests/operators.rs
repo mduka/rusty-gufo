@@ -6,7 +6,8 @@
 //! fused SwiGLU GEMV equals the separate kernels, the device sampler
 //! picks the host sampler's token, and the batched q/k norm with rotation
 //! and attention of continuous batching (#1808) equal standalone launches
-//! per slot.
+//! per slot, and the talker's BF16 KV prefix snapshots (#1781) restore the
+//! saved positions bit for bit.
 //! cargo test -p gufo-qwen3-tts-kernels --features gpu --test operators
 
 #![cfg(feature = "gpu")]
@@ -687,6 +688,83 @@ fn batched_slots_match_standalone_launches() {
             assert!(same(&read(&stream, &key_caches[slot]), ekc), "key cache: {at}");
             assert!(same(&read(&stream, &value_caches[slot]), evc), "value cache: {at}");
             assert_eq!(&output[range(HEADS * DIM)], &eo[..], "attention: {at}");
+        }
+    }
+}
+
+/// The BF16 KV prefix snapshot restores the saved positions bit for bit and
+/// writes no other position (Gufo #1781's round trip in
+/// `talker_hip_prefill_test.cpp`).
+#[test]
+fn kv_prefix_snapshots_round_trip_bit_for_bit() {
+    const TOTAL_HEADS: usize = 4;
+    const CAPACITY: usize = 32;
+    const SNAPSHOT_TOKENS: usize = 11;
+    const COPY_TOKENS: usize = 7;
+    const DIM: usize = 128;
+    let stream = Stream::new().unwrap();
+    let mut keys = vec![0.0f32; TOTAL_HEADS * CAPACITY * DIM];
+    let mut values = vec![0.0f32; TOTAL_HEADS * CAPACITY * DIM];
+    for head in 0..TOTAL_HEADS {
+        for position in 0..SNAPSHOT_TOKENS {
+            for d in 0..DIM {
+                let index = (head * CAPACITY + position) * DIM + d;
+                keys[index] = bf16((((head + position * 3 + d) % 29) as i32 - 14) as f32 / 8.0);
+                values[index] =
+                    bf16((((head * 5 + position + d * 2) % 31) as i32 - 15) as f32 / 8.0);
+            }
+        }
+    }
+    let key_cache = device(&stream, &keys);
+    let value_cache = device(&stream, &values);
+    let snapshot_len = TOTAL_HEADS * SNAPSHOT_TOKENS * DIM;
+    let mut snapshot_key = bf16_device(&stream, &vec![0; snapshot_len]);
+    let mut snapshot_value = bf16_device(&stream, &vec![0; snapshot_len]);
+    k::save_kv_prefix_bf16(
+        &stream,
+        key_cache.as_slice(),
+        value_cache.as_slice(),
+        snapshot_key.as_mut_slice(),
+        snapshot_value.as_mut_slice(),
+        TOTAL_HEADS,
+        CAPACITY,
+        SNAPSHOT_TOKENS,
+        DIM,
+    )
+    .unwrap();
+    let mut restored_key = device(&stream, &vec![-99.0f32; keys.len()]);
+    let mut restored_value = device(&stream, &vec![-99.0f32; values.len()]);
+    k::restore_kv_prefix_bf16(
+        &stream,
+        snapshot_key.as_slice(),
+        snapshot_value.as_slice(),
+        restored_key.as_mut_slice(),
+        restored_value.as_mut_slice(),
+        TOTAL_HEADS,
+        CAPACITY,
+        SNAPSHOT_TOKENS,
+        COPY_TOKENS,
+        DIM,
+    )
+    .unwrap();
+    let restored_key = read(&stream, &restored_key);
+    let restored_value = read(&stream, &restored_value);
+    for head in 0..TOTAL_HEADS {
+        for position in 0..CAPACITY {
+            for d in 0..DIM {
+                let index = (head * CAPACITY + position) * DIM + d;
+                if position < COPY_TOKENS {
+                    assert_eq!(restored_key[index].to_bits(), keys[index].to_bits(), "key {index}");
+                    assert_eq!(
+                        restored_value[index].to_bits(),
+                        values[index].to_bits(),
+                        "value {index}"
+                    );
+                } else {
+                    assert_eq!(restored_key[index], -99.0, "key {index} untouched");
+                    assert_eq!(restored_value[index], -99.0, "value {index} untouched");
+                }
+            }
         }
     }
 }

@@ -527,10 +527,10 @@ const STREAMED: usize = 4;
 #[test]
 fn golden_sequences() {
     let started = Instant::now();
-    let asr = Arc::new(AsrService::new(
-        fake_asr::model(scripted_transcribe),
-        AsrServiceOptions::default(),
-    ));
+    let asr = Arc::new(
+        AsrService::new(fake_asr::model(scripted_transcribe), AsrServiceOptions::default())
+            .expect("ASR service"),
+    );
     let live_asr = Arc::new(AsrService::new(
         fake_asr::with_live(
             scripted_transcribe,
@@ -544,7 +544,7 @@ fn golden_sequences() {
             },
         ),
         AsrServiceOptions::default(),
-    ));
+    ).expect("ASR service"));
     let tts = TtsService::new(scripted_synthesizer(), TtsServiceOptions::default());
     let tts = Arc::new(tts.expect("service"));
     let server = HttpServer::new(

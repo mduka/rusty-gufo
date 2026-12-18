@@ -73,10 +73,13 @@ fn run(
 
 fn make_service(fake: &Fake) -> Arc<AsrService> {
     let fake = fake.clone();
-    Arc::new(AsrService::new(
-        fake_asr::model(move |request, on_text, _cancelled| run(&fake, request, on_text)),
-        AsrServiceOptions { model_id: "qwen3-asr-1.7b".into(), ..AsrServiceOptions::default() },
-    ))
+    Arc::new(
+        AsrService::new(
+            fake_asr::model(move |request, on_text, _cancelled| run(&fake, request, on_text)),
+            AsrServiceOptions { model_id: "qwen3-asr-1.7b".into(), ..AsrServiceOptions::default() },
+        )
+        .expect("ASR service"),
+    )
 }
 
 /// 0.1 s of PCM16 silence at 8 kHz: 1,600 samples once resampled to
@@ -348,16 +351,19 @@ fn streaming() {
 
 #[test]
 fn transcript_prefix_changes_fail_the_stream() {
-    let service = Arc::new(AsrService::new(
-        fake_asr::model(|_, on_text, _| {
-            if let Some(sink) = on_text {
-                sink("Hello");
-                sink("Help");
-            }
-            Ok(TranscriptionResult::default())
-        }),
-        AsrServiceOptions::default(),
-    ));
+    let service = Arc::new(
+        AsrService::new(
+            fake_asr::model(|_, on_text, _| {
+                if let Some(sink) = on_text {
+                    sink("Hello");
+                    sink("Help");
+                }
+                Ok(TranscriptionResult::default())
+            }),
+            AsrServiceOptions::default(),
+        )
+        .expect("ASR service"),
+    );
     let response = send(&service, multipart("json", "", "true"));
     let outcome = (response.streaming_body.expect("streaming body"))(&mut |_: &[u8]| true);
     assert_eq!(
@@ -374,7 +380,7 @@ fn the_public_id_comes_from_the_operator_or_the_model() {
         let model = fake_asr::declared(info, |_, _, _| Ok(TranscriptionResult::default()));
         let options =
             AsrServiceOptions { model_id: operator.into(), ..AsrServiceOptions::default() };
-        AsrService::new(model, options).model_id()
+        AsrService::new(model, options).expect("ASR service").model_id()
     };
     assert_eq!(id("", ""), "qwen3-asr-1.7b");
     assert_eq!(id("nemotron-3.5-asr-streaming-0.6b", ""), "nemotron-3.5-asr-streaming-0.6b");
@@ -392,11 +398,13 @@ fn only_qwen3_asr_answers_to_its_family_names() {
     let qwen = AsrService::new(
         fake_asr::model(transcribe),
         AsrServiceOptions { model_id: "asr".into(), ..AsrServiceOptions::default() },
-    );
+    )
+    .expect("ASR service");
     assert!(["asr", "qwen3-asr", "qwen3-asr-1.7b"].iter().all(|name| qwen.serves_model(name)));
     let info = AsrInfo { model_id: "nemotron-3.5-asr-streaming-0.6b".into(), ..AsrInfo::default() };
     let nemotron =
-        AsrService::new(fake_asr::declared(info, transcribe), AsrServiceOptions::default());
+        AsrService::new(fake_asr::declared(info, transcribe), AsrServiceOptions::default())
+            .expect("ASR service");
     assert!(nemotron.serves_model("nemotron-3.5-asr-streaming-0.6b"));
     assert!(!nemotron.serves_model("qwen3-asr") && !nemotron.serves_model("qwen3-asr-1.7b"));
 }
@@ -426,7 +434,7 @@ fn a_concurrent_model_admits_requests_itself() {
         };
         let model =
             if concurrent { fake_asr::concurrent(transcribe) } else { fake_asr::model(transcribe) };
-        let service = AsrService::new(model, AsrServiceOptions::default());
+        let service = AsrService::new(model, AsrServiceOptions::default()).expect("ASR service");
         std::thread::scope(|scope| {
             let requests: Vec<_> = (0..2)
                 .map(|_| {

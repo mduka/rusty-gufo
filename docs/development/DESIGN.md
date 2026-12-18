@@ -117,7 +117,10 @@ instantiations of them its operator table (`Qwen4expOps`, its kernel
 crate's `rocm/model_ops.hip.cpp`), and what else differs at runtime its
 traits (`model_traits::ModelTraits`: names, continuation identity, chat
 dialect, MTP costs, MTP block); a model's crate keeps its traits, probe,
-manifests and checks.
+manifests and checks. The BF16 eager operators of Gufo #1233 (the Qwen3
+decoder operators of Qwen3-TTS and the fused attention of Qwen-Image-2.1) sit
+at Gufo's `src/families/qwen/eager` paths; the kernel crate of the model that
+uses a source compiles it.
 Model code, kernels, tests and numerical contracts stay together, and no
 model calls another model's kernels (the Qwen language models share
 `gufo-qwen-kernels`, the `qwen4exp` models `gufo-qwen4exp-kernels`), so a

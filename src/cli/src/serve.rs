@@ -638,7 +638,14 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
         }
     };
     let (model_id, model_aliases) = served_ids(&options.served_model_names);
-    let service = AsrService::new(model, AsrServiceOptions { model_id, model_aliases });
+    let service = match AsrService::new(model, AsrServiceOptions { model_id, model_aliases }) {
+        Ok(service) => service,
+        Err(error) => {
+            let name = if nemotron { "Nemotron ASR" } else { "Qwen3-ASR" };
+            eprintln!("Error enabling {name} service: {error}");
+            return Err(1);
+        }
+    };
     load_log.complete(
         &format!("model={} sessions=1 context_tokens={}", service.model_id(), options.context),
         true,

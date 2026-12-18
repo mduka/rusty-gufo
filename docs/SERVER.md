@@ -563,12 +563,14 @@ routes; edit forms send them as plain form fields, `guidance_scale` and
 | `guidance_scale` | 0 to 100; omitted is the model default (1, unguided, for Qwen-Image-2.1 and Turbo). Above 1, every step runs the prompt and the negative prompt (empty when omitted) |
 | `strength` | 0.01 to 1, default 1: the share of the `steps` schedule that denoises the start image (the last `steps × strength` steps). Below 1 requires a start image |
 | `image` | Generations only: the start image, as base64 or a base64 data URL; URLs are not fetched |
+| `mask` | Edits only: inpainting, an upload the size of the first image whose transparent pixels repaint; it counts toward the uploads' bytes and pixels. Qwen-Image-2.1 resizes it to the output size and repaints every 16 × 16 block holding a pixel with alpha below 128, at any `strength` (at 1 from pure noise); the rest of the start image is kept |
 
-Below full strength, the first image of an edit is the start image and
-further images stay references. With `size` `auto`, a start image keeps its
-own size on the 32-pixel grid, also at full strength. A model without
-guidance or image to image refuses a non-empty `negative_prompt`, a
-`guidance_scale` above 1 or a `strength` below 1 with 400. A request that
+Below full strength or with a mask, the first image of an edit is the start
+image and further images stay references. With `size` `auto`, a start image
+keeps its own size on the 32-pixel grid, also at full strength. A model
+without guidance, image to image or inpainting refuses a non-empty
+`negative_prompt`, a `guidance_scale` above 1, a `strength` below 1 or a
+`mask` with 400, as does a mask that repaints no pixel or no block. A request that
 does not fit into the free GPU memory answers 503 `insufficient_gpu_memory`
 and the server keeps serving; fewer or smaller reference images may fit. A
 lost GPU context fails health and readiness with 503 `device_lost` and runs
@@ -711,15 +713,50 @@ Qwen3-ASR serving uses its own model process:
 `max_tokens`, and `stream`. The native route is deterministic (`temperature=0`)
 and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
 OpenAI transcript delta/done events. Long uploads are split within model
-capacity; `max_tokens` applies per chunk. Timestamp (`timestamp_granularities[]`)
+capacity; `max_tokens` applies per chunk. A request without `max_tokens`
+(OpenAI clients omit it) gets the model's default budget, 256 for Qwen3-ASR,
+as do realtime transcription turns; `max_tokens` is bounded by the model's
+maximum, 512 for Qwen3-ASR. Timestamp (`timestamp_granularities[]`)
 and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
 Serve decodes the `file` (WAV, FLAC, MP3, Ogg Vorbis or Opus, WebM Vorbis or
-Opus, M4A/MP4 AAC, ALAC or Opus, raw AAC; up to 8 channels, 192 kHz and 30
-minutes) and passes every model
-16 kHz mono PCM, so all ASR models take the same uploads. A `file` that cannot
+Opus, M4A/MP4 AAC, ALAC or Opus, raw AAC; up to 8 channels, 192 kHz and the
+model's longest audio, 30 minutes for both models) and passes every model
+mono audio at its input sample rate, so all ASR models take the same uploads.
+The upload is resampled once, straight from its own rate. At 16 kHz, the rate
+of both models, the model gets 16 kHz PCM; at any other rate, from 8 to
+192 kHz, it gets a mono float32 WAV, so a 48 kHz upload sent to a 24 kHz model
+keeps its 8 to 12 kHz band. A `file` that cannot
 be decoded returns 400 `invalid_audio_input` before the model runs; a model
 that rejects its audio does too (an `invalid_audio_input` error event when
 streaming). Other failures return 500 `transcription_failed`.
+
+`verbose_json`, the streamed `transcript.text.done` event and
+`gufo transcribe --format json` (schema `gufo.transcription.v1`) carry the
+model's typed result, as in Gufo 0.43.0:
+
+- `duration`, and `segments` and `words`: start and end seconds from the
+  beginning of the input, the text (`text` for a segment, `word` for a word)
+  and an optional anonymous `speaker`; each segment has an integer `id`, its
+  position. `segment_timestamp_source` and `word_timestamp_source` name the
+  origin of the times: `native`, `forced_alignment` or `chunk_bounds`. A
+  model without timing, which both models here are, returns `segments: []`
+  and no `words`.
+- `incomplete`, `alignment_status`, `unaligned_words` and
+  `timestamp_failure_reason` when decoding or alignment did not finish.
+- `inference_provenance`, the model's evidence of the backend and device that
+  ran its encoder and decoder; `generated_tokens` when the model reports a
+  count without token IDs; and `raw_model_text`, the decoder output, only when
+  the model opts in (neither does).
+
+The server never invents times or speakers. It clamps a bound at most 1 s
+outside the audio to its start or end; any other invalid bound, an empty
+speaker or a missing timestamp source keeps the transcript but drops every
+time (`segments` empty, no `words`, `incomplete` true and
+`timestamp_failure_reason` naming the first rejected row). When streaming, an
+error event (`transcription_failed`) replaces `transcript.text.done` if the
+final text revises a streamed prefix. The `X-Gufo-ASR-Backend` header,
+buffered or streamed, and the command line's `backend` name the model's
+backend, `native-hip` for both models.
 
 `GET /v1/realtime?intent=transcription` upgrades to OpenAI's realtime
 transcription WebSocket interface. [ASR streaming examples](models/qwen3-asr/README.md#streaming)
@@ -727,8 +764,9 @@ describe PCM format, append/commit/clear, event IDs and limits. Models with
 live transcription stream text deltas while audio is still being appended,
 when the session has no prompt and no language or English; the stream
 receives that language. Other sessions transcribe each buffer after its
-commit. The commit ends the utterance with its last deltas and the
-transcript.
+commit; committed 24 kHz buffers reach the model at its input sample rate as
+uploads do, while live streams get the 24 kHz audio. The commit ends the
+utterance with its last deltas and the transcript.
 `turn_detection: {"type": "server_vad"}` lets the server find the turns,
 for every model: `input_audio_buffer.speech_started` when 100 ms of speech
 start a turn and `input_audio_buffer.speech_stopped` after its trailing
@@ -784,8 +822,9 @@ processing defaults; `null` counts as omitted.
 | `lora` | Adapter list; see below |
 | `init_images` | `img2img` only, required: the first entry, as base64 or a base64 data URL; URLs are not fetched |
 | `denoising_strength` | `img2img` only: clamped to 0.01–1; omitted or negative is 0.75, as in sd.cpp and A1111. Ignored by `txt2img` |
-| `mask` | `img2img`: refused with 400 (no inpainting) |
-| `sampler_name`, `scheduler`, `clip_skip`, `enable_hr`, `hr_*`, `alwayson_scripts`, other fields | Ignored |
+| `mask` | `img2img` only: inpainting mask of the init image, as base64 or a base64 data URL, at its size. White (by luma) repaints, the rest is kept; init image and mask share the 32-megapixel budget; 400 if no pixel is repainted or the model does not declare inpainting |
+| `inpainting_mask_invert` | `img2img` with `mask`: 1 repaints black instead, 0 (default) white |
+| `sampler_name`, `scheduler`, `clip_skip`, `enable_hr`, `hr_*`, `alwayson_scripts`, `mask_blur`, `inpainting_fill`, `inpaint_full_res`, other fields | Ignored |
 
 Without `width` and `height`, `img2img` uses the init image's size on the
 32-pixel grid, scaled down to the size limits; one given side keeps its aspect
@@ -831,8 +870,10 @@ preview: `state.job_count` counts generations running or waiting, so clients
 that wait for an idle server do not wait forever.
 
 Deliberate differences from stable-diffusion.cpp: no `sd_cpp_extra_args`,
-`<lora:...>` tags, `mask`, `extra_images`, highres fix, ADetailer, previews or
-interrupt; samplers, schedulers and `clip_skip` are ignored; an omitted
+`<lora:...>` tags, `extra_images`, highres fix, ADetailer, previews or
+interrupt; masks repaint latent blocks (see the `mask` field of the OpenAI
+routes) without `mask_blur`; samplers, schedulers and `clip_skip` are
+ignored; an omitted
 `cfg_scale` is the model's default instead of sd.cpp's engine-wide 7; URL init
 images are never fetched (A1111's `api_enable_requests` setting has no
 equivalent); `img2img` requires `init_images`; wrong field types answer 400

@@ -163,6 +163,11 @@ fn every_case_matches_the_cpp_engine() {
             failures.push(format!("{}: image differs", case.name));
         }
     }
+    // A case added to cases.json fails until the fixture is recorded again
+    // from the C++ engine.
+    for case in common::generations().iter().skip(expected.len()) {
+        failures.push(format!("{}: not in the fixture; record it from the C++ engine", case.name));
+    }
     assert!(failures.is_empty(), "{failures:#?}");
 }
 

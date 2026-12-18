@@ -18,8 +18,14 @@
 //! talker and the code predictor one frame at a time ([`batched`]): each
 //! slot keeps its own caches, sampling and random engine, and a lone slot 0
 //! takes the single-request path above.
+//!
+//! As in Gufo v0.43.0 (#1781), a whole, bit-identical prompt skips its
+//! prefill ([`prompt_cache`]): slot 0 replays its last prompt in place, and
+//! any slot restores one of the last prompts' BF16 KV snapshots; the static
+//! prompt rows and recent references' codec embeddings are kept too.
 
 mod batched;
+mod prompt_cache;
 
 pub use batched::MAX_BATCH_SLOTS;
 
@@ -55,9 +61,10 @@ const TALKER_GRAPH_BUCKETS: [usize; 6] = [32, 256, 512, 1024, 2048, 4096];
 /// The largest vocabulary of the device sampler (`kMaxSampleVocab`).
 const MAX_SAMPLE_VOCAB: u32 = 2048;
 
-/// Rows up to which a projection takes the BF16 GEMV (`kGemmGemvMaxRows`);
-/// prompt projections and prefills of more rows keep hipBLAS, whose
-/// reduction order the outputs were recorded with.
+/// Rows up to which a projection takes the BF16 GEMV (`kGemmGemvMaxRows`).
+/// The reduction order depends on the row count, so a prefill reproduces a
+/// cold one only when it covers the same rows: KV state is reused only for
+/// a whole, identical prompt.
 const GEMM_GEMV_MAX_ROWS: usize = 4;
 
 /// Rows up to which the fused gate/up SwiGLU GEMV runs.
@@ -288,6 +295,7 @@ pub struct Talker {
     candidate_scratch: Vec<TokenScore>,
     predictor_logits: Vec<f32>,
     generated_first_code_flags: Vec<u8>,
+    prompt_cache: prompt_cache::PromptCache,
 }
 
 fn layer_name(layer: usize, suffix: &str) -> String {
@@ -1378,6 +1386,7 @@ impl Talker {
             candidate_scratch: Vec::new(),
             predictor_logits: Vec::new(),
             generated_first_code_flags: Vec::new(),
+            prompt_cache: prompt_cache::PromptCache::default(),
             config,
         })
     }
@@ -1792,13 +1801,14 @@ impl Talker {
         Ok(TalkerPrefillOutput { logits, last_hidden, layer0_output: Vec::new() })
     }
 
-    /// `TalkerHipRuntime::Prefill`.
+    /// `TalkerHipRuntime::Prefill`: a full prefill, whatever the caches
+    /// hold.
     pub fn prefill(
         &mut self,
         input_embeddings: &[f32],
         tokens: usize,
     ) -> Result<TalkerPrefillOutput, String> {
-        self.prefill_with(input_embeddings, tokens, false)
+        self.prefill_with(input_embeddings, tokens, false, false)
     }
 
     /// [`Talker::prefill`] that also returns the hidden state after layer 0
@@ -1808,14 +1818,18 @@ impl Talker {
         input_embeddings: &[f32],
         tokens: usize,
     ) -> Result<TalkerPrefillOutput, String> {
-        self.prefill_with(input_embeddings, tokens, true)
+        self.prefill_with(input_embeddings, tokens, true, false)
     }
 
+    /// `PrefillInternal`: with `reuse_prefix` (and no layer-0 capture), the
+    /// prompt slot 0 holds is replayed and a snapshot of exactly this prompt
+    /// restored instead of a prefill, and a prefill stores a snapshot.
     fn prefill_with(
         &mut self,
         input_embeddings: &[f32],
         tokens: usize,
         capture_layer0: bool,
+        reuse_prefix: bool,
     ) -> Result<TalkerPrefillOutput, String> {
         let config = self.config.talker.clone();
         if tokens == 0
@@ -1824,34 +1838,103 @@ impl Talker {
         {
             return Err("Qwen3-TTS prefill embedding shape is invalid".into());
         }
-        self.cache_tokens = 0;
-        let elements = input_embeddings.len();
-        self.device
-            .stream
-            .upload(input_embeddings, self.buffers.hidden.slice_mut(0..elements))
-            .map_err(hip("hipMemcpyAsync prefill embeddings"))?;
-        // Each layer overwrites the entire visible prefix before causal
-        // attention; unused capacity is never read, even after cancellation.
-        let layer0 = run_stack(
-            &self.device,
-            &mut self.buffers,
-            &self.weights.layers,
-            &self.weights.final_norm,
-            StackShape::talker(&config),
-            tokens,
-            Position::At(0),
-            Caches {
-                key: self.cache.key.as_mut_slice(),
-                value: self.cache.value.as_mut_slice(),
-                capacity: self.maximum_tokens,
-            },
-            capture_layer0,
-        )?;
-        launch_talker_head(&self.device, &mut self.buffers, &self.weights, &config, tokens - 1)?;
-        let mut output = self.finish_step(true)?;
-        output.layer0_output = layer0.unwrap_or_default();
-        self.cache_tokens = tokens;
-        Ok(output)
+        let reuse = reuse_prefix && !capture_layer0;
+        let hidden = config.hidden_size as usize;
+        let head_dim = config.head_dim as usize;
+        let total_heads = (config.num_hidden_layers * config.num_key_value_heads) as usize;
+        let result = (|| {
+            if reuse {
+                let (in_place, replay) =
+                    self.prompt_cache.slot0_replay(input_embeddings, tokens, hidden);
+                if let Some(output) = replay {
+                    self.cache_tokens = tokens;
+                    return Ok(output);
+                }
+                let restored = self.prompt_cache.restore_exact(
+                    &self.device.stream,
+                    input_embeddings,
+                    tokens,
+                    hidden,
+                    in_place,
+                    self.cache.key.as_mut_slice(),
+                    self.cache.value.as_mut_slice(),
+                    total_heads,
+                    self.maximum_tokens,
+                    head_dim,
+                )?;
+                if let Some(output) = restored {
+                    self.prompt_cache.adopt_front_snapshot(tokens);
+                    self.cache_tokens = tokens;
+                    return Ok(output);
+                }
+            }
+            self.cache_tokens = 0;
+            self.prompt_cache.forget_slot0();
+            let elements = input_embeddings.len();
+            self.device
+                .stream
+                .upload(input_embeddings, self.buffers.hidden.slice_mut(0..elements))
+                .map_err(hip("hipMemcpyAsync prefill embeddings"))?;
+            // Each layer overwrites the entire visible prefix before causal
+            // attention; unused capacity is never read, even after
+            // cancellation.
+            let layer0 = run_stack(
+                &self.device,
+                &mut self.buffers,
+                &self.weights.layers,
+                &self.weights.final_norm,
+                StackShape::talker(&config),
+                tokens,
+                Position::At(0),
+                Caches {
+                    key: self.cache.key.as_mut_slice(),
+                    value: self.cache.value.as_mut_slice(),
+                    capacity: self.maximum_tokens,
+                },
+                capture_layer0,
+            )?;
+            launch_talker_head(
+                &self.device,
+                &mut self.buffers,
+                &self.weights,
+                &config,
+                tokens - 1,
+            )?;
+            // The snapshot is an optimization: when it cannot be stored (for
+            // example the allocation fails), the request still succeeds
+            // uncached.
+            let pending = if reuse {
+                self.prompt_cache
+                    .queue_kv_snapshot(
+                        &self.device.stream,
+                        input_embeddings,
+                        tokens,
+                        hidden,
+                        &self.cache.key,
+                        &self.cache.value,
+                        total_heads,
+                        self.maximum_tokens,
+                        head_dim,
+                    )
+                    .unwrap_or_default()
+            } else {
+                prompt_cache::PendingKvSnapshot::default()
+            };
+            let mut output = self.finish_step(true)?;
+            output.layer0_output = layer0.unwrap_or_default();
+            self.cache_tokens = tokens;
+            self.prompt_cache.remember_slot0(input_embeddings, tokens, &output);
+            if reuse {
+                self.prompt_cache.commit_kv_snapshot(pending, &output);
+            }
+            Ok(output)
+        })();
+        if result.is_err() {
+            let _ = self.device.stream.synchronize();
+            self.cache_tokens = 0;
+            self.prompt_cache.forget_slot0();
+        }
+        result
     }
 
     /// `RunTalkerToken`: one cached step over the prepared frame embedding.
@@ -2065,14 +2148,50 @@ impl Talker {
         ])
     }
 
-    /// The projected TTS BOS, EOS and pad rows.
-    fn special_rows(&mut self) -> Result<Vec<f32>, String> {
+    /// `EnsureStaticPromptEmbeddings`: the projected TTS BOS, EOS and pad
+    /// rows and the codec pad and BOS rows, computed once. All of them or
+    /// none are kept: the check tests only the first.
+    fn ensure_static_prompt_embeddings(&mut self) -> Result<(), String> {
+        if !self.prompt_cache.special.is_empty() {
+            return Ok(());
+        }
         let ids = [
             self.config.tts_bos_token_id,
             self.config.tts_eos_token_id,
             self.config.tts_pad_token_id,
         ];
-        self.project_text(&ids)
+        let special = self.project_text(&ids)?;
+        let codec_pad = self.lookup_codec(&[self.config.talker.codec_pad_id])?;
+        let reference_bos = self.lookup_codec(&[self.config.talker.codec_bos_id])?;
+        self.prompt_cache.codec_pad = codec_pad;
+        self.prompt_cache.reference_bos = reference_bos;
+        self.prompt_cache.special = special;
+        Ok(())
+    }
+
+    /// `GetOrBuildReferenceCodecEmbeddings`: the summed codec embedding of
+    /// every reference frame, kept for the most recent references.
+    fn reference_codec_embeddings(&mut self, codes: &[u32], frames: usize) -> Result<(), String> {
+        if self.prompt_cache.find_reference_codecs(codes, frames) {
+            return Ok(());
+        }
+        let talker = &self.config.talker;
+        let groups = talker.num_code_groups as usize;
+        for frame in codes.chunks_exact(groups).take(frames) {
+            for (group, &code) in frame.iter().enumerate() {
+                let vocabulary = if group == 0 {
+                    talker.vocab_size
+                } else {
+                    self.config.code_predictor.vocab_size
+                };
+                if code >= vocabulary {
+                    return Err("Qwen3-TTS reference codec token is out of range".into());
+                }
+            }
+        }
+        let embeddings = self.build_reference_codec_embeddings(codes, frames)?;
+        self.prompt_cache.insert_reference_codecs(codes, frames, embeddings);
+        Ok(())
     }
 
     /// `BuildCustomVoicePrompt`.
@@ -2132,7 +2251,7 @@ impl Talker {
         codec_ids.push(talker.codec_bos_id);
 
         let hidden = talker.hidden_size as usize;
-        let special = self.special_rows()?;
+        self.ensure_static_prompt_embeddings()?;
         let instruction = if instruction_ids.is_empty() {
             Vec::new()
         } else {
@@ -2141,7 +2260,7 @@ impl Talker {
         let role = self.project_text(&input_ids[..3])?;
         let codec = self.lookup_codec(&codec_ids)?;
         let text = self.project_text(&input_ids[3..input_ids.len() - 5])?;
-        let codec_pad = self.lookup_codec(&[talker.codec_pad_id])?;
+        let special = &self.prompt_cache.special;
         let output = build_non_icl_prompt(&NonIclPromptInput {
             hidden_size: hidden,
             instruction: &instruction,
@@ -2151,7 +2270,7 @@ impl Talker {
             tts_bos: &special[..hidden],
             tts_eos: &special[hidden..2 * hidden],
             tts_pad: &special[2 * hidden..3 * hidden],
-            codec_pad: &codec_pad,
+            codec_pad: &self.prompt_cache.codec_pad,
         })?;
         if output.tokens == 0 || output.tokens > self.maximum_tokens {
             return Err("Qwen3-TTS prompt exceeds runtime capacity".into());
@@ -2165,7 +2284,6 @@ impl Talker {
         input: &VoiceClonePromptInput<'_>,
     ) -> Result<TalkerPromptOutput, String> {
         let talker = self.config.talker.clone();
-        let predictor_vocab = self.config.code_predictor.vocab_size;
         let groups = talker.num_code_groups as usize;
         if input.input_ids.len() < 8 {
             return Err("Qwen3-TTS assistant prompt is too short".into());
@@ -2186,48 +2304,39 @@ impl Talker {
         }
         let codec_ids = self.language_codec_ids(input.language, &normalized_language)?;
         let hidden = talker.hidden_size as usize;
-        let special = self.special_rows()?;
+        self.ensure_static_prompt_embeddings()?;
         let role = self.project_text(&input.input_ids[..3])?;
         let mut codec = self.lookup_codec(&codec_ids)?;
         codec.extend_from_slice(input.speaker_embedding);
         codec.extend(self.lookup_codec(&[talker.codec_pad_id, talker.codec_bos_id])?);
         let target_ids = &input.input_ids[3..input.input_ids.len() - 5];
-        let tts_bos = &special[..hidden];
-        let tts_eos = &special[hidden..2 * hidden];
-        let tts_pad = &special[2 * hidden..3 * hidden];
         let output = if !input.icl_mode {
             let text = self.project_text(target_ids)?;
-            let codec_pad = self.lookup_codec(&[talker.codec_pad_id])?;
+            let special = &self.prompt_cache.special;
             build_non_icl_prompt(&NonIclPromptInput {
                 hidden_size: hidden,
                 instruction: &[],
                 role: &role,
                 codec: &codec,
                 text: &text,
-                tts_bos,
-                tts_eos,
-                tts_pad,
-                codec_pad: &codec_pad,
+                tts_bos: &special[..hidden],
+                tts_eos: &special[hidden..2 * hidden],
+                tts_pad: &special[2 * hidden..3 * hidden],
+                codec_pad: &self.prompt_cache.codec_pad,
             })?
         } else {
             let reference_text_ids = &input.reference_ids[3..input.reference_ids.len() - 2];
             let combined_ids: Vec<u32> =
                 reference_text_ids.iter().chain(target_ids).copied().collect();
             let combined_text = self.project_text(&combined_ids)?;
-            let mut reference_codec = self.lookup_codec(&[talker.codec_bos_id])?;
-            for frame in input.reference_codes.chunks_exact(groups) {
-                for (group, &code) in frame.iter().enumerate() {
-                    let vocabulary = if group == 0 { talker.vocab_size } else { predictor_vocab };
-                    if code >= vocabulary {
-                        return Err("Qwen3-TTS reference codec token is out of range".into());
-                    }
-                }
-            }
-            reference_codec.extend(
-                self.build_reference_codec_embeddings(
-                    input.reference_codes,
-                    input.reference_frames,
-                )?,
+            self.reference_codec_embeddings(input.reference_codes, input.reference_frames)?;
+            let mut reference_codec = self.prompt_cache.reference_bos.clone();
+            reference_codec.extend_from_slice(self.prompt_cache.front_reference_codecs());
+            let special = &self.prompt_cache.special;
+            let (tts_bos, tts_eos, tts_pad) = (
+                &special[..hidden],
+                &special[hidden..2 * hidden],
+                &special[2 * hidden..3 * hidden],
             );
             build_icl_prompt(&IclPromptInput {
                 hidden_size: hidden,
@@ -2547,7 +2656,7 @@ impl Talker {
         if is_cancelled() {
             return Err(cancelled.into());
         }
-        let mut current = self.prefill(&prompt.embeddings, prompt.tokens)?;
+        let mut current = self.prefill_with(&prompt.embeddings, prompt.tokens, false, true)?;
         let mut output = TalkerGenerationOutput {
             codes: Vec::with_capacity(maximum_new_tokens * groups),
             frames: 0,

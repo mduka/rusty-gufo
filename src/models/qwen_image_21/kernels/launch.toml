@@ -15,7 +15,8 @@ headers = [
 ]
 
 # The C++ build compiles every source with -O3 and without FMA contraction;
-# attention adds the iterative ILP scheduler (CMakeLists.txt).
+# the fused attention, shared with the other Qwen models since Gufo #1233
+# (src/families/qwen/eager/CMakeLists.txt), adds the iterative ILP scheduler.
 [[source]]
 path = "src/models/qwen_image_21/hip/kernels.hip"
 flags = ["-O3", "-ffp-contract=off"]
@@ -25,7 +26,7 @@ path = "src/models/qwen_image_21/hip/dense.hip"
 flags = ["-O3", "-ffp-contract=off"]
 
 [[source]]
-path = "src/models/qwen_image_21/hip/attention.hip"
+path = "src/families/qwen/eager/eager_attention.hip"
 flags = ["-O3", "-ffp-contract=off", "-gline-tables-only", "-Xarch_device", "-mllvm=-amdgpu-sched-strategy=iterative-ilp"]
 
 [[source]]
@@ -632,6 +633,24 @@ params = [
 ]
 requires = ["count <= 1099511627776"]
 probes = [{ count = 641, sigma = 0.75 }]
+
+[[launcher]]
+name = "inpaint_blend"
+cpp = "LaunchInpaintBlend"
+returns = "void"
+doc = "Inpainting after a step (Gufo #2081): rows whose `mask` is 1 keep `latent`; rows at 0 take `noise_mix(noise, image, sigma)`, rounded to BF16 before the blend."
+params = [
+  { name = "latent", kind = "in", elem = "bf16", len = "count" },
+  { name = "noise", kind = "in", elem = "bf16", len = "count" },
+  { name = "image", kind = "in", elem = "bf16", len = "count" },
+  { name = "mask", kind = "in", elem = "bf16", len = "count / columns" },
+  { name = "output", kind = "out", elem = "bf16", len = "count" },
+  { name = "count", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "u32" },
+  { name = "sigma", kind = "scalar", type = "f32" },
+]
+requires = ["columns >= 1", "columns <= 2147483647", "count % columns == 0", "count <= 1099511627776"]
+probes = [{ count = 640, columns = 64, sigma = 0.75 }, { count = 192, columns = 64, sigma = 0.0 }]
 
 [[launcher]]
 name = "copy_columns"

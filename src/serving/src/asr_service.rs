@@ -37,7 +37,23 @@ pub struct AsrService {
 }
 
 impl AsrService {
-    pub fn new(model: Box<dyn AsrModel>, options: AsrServiceOptions) -> Self {
+    /// The service of a loaded model; refuses a model whose declared limits
+    /// are out of range (Gufo #1869).
+    pub fn new(model: Box<dyn AsrModel>, options: AsrServiceOptions) -> Result<Self, String> {
+        if model.maximum_audio_seconds() == 0 {
+            return Err("ASR provider maximum audio duration must be positive".into());
+        }
+        if model.default_new_tokens() == 0
+            || model.default_new_tokens() > model.maximum_new_tokens()
+        {
+            return Err(format!(
+                "ASR provider default new tokens must be between 1 and its maximum of {}",
+                model.maximum_new_tokens()
+            ));
+        }
+        if !(8000..=192_000).contains(&model.input_sample_rate()) {
+            return Err("ASR provider input sample rate must be between 8000 and 192000 Hz".into());
+        }
         let AsrServiceOptions { mut model_id, model_aliases } = options;
         if model_id.is_empty() {
             model_id.clone_from(&model.info().model_id);
@@ -45,13 +61,13 @@ impl AsrService {
         if model_id.is_empty() {
             model_id = DEFAULT_MODEL_ID.into();
         }
-        Self {
+        Ok(Self {
             model,
             model_id,
             model_aliases,
             transcription_gate: CancellableGate::default(),
             metrics: Arc::default(),
-        }
+        })
     }
 
     pub fn model_id(&self) -> String {
@@ -71,8 +87,29 @@ impl AsrService {
         &self.model_aliases
     }
 
+    /// The backend the model reports.
     pub fn backend_name(&self) -> String {
-        "native-hip".into()
+        self.model.backend_name()
+    }
+
+    /// The model's budget of a request that names none.
+    pub fn default_new_tokens(&self) -> usize {
+        self.model.default_new_tokens()
+    }
+
+    /// The largest `max_tokens` a request may ask for.
+    pub fn maximum_new_tokens(&self) -> usize {
+        self.model.maximum_new_tokens()
+    }
+
+    /// The longest upload, in seconds.
+    pub fn maximum_audio_seconds(&self) -> u64 {
+        self.model.maximum_audio_seconds()
+    }
+
+    /// The rate the model takes its audio at (Gufo #1870).
+    pub fn input_sample_rate(&self) -> u32 {
+        self.model.input_sample_rate()
     }
 
     /// The service's `/metrics` text (`RenderMetrics`).

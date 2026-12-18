@@ -30,10 +30,11 @@ fn usage_errors_exit_with_two() {
     assert!(stderr.starts_with("error: unexpected argument '--bogus' found"), "{stderr}");
     let help = gufo(&["transcribe", "--help"]);
     assert!(help.status.success());
-    // Gufo 0.40.0's help text, as clap renders it.
+    // Gufo 0.43.0's help text, as clap renders it.
     let text = String::from_utf8_lossy(&help.stdout).into_owned();
     assert!(text.contains("\nUsage: gufo transcribe [OPTIONS] [AUDIO] [OPTIONS] [AUDIO]...\n"));
     assert!(text.contains("-n, --max-tokens <N>"), "{text}");
+    assert!(text.starts_with("Transcribe a recording with native speech recognition.\n"), "{text}");
     let missing = gufo(&["transcribe", "--model", "m", "/nonexistent.wav"]);
     assert_eq!(missing.status.code(), Some(1));
 }
@@ -84,7 +85,8 @@ fn json_report_carries_the_reference_token_ids() {
         "../../models/qwen3_asr/tests/fixtures/qwen3-asr-en.json"
     ))
     .unwrap();
-    assert_eq!(report["schema"], "gufo.qwen3-asr.transcription.v1");
+    assert_eq!(report["schema"], "gufo.transcription.v1");
+    assert_eq!(report["backend"], "native-hip");
     assert_eq!(report["generated_ids"], fixture["generated_ids"]);
     assert_eq!(report["text"], fixture["text"]);
     assert_eq!(report["generated_tokens"], 49);
@@ -93,6 +95,12 @@ fn json_report_carries_the_reference_token_ids() {
     assert_eq!(report["runs"][0]["load_ms"], 0.0);
     let keys: Vec<&str> = report.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(&keys[..4], ["schema", "backend", "language", "text"], "C++ key order");
+    // Qwen3-ASR reports no times (Gufo #1869): the serializer's fields close
+    // the report.
+    assert_eq!(&keys[keys.len() - 2..], ["duration", "segments"]);
+    assert_eq!(report["segments"], serde_json::json!([]));
+    assert!(report.get("words").is_none() && report.get("incomplete").is_none());
+    assert!(report.get("raw_model_text").is_none());
 }
 
 /// Nemotron 3.5 ASR (`GUFO_NEMOTRON_ASR_MODEL`) through `gufo transcribe`,
@@ -115,7 +123,7 @@ fn nemotron_asr_offline_and_live() {
     let output = gufo(&["transcribe", "--model", model, "--format", "json", audio]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["schema"], "gufo.qwen3-asr.transcription.v1");
+    assert_eq!(report["schema"], "gufo.transcription.v1");
     assert_eq!(report["text"], text);
     assert_eq!(report["language"], "English");
     assert_eq!(report["generated_tokens"], 66);

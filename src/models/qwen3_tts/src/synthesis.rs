@@ -16,6 +16,7 @@ use crate::checkpoint::Checkpoint;
 use crate::config::ModelVariant;
 use crate::decoder::{SpeechDecoder, SpeechDecoderOutput};
 use crate::encoders::{SpeakerEncoder, SpeakerEncoderOutput, SpeechEncoder, SpeechEncoderOutput};
+use crate::prefix_cache::{mru_find, mru_insert};
 use crate::talker::{Talker, TalkerGenerationOutput, TalkerPromptOutput, VoiceClonePromptInput};
 use crate::tokenizer::Tokenizer;
 
@@ -69,7 +70,15 @@ pub(crate) struct NativePrompt {
     pub(crate) prepend_reference_audio: bool,
 }
 
-/// The encoded reference of the last Base request.
+/// The Base references whose encodings are kept (`kMaxCachedBaseVoices`).
+const MAX_CACHED_BASE_VOICES: usize = 8;
+
+/// The reference audio bytes kept (`kMaxCachedBaseVoiceBytes`): reference
+/// audio is bounded only by the request size, so a few long clips cannot
+/// pin unbounded host memory. One clip always stays.
+const MAX_CACHED_BASE_VOICE_BYTES: usize = 64 << 20;
+
+/// The encoded reference of a Base request.
 struct BaseAudioFeatures {
     audio: AudioBuffer,
     speaker: SpeakerEncoderOutput,
@@ -85,7 +94,9 @@ pub struct Synthesizer {
     decoder: SpeechDecoder,
     speech_encoder: Option<SpeechEncoder>,
     speaker_encoder: Option<SpeakerEncoder>,
-    base_audio_features: Option<BaseAudioFeatures>,
+    /// The encoded references of recent Base requests, most recently used
+    /// first (Gufo #1781).
+    base_audio_cache: Vec<BaseAudioFeatures>,
 }
 
 impl Synthesizer {
@@ -118,7 +129,7 @@ impl Synthesizer {
             decoder,
             speech_encoder,
             speaker_encoder,
-            base_audio_features: None,
+            base_audio_cache: Vec::new(),
         })
     }
 
@@ -248,10 +259,8 @@ impl Synthesizer {
         if !request.speaker_embedding_only {
             (reference_ids, reference_codes) = self.prepare_base_reference(request)?;
         }
-        let features = self
-            .base_audio_features
-            .as_ref()
-            .ok_or("Qwen3-TTS Base encoders are not initialized")?;
+        let features =
+            self.base_audio_cache.first().ok_or("Qwen3-TTS Base encoders are not initialized")?;
         let speaker_embedding = features.speaker.embedding.clone();
         let talker = self.talker.build_voice_clone_prompt(&VoiceClonePromptInput {
             input_ids: &tokens.input,
@@ -270,7 +279,8 @@ impl Synthesizer {
     }
 
     /// `PrepareBaseAudio`: the speaker embedding of the reference, reused
-    /// while the same audio comes back.
+    /// for the [`MAX_CACHED_BASE_VOICES`] most recent references; the
+    /// reference's features come first.
     fn prepare_base_audio(&mut self, audio: &AudioBuffer) -> Result<(), String> {
         if audio.samples.is_empty() {
             return Err("Qwen3-TTS Base requires reference audio".into());
@@ -280,12 +290,17 @@ impl Synthesizer {
         else {
             return Err("Qwen3-TTS Base encoders are not initialized".into());
         };
-        if self.base_audio_features.as_ref().is_some_and(|features| features.audio == *audio) {
+        if mru_find(&mut self.base_audio_cache, |features| features.audio == *audio).is_some() {
             return Ok(());
         }
         let speaker = speaker_encoder.encode(audio, None)?;
-        self.base_audio_features =
-            Some(BaseAudioFeatures { audio: audio.clone(), speaker, speech: None });
+        mru_insert(
+            &mut self.base_audio_cache,
+            BaseAudioFeatures { audio: audio.clone(), speaker, speech: None },
+            MAX_CACHED_BASE_VOICES,
+            MAX_CACHED_BASE_VOICE_BYTES,
+            |features| features.audio.samples.len() * size_of::<f32>(),
+        );
         Ok(())
     }
 
@@ -300,8 +315,8 @@ impl Synthesizer {
         }
         let reference_ids = self.tokenizer.encode_reference_prompt(&request.reference_text)?;
         let features = self
-            .base_audio_features
-            .as_mut()
+            .base_audio_cache
+            .first_mut()
             .ok_or("Qwen3-TTS Base encoders are not initialized")?;
         if let Some(speech) = &features.speech {
             return Ok((reference_ids, speech.clone()));

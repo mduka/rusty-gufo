@@ -13,10 +13,12 @@ use std::time::Instant;
 use gufo_cli::transcribe::Request;
 use gufo_core::json::Value;
 use gufo_ext_asr::{
-    AsrModel, LiveTranscriber, LiveTranscriptionOptions, TranscriptionRequest, TranscriptionTimings,
+    AsrModel, LiveTranscriber, LiveTranscriptionOptions, TranscriptionRequest, TranscriptionResult,
+    TranscriptionTimings,
 };
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_qwen3_asr::asr::Qwen3Asr;
+use gufo_serve::audio_asr_result::append_transcription_timestamps;
 use gufo_serve::transcription_audio::decode_transcription_audio;
 
 use crate::exit::ExitCode;
@@ -31,7 +33,8 @@ struct Options {
     audio: PathBuf,
     language: String,
     context: String,
-    max_tokens: usize,
+    /// `None` takes the model's default budget (Gufo #1869).
+    max_tokens: Option<usize>,
     capacity: usize,
     repeat: usize,
     warmup: usize,
@@ -65,7 +68,7 @@ fn options_of(request: &Request) -> Result<Options, String> {
         audio,
         language: text(&request.language),
         context: text(&request.prompt),
-        max_tokens: size(request.max_tokens),
+        max_tokens: request.max_tokens.map(size),
         capacity: size(request.context),
         repeat: size(request.repeat),
         warmup: size(request.warmup),
@@ -73,9 +76,8 @@ fn options_of(request: &Request) -> Result<Options, String> {
         format: text(&request.format),
     };
     if options.audio.as_os_str().is_empty()
-        || options.max_tokens == 0
         || options.capacity < 32
-        || options.max_tokens >= options.capacity
+        || options.max_tokens.is_some_and(|tokens| tokens == 0 || tokens >= options.capacity)
         || options.repeat == 0
         || options.repeat > 100
         || options.warmup > 100
@@ -148,16 +150,18 @@ fn mono(samples: &[f32], channels: u32) -> Vec<f32> {
 /// as fast as the model decodes (`RunLiveTranscription`). A piece's time is
 /// the delay it adds after its audio arrives. The recording is decoded with
 /// the transcription limits and containers, as offline transcription
-/// decodes it (Gufo #1890); the stream takes the command's language, prompt,
-/// `--max-tokens` and interrupt (Gufo #1812).
+/// decodes it (Gufo #1890), within the model's duration limit (Gufo #1869);
+/// the stream takes the command's language, prompt, `--max-tokens` and
+/// interrupt (Gufo #1812).
 fn run_live(
     live: &dyn LiveTranscriber,
     options: LiveTranscriptionOptions<'_>,
     wav: &[u8],
+    maximum_seconds: u64,
     format: &str,
     interrupted: &AtomicBool,
 ) -> ExitCode {
-    let decoded = match decode_transcription_audio(wav, &mut || false) {
+    let decoded = match decode_transcription_audio(wav, &mut || false, maximum_seconds) {
         Ok(decoded) => decoded,
         Err(error) => {
             eprintln!("Error: {error}");
@@ -237,6 +241,44 @@ fn run_live(
     print_report(&report)
 }
 
+/// The `gufo.transcription.v1` report of the last measured run `result`
+/// (Gufo #1869): the backend and usage the model reports and its timed
+/// results; the error is the serializer's.
+fn json_report(
+    runtime: &dyn AsrModel,
+    result: &TranscriptionResult,
+    runs: &[TranscriptionTimings],
+    options: &Options,
+    load_ms: f64,
+) -> Result<Value, String> {
+    let total_ms: f64 = runs.iter().map(|t| t.total_ms).sum();
+    let ids: Vec<Value> = result.generated_ids.iter().map(|&id| id.into()).collect();
+    let mut report = Value::object()
+        .with("schema", "gufo.transcription.v1")
+        .with("backend", runtime.backend_name())
+        .with("language", &result.language)
+        .with("text", &result.text)
+        .with("audio_samples", result.audio_samples)
+        .with("sample_rate", result.sample_rate)
+        .with("mel_frames", result.mel_frames)
+        .with("audio_tokens", result.audio_tokens)
+        .with("prompt_tokens", result.prompt_tokens)
+        .with("generated_tokens", result.generated_tokens())
+        .with("generated_ids", ids)
+        .with("chunks", result.chunks)
+        .with("timings", timings_json(&result.timings, load_ms))
+        .with("runs", runs.iter().map(|t| timings_json(t, 0.0)).collect::<Vec<_>>())
+        .with(
+            "benchmark",
+            Value::object()
+                .with("warmup", options.warmup)
+                .with("repeat", options.repeat)
+                .with("mean_total_ms", total_ms / runs.len() as f64),
+        );
+    append_transcription_timestamps(result, &mut report)?;
+    Ok(report)
+}
+
 /// Runs `gufo transcribe` as gufo-cli parsed it (`RunTranscribe`).
 pub fn run(request: &Request) -> ExitCode {
     let options = match options_of(request) {
@@ -266,6 +308,8 @@ pub fn run(request: &Request) -> ExitCode {
         }
     };
     let load_ms = since(begin);
+    // As over HTTP, the model fits its own default to its capacity.
+    let new_tokens = options.max_tokens.unwrap_or_else(|| runtime.default_new_tokens());
     // Ctrl+C cancels the runs between phases and layers and exits with 130,
     // as the C++ command's SIGINT handler does. The handler stays: signal-hook
     // cannot restore the default action, and only the report follows.
@@ -284,17 +328,24 @@ pub fn run(request: &Request) -> ExitCode {
         let live_options = LiveTranscriptionOptions {
             language: (!options.language.is_empty()).then(|| options.language.clone()),
             context: options.context.clone(),
-            max_new_tokens: options.max_tokens,
+            max_new_tokens: new_tokens,
             ..LiveTranscriptionOptions::default()
         };
-        return run_live(live, live_options, &wav, &options.format, &interrupted);
+        return run_live(
+            live,
+            live_options,
+            &wav,
+            runtime.maximum_audio_seconds(),
+            &options.format,
+            &interrupted,
+        );
     }
 
     let request = TranscriptionRequest {
         wav,
         context: options.context.clone(),
         language: (!options.language.is_empty()).then(|| options.language.clone()),
-        max_new_tokens: options.max_tokens,
+        max_new_tokens: new_tokens,
         pcm16k: Vec::new(),
     };
     let cancelled = || interrupted.load(Ordering::Relaxed);
@@ -315,7 +366,7 @@ pub fn run(request: &Request) -> ExitCode {
         let expected = first_text.get_or_insert_with(|| transcribed.text.clone());
         if *expected != transcribed.text {
             eprintln!(
-                "Error transcribing audio: repeated Qwen3-ASR transcription changed its transcript"
+                "Error transcribing audio: repeated ASR transcription changed its transcript"
             );
             return ExitCode::FAILURE;
         }
@@ -330,29 +381,210 @@ pub fn run(request: &Request) -> ExitCode {
         println!("{}", result.text);
         return ExitCode::SUCCESS;
     }
-    let total_ms: f64 = runs.iter().map(|t| t.total_ms).sum();
-    let ids: Vec<Value> = result.generated_ids.iter().map(|&id| id.into()).collect();
-    let report = Value::object()
-        .with("schema", "gufo.qwen3-asr.transcription.v1")
-        .with("backend", "native-hip")
-        .with("language", &result.language)
-        .with("text", &result.text)
-        .with("audio_samples", result.audio_samples)
-        .with("sample_rate", result.sample_rate)
-        .with("mel_frames", result.mel_frames)
-        .with("audio_tokens", result.audio_tokens)
-        .with("prompt_tokens", result.prompt_tokens)
-        .with("generated_tokens", result.generated_ids.len())
-        .with("generated_ids", ids)
-        .with("chunks", result.chunks)
-        .with("timings", timings_json(&result.timings, load_ms))
-        .with("runs", runs.iter().map(|t| timings_json(t, 0.0)).collect::<Vec<_>>())
-        .with(
-            "benchmark",
-            Value::object()
-                .with("warmup", options.warmup)
-                .with("repeat", options.repeat)
-                .with("mean_total_ms", total_ms / runs.len() as f64),
-        );
+    let report = match json_report(runtime.as_ref(), &result, &runs, &options, load_ms) {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("Error serializing transcription: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     print_report(&report)
+}
+
+#[cfg(test)]
+mod tests {
+    //! The report cases of Gufo #1869's `tests/cli/transcribe/transcribe_test.cpp`
+    //! over a fake model: the schema and backend, the model's default
+    //! budget, the timed fields and a dropped time.
+
+    use gufo_ext_asr::{
+        AsrInfo, TextSink, TranscriptionDeviceProof, TranscriptionError,
+        TranscriptionInferenceProvenance, TranscriptionSegment, TranscriptionTimestampSource,
+        TranscriptionWord,
+    };
+
+    use super::*;
+
+    const RAW_MODEL_TEXT: &str = "<spk0>Héllo \"quoted\"\n<spk1>ASR transcript<end>";
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Legacy,
+        Timed,
+        InvalidTime,
+    }
+
+    struct FakeAsr {
+        info: AsrInfo,
+        mode: Mode,
+    }
+
+    impl AsrModel for FakeAsr {
+        fn info(&self) -> &AsrInfo {
+            &self.info
+        }
+
+        fn transcribe(
+            &self,
+            _: &TranscriptionRequest,
+            _: Option<TextSink<'_>>,
+            _: &dyn Fn() -> bool,
+        ) -> Result<TranscriptionResult, TranscriptionError> {
+            Ok(result(self.mode))
+        }
+
+        fn backend_name(&self) -> String {
+            if self.mode == Mode::Legacy { "native-hip" } else { "test-native" }.into()
+        }
+
+        fn default_new_tokens(&self) -> usize {
+            if self.mode == Mode::Legacy { 256 } else { 300 }
+        }
+    }
+
+    fn result(mode: Mode) -> TranscriptionResult {
+        let mut result = TranscriptionResult {
+            text: "registered ASR transcript".into(),
+            generated_ids: vec![11, 12, 13],
+            // As Qwen3-ASR's decoder output: internal, so not reported by
+            // default.
+            decoded: "language English<asr_text>registered ASR transcript".into(),
+            ..TranscriptionResult::default()
+        };
+        if mode == Mode::Legacy {
+            return result;
+        }
+        result.decoded = RAW_MODEL_TEXT.into();
+        result.report_raw_model_text = true;
+        result.audio_samples = 32000;
+        result.generated_ids.clear();
+        result.generated_token_count = Some(37);
+        let segment = |start, end, text: &str, speaker: &str| TranscriptionSegment {
+            start,
+            end,
+            text: text.into(),
+            speaker: Some(speaker.into()),
+        };
+        result.segments = vec![
+            segment(0.0, 1.5, "registered", "speaker-0"),
+            segment(0.5, 2.0, "ASR transcript", "speaker-1"),
+        ];
+        result.words = vec![TranscriptionWord {
+            start: 0.1,
+            end: 0.6,
+            text: "registered".into(),
+            speaker: Some("speaker-0".into()),
+        }];
+        result.segment_timestamp_source = Some(TranscriptionTimestampSource::Native);
+        result.word_timestamp_source = Some(TranscriptionTimestampSource::ForcedAlignment);
+        result.incomplete = true;
+        result.unaligned_words = 2;
+        result.alignment_status = Some("partial".into());
+        result.timestamp_failure_reason = Some("mock unaligned words".into());
+        result.inference_provenance = Some(TranscriptionInferenceProvenance {
+            source: "mock-scheduled-ops-v1".into(),
+            audio_encoder: TranscriptionDeviceProof {
+                backend: "vulkan".into(),
+                device_type: "gpu".into(),
+                device_name: "mock GPU".into(),
+                execution_verified: true,
+                cpu_fallback: false,
+            },
+            text_decoder: TranscriptionDeviceProof::default(),
+        });
+        if mode == Mode::InvalidTime {
+            result.segments[0].end = 4.0;
+        }
+        result
+    }
+
+    fn request(max_tokens: Option<u64>) -> Request {
+        Request {
+            model: b"test-model".to_vec(),
+            mmproj: Vec::new(),
+            audio: b"audio.wav".to_vec(),
+            language: Vec::new(),
+            prompt: Vec::new(),
+            format: b"json".to_vec(),
+            max_tokens,
+            context: 1024,
+            repeat: 1,
+            warmup: 0,
+            live: false,
+            positionals: Vec::new(),
+            provider_options: Vec::new(),
+        }
+    }
+
+    /// The report of one run on the fake model, and the budget it was given.
+    fn json_run(mode: Mode, max_tokens: Option<u64>) -> (Value, usize) {
+        let options = options_of(&request(max_tokens)).unwrap();
+        let runtime = FakeAsr { info: AsrInfo::default(), mode };
+        let tokens = options.max_tokens.unwrap_or_else(|| runtime.default_new_tokens());
+        let result = runtime.transcribe(&TranscriptionRequest::default(), None, &|| false).unwrap();
+        let report = json_report(&runtime, &result, &[result.timings], &options, 1.0).unwrap();
+        let text = report.dump().unwrap();
+        (gufo_core::json::parse_str(&text).unwrap(), tokens)
+    }
+
+    #[test]
+    fn the_report_names_the_backend_and_keeps_text_only_results() {
+        let (legacy, tokens) = json_run(Mode::Legacy, None);
+        assert_eq!(tokens, 256);
+        assert_eq!(legacy.member_str("schema", ""), "gufo.transcription.v1");
+        assert_eq!(legacy.member_str("backend", ""), "native-hip");
+        assert_eq!(legacy.member_size("generated_tokens", 0), 3);
+        assert!(legacy.find("segments").is_some_and(Value::is_empty));
+        assert!(!legacy.contains("words"));
+        assert!(!legacy.contains("incomplete"));
+        assert!(!legacy.contains("raw_model_text"));
+    }
+
+    #[test]
+    fn the_report_carries_timed_results_and_the_default_budget() {
+        let (timed, tokens) = json_run(Mode::Timed, None);
+        assert_eq!(tokens, 300, "no --max-tokens must take the model's default");
+        assert_eq!(timed.member_str("schema", ""), "gufo.transcription.v1");
+        assert_eq!(timed.member_str("backend", ""), "test-native");
+        assert_eq!(timed.member_size("generated_tokens", 0), 37);
+        assert_eq!(timed.member_str("text", ""), "registered ASR transcript");
+        assert_eq!(timed.member_str("raw_model_text", ""), RAW_MODEL_TEXT);
+        let segments = timed.find("segments").unwrap().items();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[1].member_double("start", 0.0), 0.5);
+        assert_eq!(segments[1].member_size("id", 0), 1);
+        assert_eq!(timed.find("words").unwrap().items()[0].member_str("word", ""), "registered");
+        assert_eq!(timed.member_str("word_timestamp_source", ""), "forced_alignment");
+        assert!(timed.find("incomplete").unwrap().as_bool(false));
+        assert_eq!(timed.member_size("unaligned_words", 0), 2);
+        assert_eq!(timed.member_str("alignment_status", ""), "partial");
+        assert_eq!(timed.member_str("timestamp_failure_reason", ""), "mock unaligned words");
+        assert_eq!(
+            timed.find("inference_provenance").unwrap().member_str("source", ""),
+            "mock-scheduled-ops-v1"
+        );
+        let (_, tokens) = json_run(Mode::Timed, Some(7));
+        assert_eq!(tokens, 7, "--max-tokens must override the model's default");
+    }
+
+    #[test]
+    fn an_invalid_time_keeps_the_transcript() {
+        let (dropped, _) = json_run(Mode::InvalidTime, None);
+        assert_eq!(dropped.member_str("text", ""), "registered ASR transcript");
+        assert!(dropped.find("segments").is_some_and(Value::is_empty));
+        assert!(!dropped.contains("words"));
+        assert!(dropped.find("incomplete").unwrap().as_bool(false));
+        assert_eq!(
+            dropped.member_str("timestamp_failure_reason", ""),
+            "timestamps dropped: segment 0 ends at 4 s, after the 2 s of audio; mock unaligned words"
+        );
+    }
+
+    #[test]
+    fn max_tokens_is_checked_only_when_given() {
+        assert_eq!(options_of(&request(None)).unwrap().max_tokens, None);
+        assert_eq!(options_of(&request(Some(7))).unwrap().max_tokens, Some(7));
+        assert!(options_of(&request(Some(0))).is_err());
+        assert!(options_of(&request(Some(1024))).is_err());
+    }
 }

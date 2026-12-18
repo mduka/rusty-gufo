@@ -63,19 +63,27 @@ struct Setting {
 const SETTINGS: [Setting; 3] = [
     Setting {
         name: "full",
-        capabilities: ImageCapabilities { guidance: true, image_to_image: true },
+        capabilities: ImageCapabilities { guidance: true, image_to_image: true, inpainting: false },
         loras: true,
         defaults: true,
     },
     Setting {
         name: "plain",
-        capabilities: ImageCapabilities { guidance: false, image_to_image: false },
+        capabilities: ImageCapabilities {
+            guidance: false,
+            image_to_image: false,
+            inpainting: false,
+        },
         loras: false,
         defaults: false,
     },
     Setting {
         name: "shared",
-        capabilities: ImageCapabilities { guidance: true, image_to_image: false },
+        capabilities: ImageCapabilities {
+            guidance: true,
+            image_to_image: false,
+            inpainting: false,
+        },
         loras: true,
         defaults: false,
     },
@@ -116,6 +124,9 @@ fn describe(request: &ImageRequest) -> String {
     }
     if let Some(init) = &request.init_image {
         out.push_str(&format!(" init={}", image_text(init)));
+    }
+    if let Some(mask) = &request.mask {
+        out.push_str(&format!(" mask={}x{}:{}", mask.width, mask.height, fnv(&mask.values)));
     }
     out
 }
@@ -845,8 +856,8 @@ fn edges(harness: &Harness<'_>, images: &Fixtures, totals: &mut Totals) {
         let body = format!(r#"{{"prompt":"a","init_images":{member}}}"#);
         json_case(totals, Endpoint::Img2img, body.as_bytes(), "init_images");
     }
-    let body = format!(r#"{{"prompt":"a","mask":"m","init_images":[{}]}}"#, images.inline_valid[0]);
-    json_case(totals, Endpoint::Img2img, body.as_bytes(), "mask");
+    // The frozen handlers refused masks; sdapi.rs and the Qwen-Image model
+    // tests cover inpainting. A null mask stays absent on both.
     let body = format!(
         r#"{{"prompt":"a","mask":null,"denoising_strength":0.5,"init_images":[{}]}}"#,
         images.inline_valid[4]
@@ -899,7 +910,6 @@ fn edges(harness: &Harness<'_>, images: &Fixtures, totals: &mut Totals) {
     );
     form_case(totals, &with_png(&[(b"prompt", b"a"), (b"pr\xffompt", b"1")]), "ignored", &typed);
     form_case(totals, &with_png(&[(b"prompt", b"a"), (b"prompt", b"b")]), "dup prompt", &typed);
-    form_case(totals, &with_png(&[(b"mask", b"m"), (b"mask", b"m")]), "mask", &typed);
     form_case(totals, &vec![member("prompt", "a")], "no image", &typed);
     let invalid = &images.invalid[0];
     form_case(

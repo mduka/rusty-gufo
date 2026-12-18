@@ -23,7 +23,7 @@ use gufo_core::text::{Error, Result};
 use crate::host::fill_rows;
 use crate::image::{
     Image, Lora, LoraInfo, Request, SamplingConfig, initial_noise_seed, resize_image,
-    resolve_guidance, validate_request,
+    resolve_guidance, token_mask, validate_request,
 };
 use crate::lora::{Adapter, Term};
 use crate::memory::{DeviceMemory, MemoryEvent};
@@ -1400,9 +1400,13 @@ fn generate(
             Some(prepare_diffusion(cx, &negative, height, width, Some(&context), shared)?);
         cx.prefix = "";
     }
+    let img2img = request.init_image.is_some() && request.strength < 1.0;
+    // Inpainting also encodes the start image at full strength: it supplies
+    // the kept region after every step.
+    let masked = request.init_image.is_some() && request.mask.is_some();
     let mut init_image = None;
     let mut init_latent = None;
-    if let Some(image) = request.init_image.as_ref().filter(|_| request.strength < 1.0) {
+    if let Some(image) = request.init_image.as_ref().filter(|_| img2img || masked) {
         let resized = resize_image(image, request.width, request.height)?;
         cx.prefix = "init.";
         init_latent = Some(encode_vae(cx, &resized)?);
@@ -1415,14 +1419,22 @@ fn generate(
     metrics.prompt_ms = milliseconds(start);
     // Independent full-precision normal draws: seed replay never depends on
     // admission order, wall time or another request. An edit's references
-    // and an image to image start image join the seed, so a generated
-    // source is never edited with its own noise.
+    // and an image to image or inpainting start image join the seed, so a
+    // generated source is never edited with its own noise.
     let mut rng =
         Mt19937_64::new(initial_noise_seed(request.seed, &prompt.images, init_image.as_ref())?);
     let mut normal = Normal::default();
     let noise: Vec<f32> = (0..height * width * 64).map(|_| normal.sample(&mut rng)).collect();
     let mut latent = cx.rt.upload(&noise, height * width, 64)?;
     cx.observe("noise", &latent)?;
+    // Inpainting keeps the initial noise to re-noise the kept region.
+    let mut inpainting = None;
+    if let Some(mask) = request.mask.as_ref().filter(|_| masked) {
+        let tokens = token_mask(mask, request.width, request.height)?;
+        let token_mask = cx.rt.upload(&tokens, height * width, 1)?;
+        cx.observe("mask", &token_mask)?;
+        inpainting = Some((latent.clone(), token_mask));
+    }
     let denoise_start = Instant::now();
     let sigmas = sampling.denoise_sigmas(steps, request.strength, (height * width) as i32)?;
     if let Some(observer) = cx.observer.as_deref_mut()
@@ -1432,7 +1444,7 @@ fn generate(
     }
     // Image to image runs the tail of the schedule (Diffusers strength).
     let run_steps = sigmas.len() - 1;
-    if let Some(init_latent) = &init_latent {
+    if let Some(init_latent) = init_latent.as_ref().filter(|_| img2img) {
         latent = cx.rt.noise_mix(&latent, init_latent, sigmas[0])?;
         cx.observe("init.latent", &latent)?;
     }
@@ -1472,6 +1484,11 @@ fn generate(
             cx.observe(&format!("dit.{step}.guided"), &velocity)?;
         }
         latent = cx.rt.euler(&latent, &velocity, sigmas[step + 1] - sigmas[step])?;
+        // Diffusers' inpaint blend: the kept region follows the start latent
+        // noised to the next sigma, clean after the last step.
+        if let (Some((noise, mask)), Some(init_latent)) = (&inpainting, &init_latent) {
+            latent = cx.rt.mask_blend(&latent, noise, init_latent, mask, sigmas[step + 1])?;
+        }
         cx.rt.synchronize()?;
         cx.observe(&format!("latent.{step}"), &latent)?;
     }

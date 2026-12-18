@@ -15,10 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
-use gufo_ext_asr::{LiveTranscription, LiveTranscriptionOptions, TextDelta, TranscriptionResult};
+use gufo_ext_asr::{
+    AsrInfo, AsrModel, LiveTranscription, LiveTranscriptionOptions, TextDelta, TextSink,
+    TranscriptionError, TranscriptionRequest, TranscriptionResult,
+};
 use gufo_ext_tts::SynthesisResult;
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
-use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
+use gufo_serve::audio_stream::{decode_pcm16, encode_audio_base64, encode_pcm16};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::http::websocket::{WebSocket, upgrade_websocket};
@@ -172,27 +175,30 @@ fn speech_websockets() {
     };
     let asr = {
         let asr_calls = asr_calls.clone();
-        Arc::new(AsrService::new(
-            fake_asr::model(move |request, on_text, _| {
-                {
-                    let mut calls = asr_calls.lock().expect("calls");
-                    calls.pcm_samples.push(request.pcm16k.len());
-                    calls.languages.push(request.language.clone());
-                }
-                let result = TranscriptionResult {
-                    text: "Hello world.".into(),
-                    chunks: 1,
-                    ..TranscriptionResult::default()
-                };
-                if let Some(sink) = on_text
-                    && !(sink("Hello") && sink(&result.text))
-                {
-                    return Err(String::new().into());
-                }
-                Ok(result)
-            }),
-            AsrServiceOptions::default(),
-        ))
+        Arc::new(
+            AsrService::new(
+                fake_asr::model(move |request, on_text, _| {
+                    {
+                        let mut calls = asr_calls.lock().expect("calls");
+                        calls.pcm_samples.push(request.pcm16k.len());
+                        calls.languages.push(request.language.clone());
+                    }
+                    let result = TranscriptionResult {
+                        text: "Hello world.".into(),
+                        chunks: 1,
+                        ..TranscriptionResult::default()
+                    };
+                    if let Some(sink) = on_text
+                        && !(sink("Hello") && sink(&result.text))
+                    {
+                        return Err(String::new().into());
+                    }
+                    Ok(result)
+                }),
+                AsrServiceOptions::default(),
+            )
+            .expect("ASR service"),
+        )
     };
     let server = HttpServer::new(
         "127.0.0.1",
@@ -500,7 +506,7 @@ fn realtime_live_transcription() {
             },
         ),
         AsrServiceOptions { model_id: "live".into(), ..AsrServiceOptions::default() },
-    ));
+    ).expect("ASR service"));
     assert!(asr.supports_live());
     let server = HttpServer::new(
         "127.0.0.1",
@@ -930,4 +936,90 @@ fn segmenter_matches_frozen_copy() {
     }
     eprintln!("segmenter differential: {texts} texts, {segments} segments");
     assert!(texts > 200, "{texts}");
+}
+
+/// A model that takes its audio at 24 kHz (Gufo #1870's `NativeRateRunner`).
+struct NativeRate {
+    info: AsrInfo,
+    expected: Vec<f32>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl AsrModel for NativeRate {
+    fn info(&self) -> &AsrInfo {
+        &self.info
+    }
+
+    fn transcribe(
+        &self,
+        request: &TranscriptionRequest,
+        on_text: Option<TextSink<'_>>,
+        _: &dyn Fn() -> bool,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
+        assert!(request.pcm16k.is_empty());
+        let audio = gufo_serve::wav::decode_wav(&request.wav).expect("float WAV");
+        assert!(audio.sample_rate == 24000 && audio.channels == 1);
+        assert_eq!(audio.samples, self.expected);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(sink) = on_text
+            && !sink("heard")
+        {
+            return Err("cancelled".into());
+        }
+        Ok(TranscriptionResult { text: "heard".into(), ..TranscriptionResult::default() })
+    }
+
+    fn input_sample_rate(&self) -> u32 {
+        24000
+    }
+}
+
+/// Committed realtime buffers reach a model at its declared rate: 24 kHz
+/// audio goes to a 24 kHz model unchanged, with no 16 kHz step in between
+/// (Gufo #1870's `RealtimeTurnsUseProviderRate`, without spoken
+/// conversations).
+#[test]
+fn realtime_turns_use_the_model_rate() {
+    // A 10 kHz tone, which 16 kHz audio cannot carry.
+    let tone: Vec<f32> = (0..4800)
+        .map(|i| 0.5 * (2.0 * std::f64::consts::PI * 10000.0 * f64::from(i) / 24000.0).sin() as f32)
+        .collect();
+    let pcm = encode_pcm16(&tone);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model =
+        NativeRate { info: fake_asr::qwen(), expected: decode_pcm16(&pcm), calls: calls.clone() };
+    let asr = Arc::new(
+        AsrService::new(Box::new(model), AsrServiceOptions::default()).expect("ASR service"),
+    );
+    assert_eq!(asr.input_sample_rate(), 24000);
+    let server = HttpServer::new(
+        "127.0.0.1",
+        0,
+        None,
+        HttpServices { asr: Some(asr), ..HttpServices::default() },
+        HttpServerOptions { api_key: "test".into(), ..HttpServerOptions::default() },
+    )
+    .expect("server");
+    server.start().expect("start");
+    let port = server.port();
+    let append = format!(
+        r#"{{"type":"input_audio_buffer.append","audio":"{}"}}"#,
+        encode_audio_base64(&pcm)
+    );
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.run(false));
+        {
+            let mut client = Client::connect(port, "/v1/realtime?intent=transcription");
+            client.event("session.created");
+            client.text(&append);
+            client.text(r#"{"type":"input_audio_buffer.commit"}"#);
+            client.event("input_audio_buffer.committed");
+            client.event("conversation.item.created");
+            client.event("conversation.item.input_audio_transcription.delta");
+            let done = client.event("conversation.item.input_audio_transcription.completed");
+            assert_eq!(done.member_str("transcript", ""), "heard");
+        }
+        server.stop();
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }

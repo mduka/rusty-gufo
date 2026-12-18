@@ -569,7 +569,16 @@ fn recording(
     (Arc::new(service), captured)
 }
 
-const ALL: ImageCapabilities = ImageCapabilities { guidance: true, image_to_image: true };
+const ALL: ImageCapabilities =
+    ImageCapabilities { guidance: true, image_to_image: true, inpainting: true };
+
+/// A multipart edit body with a `mask` upload before the `image` uploads.
+fn masked_edit(images: &[Image], mask: &Image, fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut body = form("mask", std::slice::from_ref(mask), &[]);
+    body.truncate(body.len() - b"--boundary--\r\n".len());
+    body.extend(form("image", images, fields));
+    body
+}
 
 /// `--steps-default` fills generations and edits that omit `steps`; a
 /// request's own steps win, and without the option the checkpoint's default
@@ -746,6 +755,40 @@ fn flat_fields_and_start_images() {
     assert_eq!(edit(0, &[("prompt", "a"), ("strength", "0.5")]).status, 400);
     assert_eq!(edit(1, &[("prompt", "a"), ("guidance_scale", "x")]).status, 400);
     assert!(captured.lock().unwrap().is_none());
+
+    // With a mask (Gufo #2081) the first upload is the start image at full
+    // strength too; transparent mask pixels repaint (255 - alpha).
+    let masked = |images: &[Image], mask: &Image| {
+        handle_image_api_request(
+            &edit_request(masked_edit(images, mask, &[("prompt", "a"), ("size", "256x256")])),
+            &guided,
+        )
+        .expect("handler")
+    };
+    let response = masked(&[image(), image()], &image());
+    assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+    let request = take();
+    let mask = request.mask.as_ref().expect("a mask");
+    assert!(
+        request.strength == 1.0
+            && request.init_image.as_ref().map(|i| &i.rgba) == Some(&image().rgba)
+            && request.images.len() == 1
+            && (mask.width, mask.height) == (2, 2)
+            && mask.values == [0, 127, 255, 0]
+    );
+    for (mask, message) in [
+        (image_fixture::sized(4, 2), "mask must have the start image's size (2x2)"),
+        (
+            Image { width: 2, height: 2, rgba: vec![255; 16] },
+            "mask selects no pixels to repaint (transparent pixels on /v1/images/edits; white \
+             pixels on img2img, black with inpainting_mask_invert)",
+        ),
+    ] {
+        let response = masked(&[image()], &mask);
+        assert_eq!(response.status, 400);
+        assert_eq!(openai_message(&response.body), message);
+    }
+    assert!(captured.lock().unwrap().is_none());
 }
 
 /// A runner without the capabilities refuses the fields instead of
@@ -791,6 +834,16 @@ fn capability_refusals_and_resource_errors() {
     );
     assert_eq!(handle_image_api_request(&canvas, &plain).expect("handler").status, 200);
     assert_eq!(plain.capabilities(), ImageCapabilities::default());
+    let response = handle_image_api_request(
+        &edit_request(masked_edit(&[image()], &image(), &[("prompt", "a")])),
+        &plain,
+    )
+    .expect("handler");
+    assert_eq!(response.status, 400);
+    assert_eq!(
+        openai_message(&response.body),
+        "model image-test does not support inpainting (mask)"
+    );
 
     let exhausted = model(|_, _| Err(ImageError::Resource("out of GPU memory".into())))
         .with_capabilities(ALL)

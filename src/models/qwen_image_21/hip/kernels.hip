@@ -259,6 +259,20 @@ __global__ void Elementwise(const B* x, const B* other, B* y, std::size_t n,
   y[i] = Bf16(value);
 }
 
+// Inpainting: repainted rows keep the denoised latent; kept rows take the
+// start latent noised to `sigma` (as op 8), so the last step keeps it clean.
+__global__ void InpaintBlend(const B* latent, const B* noise,
+                             const B* image, const B* mask, B* y,
+                             std::size_t n, int cols, float sigma) {
+  const auto i =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n)
+    return;
+  const float m = float(mask[i / cols]);
+  const float kept = sigma * float(noise[i]) + (1.0F - sigma) * float(image[i]);
+  y[i] = Bf16(m * float(latent[i]) + (1.0F - m) * Round(kept));
+}
+
 __global__ void PrepareModulation(const B* x, B* y, int count, bool gates) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < count) {
@@ -720,6 +734,16 @@ void LaunchNoiseMix(const void* noise, const void* image, void* output,
   Elementwise<<<Blocks(count), 256, 0, stream>>>(
       static_cast<const B*>(noise), static_cast<const B*>(image),
       static_cast<B*>(output), count, 8, sigma);
+}
+
+void LaunchInpaintBlend(const void* latent, const void* noise,
+                        const void* image, const void* mask, void* output,
+                        std::size_t count, std::uint32_t columns, float sigma,
+                        hipStream_t stream) {
+  InpaintBlend<<<Blocks(count), 256, 0, stream>>>(
+      static_cast<const B*>(latent), static_cast<const B*>(noise),
+      static_cast<const B*>(image), static_cast<const B*>(mask),
+      static_cast<B*>(output), count, static_cast<int>(columns), sigma);
 }
 
 void LaunchPrepareModulation(const void* input, void* output,

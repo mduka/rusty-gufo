@@ -27,6 +27,9 @@ const SAMPLES_PER_CODE: usize = 1920;
 const CHUNK_FRAMES: usize = 300;
 const LEFT_CONTEXT_FRAMES: usize = 25;
 const SCRATCH_BUFFERS: usize = 6;
+/// The reference prefix states kept (`kMaxCachedReferenceHistories`, Gufo
+/// #1781).
+const MAX_CACHED_REFERENCE_HISTORIES: usize = 4;
 
 fn launch(error: LaunchError) -> String {
     format!("Qwen3-TTS speech decoder: {error}")
@@ -287,7 +290,9 @@ pub struct SpeechDecoder {
     /// One history per batch slot (`HistoryForSlot`): slot 0's always,
     /// the others while concurrent streams use them.
     histories: Vec<DecoderHistory>,
-    reference_history: Option<DecoderHistory>,
+    /// The exact states after recent references' prefixes, most recently
+    /// used first (Gufo #1781).
+    reference_histories: Vec<DecoderHistory>,
 }
 
 /// The first scratch buffer not in `excluded` (`FindScratch`).
@@ -515,7 +520,7 @@ impl SpeechDecoder {
             workspace: Workspace { capacity_frames: 0, codes: None, scratch: Vec::new() },
             conv: ConvSpace::default(),
             histories: vec![DecoderHistory::default()],
-            reference_history: None,
+            reference_histories: Vec::new(),
             stream,
         })
     }
@@ -1480,8 +1485,9 @@ impl SpeechDecoder {
     }
 
     /// `DecodeAfterReference`: starts a voice-clone request and returns only
-    /// the audio after `reference_frames`, keeping one exact state of the
-    /// reference prefix for later requests with the same reference.
+    /// the audio after `reference_frames`, keeping the exact states of the
+    /// last [`MAX_CACHED_REFERENCE_HISTORIES`] reference prefixes for later
+    /// requests with the same reference.
     pub fn decode_after_reference(
         &mut self,
         codes: &[u32],
@@ -1492,7 +1498,7 @@ impl SpeechDecoder {
     }
 
     /// `DecodeAfterReferenceSlot`: [`SpeechDecoder::decode_after_reference`]
-    /// with the history of batch slot `slot`; the kept reference state is
+    /// with the history of batch slot `slot`; the kept reference states are
     /// shared by every slot.
     pub fn decode_after_reference_slot(
         &mut self,
@@ -1516,16 +1522,11 @@ impl SpeechDecoder {
             if prefix_frames != 0 {
                 let prefix = &codes[..prefix_frames * CODE_GROUPS];
                 let width = self.heads * self.head_dim;
-                let reusable =
-                    self.reference_history.as_ref().is_some_and(|saved| saved.codes[..] == *prefix);
-                if !reusable {
-                    self.decode_incremental_slot(slot, prefix, prefix_frames, 0)?;
-                    let history = &self.histories[slot];
-                    let mut replacement = DecoderHistory::default();
-                    replacement.copy_from(history, width, history.position, &self.stream)?;
-                    self.stream.synchronize().map_err(hip("capture decoder reference state"))?;
-                    self.reference_history = Some(replacement);
-                } else if let Some(saved) = self.reference_history.as_ref() {
+                let found =
+                    self.reference_histories.iter().position(|saved| saved.codes[..] == *prefix);
+                if let Some(found) = found {
+                    self.reference_histories[..=found].rotate_right(1);
+                    let saved = &self.reference_histories[0];
                     if self.histories.len() <= slot {
                         self.histories.resize_with(slot + 1, DecoderHistory::default);
                     }
@@ -1535,6 +1536,14 @@ impl SpeechDecoder {
                         CHUNK_FRAMES + LEFT_CONTEXT_FRAMES,
                         &self.stream,
                     )?;
+                } else {
+                    self.decode_incremental_slot(slot, prefix, prefix_frames, 0)?;
+                    let history = &self.histories[slot];
+                    let mut replacement = DecoderHistory::default();
+                    replacement.copy_from(history, width, history.position, &self.stream)?;
+                    self.stream.synchronize().map_err(hip("capture decoder reference state"))?;
+                    self.reference_histories.insert(0, replacement);
+                    self.reference_histories.truncate(MAX_CACHED_REFERENCE_HISTORIES);
                 }
             }
             let mut output = self.decode_incremental_slot(slot, codes, frames, prefix_frames)?;

@@ -36,6 +36,8 @@ pub enum Api {
 pub enum Source {
     Upload = 0,
     Inline = 1,
+    MaskUpload = 2,
+    MaskInline = 3,
 }
 
 /// `ext::ImageBackground`, the values of `background`.
@@ -57,6 +59,7 @@ pub struct GufoImageOptions {
     pub default_loras: u8,
     pub init_from_upload: u8,
     pub background: u8,
+    pub mask_invert: u8,
 }
 
 /// An adapter the request selects: its index in [`Loras`] and its scale.
@@ -131,7 +134,7 @@ pub struct Loras<'a> {
 pub trait Host {
     fn serves_model(&mut self, name: &[u8]) -> Outcome<bool>;
     /// The decoded image's width and height, or `None` for inline text that
-    /// is not base64.
+    /// is not base64. A mask comes at most once per request.
     fn load_image(&mut self, source: Source, bytes: &[u8]) -> Outcome<Option<(i32, i32)>>;
     /// Takes the strings, borrowed from the body, and the chosen adapters.
     fn accept(&mut self, prompt: &[u8], negative: &[u8], loras: &[GufoImageLora]) -> Outcome<()>;
@@ -158,7 +161,8 @@ pub fn decode(
         Api::Edit => {
             let form = form::read(content_type, body, host)?;
             let fields = fields::Fields::Form(&form.fields);
-            openai::decode(fields, Some(&form.uploads), loras, options, host)
+            let uploads = openai::Uploads { images: &form.uploads, mask: form.mask };
+            openai::decode(fields, Some(uploads), loras, options, host)
         }
         Api::Txt2img | Api::Img2img => {
             sdapi::decode(body, api == Api::Img2img, loras, options, host)
