@@ -54,11 +54,34 @@ fn format_gib(bytes: u64) -> String {
     format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
 }
 
+/// `gufo::hip::IsRdna35`: Strix Point (gfx1150) or Strix Halo (gfx1151).
+fn is_rdna35(architecture: &str) -> bool {
+    architecture.starts_with("gfx1150") || architecture.starts_with("gfx1151")
+}
+
 /// Whether the GTT limit reaches RAM less 4 GiB, with the boot parameters
-/// that would.
-fn gtt_check(gtt: sysfs::GttInfo, ram_bytes: u64) -> Check {
+/// that would; on an RDNA 3.5 APU whose BIOS reserves more than the minimum,
+/// that reserve comes first.
+fn gtt_check(gtt: sysfs::GttInfo, ram_bytes: u64, architecture: &str) -> Check {
     let recommended = sysfs::recommended_gtt_bytes(ram_bytes);
-    let (status, message) = if sysfs::gtt_below_recommended(gtt.total_bytes, ram_bytes) {
+    // A BIOS reserve is missing from RAM, so a GTT derived from RAM would
+    // stay small: the reserve is the setting to change first (Gufo #2105).
+    // Only an RDNA 3.5 APU's VRAM is such a reserve; a discrete card's is its
+    // own memory.
+    let reserve = is_rdna35(architecture) && sysfs::carve_out_above_minimum(gtt.vram_total_bytes);
+    let (status, message) = if reserve {
+        (
+            Status::Warn,
+            format!(
+                "The BIOS reserves {} GiB as GPU memory, leaving {} GiB of RAM and a GTT limit \
+                 of {} GiB; set the UMA frame buffer to its 512 MiB minimum, then rerun gufo \
+                 diagnose for the amdgpu.gttsize to boot with (see README.md)",
+                format_gib(gtt.vram_total_bytes),
+                format_gib(ram_bytes),
+                format_gib(gtt.total_bytes)
+            ),
+        )
+    } else if sysfs::gtt_below_recommended(gtt.total_bytes, ram_bytes) {
         let recommended_mib = recommended >> 20;
         (
             Status::Warn,
@@ -80,10 +103,14 @@ fn gtt_check(gtt: sysfs::GttInfo, ram_bytes: u64) -> Check {
             ),
         )
     };
-    Check::new("gtt", status, message)
+    let check = Check::new("gtt", status, message)
         .detail("totalBytes", gtt.total_bytes)
         .detail("usedBytes", gtt.used_bytes)
-        .detail("recommendedBytes", recommended)
+        .detail("recommendedBytes", recommended);
+    if gtt.vram_total_bytes == 0 {
+        return check;
+    }
+    check.detail("vramBytes", gtt.vram_total_bytes)
 }
 
 /// The report of `section`: inventory, compatibility, fingerprint and the
@@ -160,7 +187,7 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
         if let Some(gtt) = gpu.gtt
             && inventory.memory.total_bytes != 0
         {
-            report.add_check(gtt_check(gtt, inventory.memory.total_bytes));
+            report.add_check(gtt_check(gtt, inventory.memory.total_bytes, &gpu.architecture));
         }
     }
     if matches!(section, "all" | "inventory") {
@@ -393,8 +420,12 @@ mod tests {
     fn gtt_check_names_the_boot_parameters() {
         const MIB: u64 = 1 << 20;
         let ram = 128_073 * MIB;
-        let low =
-            gtt_check(sysfs::GttInfo { total_bytes: 67_147_419_648, used_bytes: 19_386_368 }, ram);
+        let gtt = sysfs::GttInfo {
+            total_bytes: 67_147_419_648,
+            used_bytes: 19_386_368,
+            vram_total_bytes: 0,
+        };
+        let low = gtt_check(gtt, ram, "gfx1151");
         assert_eq!(low.status, Status::Warn);
         assert_eq!(
             low.message,
@@ -405,12 +436,55 @@ mod tests {
             low.details.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
             ["recommendedBytes=129999306752", "totalBytes=67147419648", "usedBytes=19386368"]
         );
-        let set = gtt_check(sysfs::GttInfo { total_bytes: 123_977 * MIB, used_bytes: 0 }, ram);
+        let gtt = sysfs::GttInfo { total_bytes: 123_977 * MIB, used_bytes: 0, vram_total_bytes: 0 };
+        let set = gtt_check(gtt, ram, "gfx1151");
         assert_eq!(set.status, Status::Pass);
         assert_eq!(set.message, "GTT limit 121.1 GiB reaches RAM less 4 GiB (121.1 GiB)");
         // Exact ties round to even as printf does.
         assert_eq!(format_gib((1 << 30) / 4), "0.2");
         assert_eq!(format_gib(3 * (1 << 30) / 4), "0.8");
+    }
+
+    /// Gufo #2105's machine: a 96 GiB BIOS reserve leaves 30 GiB of RAM and
+    /// the amdgpu default GTT of half of it. The reserve is named instead of
+    /// a gttsize from the reduced RAM; at the 512 MiB minimum, or on a
+    /// discrete card, the GTT advice comes back (`linux_sysfs_test.cpp`).
+    #[test]
+    fn a_bios_reserve_comes_before_the_gtt_advice() {
+        const MIB: u64 = 1 << 20;
+        let ram = 30 << 30;
+        let mut gtt = sysfs::GttInfo {
+            total_bytes: 16_106_127_360,
+            used_bytes: 0,
+            vram_total_bytes: 96 << 30,
+        };
+        let check = gtt_check(gtt, ram, "gfx1151");
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "The BIOS reserves 96.0 GiB as GPU memory, leaving 30.0 GiB of RAM and a GTT limit \
+             of 15.0 GiB; set the UMA frame buffer to its 512 MiB minimum, then rerun gufo \
+             diagnose for the amdgpu.gttsize to boot with (see README.md)"
+        );
+        assert_eq!(check.details.get("vramBytes").map(String::as_str), Some("103079215104"));
+        assert_eq!(gtt_check(gtt, ram, "gfx1150").message, check.message, "Strix Point too");
+
+        gtt.vram_total_bytes = 512 * MIB;
+        let check = gtt_check(gtt, ram, "gfx1151");
+        assert_eq!(check.status, Status::Warn);
+        assert!(check.message.contains("amdgpu.gttsize=26624 "), "{}", check.message);
+
+        // A discrete card's VRAM is not a reserve: its GTT advice is
+        // unchanged.
+        gtt.vram_total_bytes = 25_753_026_560;
+        for architecture in ["gfx1100", "1002:744c"] {
+            let check = gtt_check(gtt, ram, architecture);
+            assert!(
+                !check.message.contains("BIOS") && check.message.contains("amdgpu.gttsize=26624 "),
+                "{}",
+                check.message
+            );
+        }
     }
 
     /// The Strix Halo card passes on HIP device 0 and warns when HIP numbers

@@ -72,9 +72,11 @@ class Session:
         depths: list[int] | None = None,
         modes: list[str] | None = None,
         context: int | None = None,
+        artifact_target: str | None = None,
     ):
         self.config = config
         self.target = target
+        self._artifact_target = artifact_target
         self.gufo_binary = gufo_binary
         self.reference_binary = reference_binary
         self.source = source
@@ -109,6 +111,11 @@ class Session:
     def request_model(self) -> str:
         # The upstream alias disables default DeepSeek thinking for corpus requests too.
         return "deepseek-chat" if self.target == "reference" and self.reference_kind == "ds4" else MODEL_ALIAS
+
+    @property
+    def artifact_target(self) -> str:
+        """The artifacts' target name: --artifact-target, else the target."""
+        return self._artifact_target or self.target
 
     # ----- server commands -------------------------------------------------
 
@@ -201,7 +208,7 @@ class Session:
         version = self.reference_version(mode)
         if version:
             notes = [f"{self.config.reference_name}: {version}", *notes]
-        return new_artifact(self.config, table, self.target, mode=mode, command=command,
+        return new_artifact(self.config, table, self.artifact_target, mode=mode, command=command,
                             source=self.source, fingerprint=self.fingerprint, notes=notes)
 
     def store(self, path: Path, artifact: dict[str, Any]) -> None:
@@ -363,7 +370,7 @@ def run_loading(session: Session, table: TableSpec) -> None:
                                         "`echo 3 > /proc/sys/vm/drop_caches`"),
                                        f"readiness = HTTP 200 on {cfg.data['gufo' if session.target == 'gufo' else 'reference']['readiness']}"])
     artifact["rows"] = rows
-    session.store(artifact_path(cfg, table, session.target), artifact)
+    session.store(artifact_path(cfg, table, session.artifact_target), artifact)
 
 
 def run_single(session: Session, table: TableSpec, display_table: TableSpec | None = None) -> None:
@@ -470,7 +477,7 @@ def run_single(session: Session, table: TableSpec, display_table: TableSpec | No
     ])
     artifact["rows"] = rows
     if rows:
-        session.store(artifact_path(cfg, table, session.target), artifact)
+        session.store(artifact_path(cfg, table, session.artifact_target), artifact)
     if failures:
         raise SystemExit(f"{table.id}: {len(failures)} depth(s) failed; see the artifact notes")
 
@@ -613,11 +620,19 @@ def run_multi(session: Session, table: TableSpec, display_table: TableSpec | Non
         modes = [m for m in modes if m == "ar" or cfg.reference_speculative is not None]
     if session.modes:
         modes = [m for m in modes if m in session.modes]
-    for mode in modes:
+    runs = [(mode, keys) for mode in modes]
+    if (session.target == "gufo" and session.modes and "ar" in session.modes
+            and "ar" not in spec.get("modes", ["ar"])):
+        # The isolated C1 AR control a speculative-only table checks its
+        # completions against, for a new build.
+        runs = [("ar", [1]), *runs]
+    for mode, keys in runs:
         # Reference AR keeps the unsuffixed name; its speculative run is suffixed like Gufo's.
-        path = artifact_path(cfg, table, session.target, None if (session.target != "gufo" and mode == "ar") else mode)
+        path = artifact_path(cfg, table, session.artifact_target,
+                             None if (session.target != "gufo" and mode == "ar") else mode)
         reference = None
-        ar_path = artifact_path(cfg, table, "gufo", "ar")
+        # Gufo's speculative modes check against the same target's AR.
+        ar_path = artifact_path(cfg, table, session.artifact_target if session.target == "gufo" else "gufo", "ar")
         if path != ar_path and ar_path.exists():
             reference = load_reference_report(ar_path)
         if mode != "ar":
@@ -625,7 +640,8 @@ def run_multi(session: Session, table: TableSpec, display_table: TableSpec | Non
             if missing:
                 raise RuntimeError(
                     f"{table.id}: missing isolated AR completion hashes for {', '.join(sorted(missing))}; "
-                    f"qualify C1 AR once and save its report to {ar_path}"
+                    f"qualify C1 AR once (run --table {table.base or table.id} --mode ar) "
+                    f"and save its report to {ar_path}"
                 )
         combined = None if session.fresh else load_artifact(path)
         for users in keys:
@@ -796,7 +812,7 @@ def run_memory(session: Session, table: TableSpec) -> None:
                                        "during the request; idle_gib is the same counter before the server started",
                                        f"server mode: {mode}"])
     artifact["rows"] = rows
-    session.store(artifact_path(cfg, table, session.target), artifact)
+    session.store(artifact_path(cfg, table, session.artifact_target), artifact)
 
 
 def _png(size: int, seed: int) -> bytes:
@@ -857,7 +873,7 @@ def run_image_encoder(session: Session, table: TableSpec) -> None:
         f"{warmup} warm-up then {repetitions} timed samples per size; includes the projector encode and the "
         "prefill of the image and text tokens on both servers"])
     artifact["rows"] = rows
-    session.store(artifact_path(cfg, table, session.target), artifact)
+    session.store(artifact_path(cfg, table, session.artifact_target), artifact)
 
 
 RUNNERS = {

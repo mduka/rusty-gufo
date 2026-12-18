@@ -7,6 +7,13 @@
         "reason": "DeepSeek V4 Flash, which Gufo 0.41.0 removed (Gufo #1715), stays with Gufo 0.40.0's wording (docs/development/PARITY.md, Command lines)"
       }
     ],
+    "diagnose": [
+      {
+        "old": "      --section <NAME>            Diagnostic section to run: all, inventory, platform, gpu, npu, rdma, extensions\n",
+        "new": "      --section <NAME>            Diagnostic section to run: all, inventory, platform, gpu, npu, extensions\n",
+        "reason": "TP=2 (Gufo #1988, #2046) is not carried over, so gufo diagnose has no rdma section and --section rdma is an unknown section (docs/development/PARITY.md, Not carried over)"
+      }
+    ],
     "serve": [
       {
         "old": "  llm                Serve text LLM endpoints (/v1/chat/completions, /v1/completions) [default]\n  video              Serve MiniMax H3 video generation endpoint (/v1/video/generations)\n  image              Serve Qwen-Image-2.1 (/v1/images/generations, /v1/images/edits)\n  tts                Serve Qwen3-TTS speech synthesis (/v1/audio/speech)\n  asr                Serve Qwen3-ASR transcription (/v1/audio/transcriptions)\n  embedding          Serve EmbeddingGemma 2 text, image and audio embeddings (/v1/embeddings)\n  decision           Serve decision models (/v1/systemone)\n  rerank             Serve reranking models (/v1/rerank, /v1/reranking, /rerank)\n  audio-generation   Serve music and sound effects (experimental: /v1/audio/music)\n  frame-postprocess  Serve upscaling and frame interpolation (experimental)\n  object-generation  Serve 3D object generation (experimental: /v1/3d/generations)\n",
@@ -39,6 +46,11 @@
         "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
         "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
         "reason": "rusty-gufo's server options --api-key, --arbiter and --sse-ping-interval, accepted on either side of the modality (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "Tensor Parallel (TP=2):\n      --tp-world-size <N>      Hosts that split the model's weights: 1, or 2 for a TP=2 pair (Flash-Next; default: 1)\n      --tp-rank <N>            This host's rank: 0 serves HTTP, 1 runs rank 0's model calls and serves nothing (default: 0)\n      --tp-bind <ADDR:PORT>    Rank 0: address to accept rank 1 on, using PORT to PORT+2\n      --tp-peer <HOST:PORT>    Rank 1: rank 0's --tp-bind\n      --tp-token-file <PATH>   File holding the pair's shared secret, 32 to 4096 random bytes; both ranks read the same contents. It must belong to the serving user and be private to it (mode 0600 or 0400)\n      --tp-transport <MODE>    How the pair's control and cache connections carry frames: tcp or rdma (default: tcp)\n      --tp-rdma-device <NAME>  RDMA device of the tensor exchanges (required with --tp-world-size 2)\n      --tp-rdma-port <N>       RDMA device port (default: 1)\n      --tp-gid-index <N>       RDMA GID index (default: 0 on InfiniBand, the port's RoCE v2 GID on RoCE)\n\n",
+        "new": "",
+        "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so the serve llm help has no Tensor Parallel section (docs/development/PARITY.md, Not carried over)"
       }
     ],
     "serve-video": [
@@ -147,6 +159,210 @@
       ],
       "stderr": "error: --concurrency requires DS4 request counts between 1 and 8\n\nUsage: gufo bench [OPTIONS]\n\nFor more information, try '--help'.\n",
       "reason": "DeepSeek V4 Flash, which Gufo 0.41.0 removed (Gufo #1715), stays with Gufo 0.40.0's wording (docs/development/PARITY.md, Command lines)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-world-size",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-world-size' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-rank",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-rank' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-bind",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-bind' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-peer",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-peer' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-token-file",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-token-file' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-transport",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-transport' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-rdma-device",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-rdma-device' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-rdma-port",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-rdma-port' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-gid-index",
+        "x",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-gid-index' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-world-size",
+        "-1",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-world-size' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-world-size",
+        "4294967296",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-world-size' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-rank",
+        "-1",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-rank' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-rank",
+        "4294967296",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-rank' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-rdma-port",
+        "-1",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-rdma-port' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-rdma-port",
+        "4294967296",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-rdma-port' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-gid-index",
+        "-1",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-gid-index' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
+    },
+    {
+      "argv": [
+        "serve",
+        "llm",
+        "--tp-gid-index",
+        "4294967296",
+        "--zz-parity-a",
+        "--zz-parity-b"
+      ],
+      "stderr": "error: unexpected argument '--tp-gid-index' found\n\nUsage: gufo serve llm [OPTIONS]\n\nFor more information, try '--help'.\n",
+      "reason": "TP=2 across two hosts (Gufo #2046) is not carried over: rusty-gufo registers no --tp-* options, so each is an unexpected argument (docs/development/PARITY.md, Not carried over)"
     }
   ]
 }

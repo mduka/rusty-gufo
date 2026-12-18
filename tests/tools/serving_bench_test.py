@@ -1048,7 +1048,49 @@ with tempfile.TemporaryDirectory() as directory:
                           "missing quality references fail explicitly")
                 else:
                     raise AssertionError("speculative runs require AR quality references")
+            control = Session(
+                config, "gufo", gufo_binary=Path("gufo"), reference_binary="llama-server",
+                source={"revision": "a" * 40, "dirty": False}, fingerprint={},
+                log_dir=Path(directory), document=document, todo_only=False, fresh=True,
+                modes=["ar"], artifact_target="gufo-onehost",
+            )
+            control.server = MagicMock(return_value=MagicMock())
+            with patch("gufo.model_bench.llm.run_corpus_benchmark") as bench, \
+                    patch("gufo.model_bench.llm.wait_process_exit"), \
+                    patch("gufo.model_bench.llm.save_artifact") as saved, \
+                    patch("sys.stdout", new=io.StringIO()):
+                bench.side_effect = lambda **kw: {"artifactType": "servingBenchmark", "workload": {},
+                                                  "results": {"c1": {}}}
+                run_multi(control, table)
+            check(bench.call_count == len(table.workload_tables())
+                  and all(call.kwargs["mode"] == "ar" and call.kwargs["sessions"] == 1
+                          for call in control.server.call_args_list)
+                  and all(call.args[0].name.endswith("-gufo-onehost-ar.json") for call in saved.call_args_list),
+                  "--mode ar measures each workload's C1 AR control under the target")
             session.server.assert_not_called()
+            both = Session(
+                config, "gufo", gufo_binary=Path("gufo"), reference_binary="llama-server",
+                source={"revision": "a" * 40, "dirty": False}, fingerprint={},
+                log_dir=Path(directory), document=document, todo_only=False, fresh=True,
+                modes=["ar", config.speculative["mode"]], artifact_target="gufo-onehost-both",
+            )
+            both.server = MagicMock(return_value=MagicMock())
+            with patch("gufo.model_bench.llm.run_corpus_benchmark") as bench, \
+                    patch("gufo.model_bench.llm.wait_process_exit"), \
+                    patch("gufo.model_bench.llm.save_artifact"), \
+                    patch("sys.stdout", new=io.StringIO()):
+                bench.side_effect = lambda **kw: {"artifactType": "servingBenchmark", "workload": {},
+                                                  "results": {"c1": {}}}
+                try:
+                    run_multi(both, table)
+                except RuntimeError as exception:
+                    # The control was not saved here, so the speculative run
+                    # that follows it finds no hashes: it was not dropped.
+                    check("missing isolated AR completion hashes" in str(exception)
+                          and both.server.call_args_list[0].kwargs["mode"] == "ar",
+                          "--mode ar with the speculative mode measures the control, then the speculative run")
+                else:
+                    raise AssertionError("the speculative run after the AR control was dropped")
         with patch("gufo.model_bench.render.load_artifact", return_value=None) as load:
             rendered = render_table(config, table, None)
             check("Gufo AR" not in rendered and "llama.cpp AR" not in rendered,

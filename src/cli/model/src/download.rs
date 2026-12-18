@@ -6,7 +6,9 @@
 //! file is resolved once to its CDN location, then fetched as byte ranges
 //! over several connections; a file is hashed as soon as its last range
 //! lands, while the others keep downloading. Files already in the store or in
-//! the Hugging Face cache are not downloaded again.
+//! the Hugging Face cache are not downloaded again. Part files are created
+//! only once the free space they take was checked, and one a failed call
+//! created without a finished range is removed (Gufo #2100).
 //!
 //! As in Gufo, each transfer runs on a worker thread of its own over
 //! `gufo-http-client`, one connection each, and so does each hash; the
@@ -19,7 +21,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, Read as _};
-use std::os::unix::fs::FileExt as _;
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -269,6 +271,8 @@ struct Job {
     hashing: bool,
     finished: bool,
     verified_once: bool,
+    /// The part file starts over: this call creates it at its full size.
+    fresh: bool,
 }
 
 /// What a transfer or a hash thread reports.
@@ -427,6 +431,9 @@ struct Downloader<'a> {
     store: PathBuf,
     options: Options,
     client: &'a Client,
+    /// The free space of the store's file system ([`available_space`] but
+    /// in tests; `Disk::available_space`).
+    space: &'a mut dyn FnMut(&Path) -> Result<u64>,
     jobs: Vec<Job>,
     /// Transfers in flight.
     active: usize,
@@ -452,11 +459,48 @@ impl Drop for Downloader<'_> {
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
+        for job in &mut self.jobs {
+            // A part this call created that holds no finished range is only
+            // reserved space (all of it on NTFS): the next call would start
+            // it over anyway.
+            if job.fresh && !job.finished && !job.progress.exists() {
+                job.file = None;
+                let _ = fs::remove_file(&job.part);
+            }
+        }
     }
 }
 
 fn backoff(attempts: u32) -> Instant {
     Instant::now() + Duration::from_secs(30.min(1u64 << attempts.min(5)))
+}
+
+/// The space an unprivileged process may still take on the file system of
+/// `store`.
+fn available_space(store: &Path) -> Result<u64> {
+    let space = rustix::fs::statvfs(store).map_err(|error| {
+        Error::io(
+            format!("cannot read the free space of {}", store.display()),
+            &io::Error::from(error),
+        )
+    })?;
+    Ok(space.f_bavail.saturating_mul(space.f_frsize))
+}
+
+/// The bytes of `path` on disk: the blocks the file system allocated (a
+/// sparse file holds only the ranges written).
+fn allocated(path: &Path) -> u64 {
+    fs::metadata(path).map_or(0, |metadata| metadata.blocks().saturating_mul(512))
+}
+
+/// The free space a prepared job still takes: its remaining ranges, less
+/// what a resumed part file already holds of them.
+fn needed_space(job: &Job) -> u64 {
+    let remaining = job.chunks.iter().map(|chunk| chunk.end - chunk.cursor).sum::<u64>();
+    if job.fresh {
+        return remaining;
+    }
+    remaining.min(job.item.size.saturating_sub(allocated(&job.part)))
 }
 
 /// `<repo>@<revision> <path>: `, the start of a download's error.
@@ -479,13 +523,18 @@ fn describe(item: &Item, error: Option<&str>, status: u16) -> String {
 }
 
 impl<'a> Downloader<'a> {
-    fn new(store: &Path, client: &'a Client) -> Self {
+    fn new(
+        store: &Path,
+        client: &'a Client,
+        space: &'a mut dyn FnMut(&Path) -> Result<u64>,
+    ) -> Self {
         let (sender, events) = mpsc::channel();
         let now = Instant::now();
         Self {
             store: store.to_owned(),
             options: client.options,
             client,
+            space,
             jobs: Vec::new(),
             active: 0,
             sender,
@@ -507,7 +556,8 @@ impl<'a> Downloader<'a> {
             fs::create_dir_all(&path)
                 .map_err(|error| Error::io(format!("cannot create {}", path.display()), &error))?;
         }
-        let mut needed = 0;
+        let (mut remaining, mut needed) = (0u64, 0u64);
+        let mut prepared = Vec::new();
         for item in items {
             if self.present(item) {
                 continue;
@@ -535,15 +585,18 @@ impl<'a> Downloader<'a> {
                 hashing: false,
                 finished: false,
                 verified_once: false,
+                fresh: false,
                 item: item.clone(),
             });
-            let job = self.jobs.len() - 1;
-            if self.reuse(job)? {
+            let index = self.jobs.len() - 1;
+            if self.reuse(index)? {
                 continue;
             }
-            self.prepare(job, console)?;
-            needed +=
-                self.jobs[job].chunks.iter().map(|chunk| chunk.end - chunk.cursor).sum::<u64>();
+            self.prepare(index, console)?;
+            let job = &self.jobs[index];
+            remaining += job.chunks.iter().map(|chunk| chunk.end - chunk.cursor).sum::<u64>();
+            needed += needed_space(job);
+            prepared.push(index);
         }
         if self.jobs.is_empty() {
             return Ok(());
@@ -557,13 +610,7 @@ impl<'a> Downloader<'a> {
                 cache.display()
             ));
         }
-        let space = rustix::fs::statvfs(self.store.as_path()).map_err(|error| {
-            Error::io(
-                format!("cannot read the free space of {}", self.store.display()),
-                &io::Error::from(error),
-            )
-        })?;
-        let available = space.f_bavail.saturating_mul(space.f_frsize);
+        let available = (self.space)(&self.store)?;
         if available < needed {
             return Err(Error::new(format!(
                 "downloading needs {}, but {} has {} free",
@@ -572,13 +619,16 @@ impl<'a> Downloader<'a> {
                 bytes(available)
             )));
         }
-        self.total = needed;
+        for index in prepared {
+            self.allocate(index)?;
+        }
+        self.total = remaining;
         self.started = Instant::now();
         self.reported = self.started;
-        if needed > 0 {
+        if remaining > 0 {
             console.err(&format!(
                 "Downloading {} over {} connections\n",
-                bytes(needed),
+                bytes(remaining),
                 self.options.connections
             ));
         }
@@ -648,7 +698,10 @@ impl<'a> Downloader<'a> {
     }
 
     /// Splits the file into ranges and recovers the ones a previous run
-    /// wrote.
+    /// wrote; a part file that cannot resume is removed, for [`allocate`]
+    /// to create.
+    ///
+    /// [`allocate`]: Self::allocate
     fn prepare(&mut self, index: usize, console: &mut Console) -> Result<()> {
         let chunk_bytes = self.options.chunk_bytes;
         let job = &mut self.jobs[index];
@@ -684,11 +737,21 @@ impl<'a> Downloader<'a> {
             // A new file: the old one may be a hard link into the Hugging
             // Face cache, which must not be truncated.
             let _ = fs::remove_file(&job.part);
-            fs::File::create(&job.part).and_then(|file| file.set_len(size)).map_err(|error| {
-                Error::io(format!("cannot resize {}", job.part.display()), &error)
-            })?;
         } else if job.done > 0 {
             console.err(&format!("Resuming {}\n", job.item.path));
+        }
+        job.fresh = !resumed;
+        Ok(())
+    }
+
+    /// Creates a fresh part file at its full size, which NTFS allocates at
+    /// once, so only after the free space was checked.
+    fn allocate(&mut self, index: usize) -> Result<()> {
+        let job = &self.jobs[index];
+        if job.fresh {
+            fs::File::create(&job.part).and_then(|file| file.set_len(job.item.size)).map_err(
+                |error| Error::io(format!("cannot resize {}", job.part.display()), &error),
+            )?;
         }
         if job.chunks.is_empty() || job.done == job.chunks.len() {
             self.start_hash(index)?;
@@ -804,7 +867,8 @@ impl<'a> Downloader<'a> {
         job.verified_once = true;
         let _ = fs::remove_file(&job.part);
         self.total += job.item.size;
-        self.prepare(index, console)
+        self.prepare(index, console)?;
+        self.allocate(index)
     }
 
     fn start_resolve(&mut self, index: usize) -> Result<()> {
@@ -1024,7 +1088,7 @@ impl<'a> Downloader<'a> {
 /// in `<store>/downloads` for the next call. Fails when an item cannot be
 /// fetched or does not match its SHA-256.
 pub fn fetch(items: &[Item], store: &Path, client: &Client, console: &mut Console) -> Result<()> {
-    Downloader::new(store, client).run(items, console)
+    Downloader::new(store, client, &mut available_space).run(items, console)
 }
 
 #[cfg(test)]
@@ -1105,5 +1169,74 @@ mod tests {
         assert_eq!(fs::read(store.join("blobs").join(&sha256)).unwrap(), data);
         let reused = String::from_utf8(err).unwrap();
         assert!(reused.starts_with("Reusing 1 files (0.0 MB) from "), "{reused}");
+    }
+
+    /// An endpoint that answers 404 to every request.
+    fn missing_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut request);
+                let _ = std::io::Write::write_all(
+                    &mut stream,
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[test]
+    fn free_space_is_checked_before_part_files_take_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut environment = Environment::default();
+        environment.set("HF_ENDPOINT", missing_endpoint());
+        environment.set("HF_HUB_CACHE", root.path().join("hub"));
+        let (store, mib) = (root.path().join("store"), 1u64 << 20);
+        let client = Client::new(&environment, Options { connections: 2, chunk_bytes: mib });
+        let item = |name: &str, sha256: char| Item {
+            repo: "a/b".into(),
+            revision: "main".into(),
+            path: name.into(),
+            size: 3 * mib,
+            sha256: sha256.to_string().repeat(64),
+        };
+        let items = [item("x", 'a'), item("y", 'b')];
+        let downloads = store.join("downloads");
+        // A disk that, like NTFS, takes a part file's whole length from its
+        // free space.
+        let parts = || -> u64 {
+            let entries = fs::read_dir(&downloads).unwrap();
+            entries.map(|entry| entry.unwrap().metadata().unwrap().len()).sum()
+        };
+        let fetch = |items: &[Item], capacity: u64| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut console = Console::new(&mut out, &mut err, false);
+            let mut space = |_: &Path| Ok(capacity.saturating_sub(parts()));
+            let result = Downloader::new(&store, &client, &mut space).run(items, &mut console);
+            result.unwrap_err().to_string()
+        };
+
+        // 6 MiB fit in 7: the transfer starts, then fails, and releases the
+        // part files it created.
+        let failed = fetch(&items, 7 * mib);
+        assert!(failed.contains("404"), "{failed}");
+        assert_eq!(parts(), 0);
+        // 6 MiB do not fit in 5, and nothing was reserved for them.
+        let refused = fetch(&items, 5 * mib);
+        assert!(refused.starts_with("downloading needs 6.3 MB, but "), "{refused}");
+        assert!(refused.ends_with(" has 5.2 MB free"), "{refused}");
+        assert_eq!(parts(), 0);
+        // A resumed part already holds its remaining ranges, and is kept.
+        let part = downloads.join(format!("{}.part", items[0].sha256));
+        let progress = downloads.join(format!("{}.progress", items[0].sha256));
+        fs::write(&part, vec![0u8; (3 * mib) as usize]).unwrap();
+        fs::write(&progress, format!(r#"{{"size":{},"chunk":{mib},"done":[0]}}"#, 3 * mib))
+            .unwrap();
+        let failed = fetch(&items[..1], 4 * mib);
+        assert!(failed.contains("404"), "{failed}");
+        assert!(part.exists() && progress.exists());
     }
 }

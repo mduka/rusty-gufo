@@ -22,11 +22,14 @@ pub struct HostMemInfo {
 }
 
 /// The amdgpu GTT pool: the system memory the GPU can map
-/// (`mem_info_gtt_total`, `mem_info_gtt_used`).
+/// (`mem_info_gtt_total`, `mem_info_gtt_used`), and beside it the VRAM, on an
+/// APU the memory the BIOS reserves for the GPU (`mem_info_vram_total`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GttInfo {
     pub total_bytes: u64,
     pub used_bytes: u64,
+    /// 0 when the driver does not report it.
+    pub vram_total_bytes: u64,
 }
 
 /// The GTT size the README's memory settings recommend: RAM less 4 GiB.
@@ -40,6 +43,14 @@ pub const fn recommended_gtt_bytes(ram_bytes: u64) -> u64 {
 /// unsigned arithmetic does.
 pub const fn gtt_below_recommended(gtt_bytes: u64, ram_bytes: u64) -> bool {
     gtt_bytes.wrapping_add(1 << 30) < recommended_gtt_bytes(ram_bytes)
+}
+
+/// True when the BIOS reserves more than 1 GiB above the 512 MiB minimum
+/// the README's memory settings recommend. The reserve is missing from
+/// MemTotal, so GTT advice derived from MemTotal is wrong until it is
+/// lowered.
+pub const fn carve_out_above_minimum(vram_bytes: u64) -> bool {
+    vram_bytes > (512 << 20) + (1 << 30)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -428,7 +439,14 @@ impl LinuxSysfs {
         let used = self.read_file(&device.join("mem_info_gtt_used"))?;
         let total_bytes = parse_uint64(&total)?;
         let used_bytes = parse_uint64(&used)?;
-        (total_bytes != 0).then_some(GttInfo { total_bytes, used_bytes })
+        if total_bytes == 0 {
+            return None;
+        }
+        let vram_total_bytes = self
+            .read_file(&device.join("mem_info_vram_total"))
+            .and_then(|vram| parse_uint64(&vram))
+            .unwrap_or(0);
+        Some(GttInfo { total_bytes, used_bytes, vram_total_bytes })
     }
 
     /// GTT of the first DRM card that reports it; `None` without amdgpu
@@ -569,20 +587,33 @@ mod tests {
         write(&sys, "class/drm/card0/device/uevent", "DRIVER=simpledrm\n");
         assert_eq!(
             sysfs.query_gtt(),
-            Some(GttInfo { total_bytes: 67_147_419_648, used_bytes: 19_386_368 }),
-            "query_gtt reads the first card with GTT counters"
+            Some(GttInfo {
+                total_bytes: 67_147_419_648,
+                used_bytes: 19_386_368,
+                vram_total_bytes: 0
+            }),
+            "query_gtt reads the first card with GTT counters; one without VRAM counters \
+             reports 0"
         );
         assert!(
             sysfs.query_drm_gpu_devices().iter().any(|gpu| gpu.card_name == "card1"
                 && gpu.gtt.is_some_and(|gtt| gtt.total_bytes == 67_147_419_648)),
             "the DRM card carries its GTT counters"
         );
+        // The 96 GiB BIOS reserve of Gufo #2105.
+        write(&sys, "class/drm/card1/device/mem_info_vram_total", "103079215104\n");
+        assert_eq!(
+            sysfs.query_gtt().map(|gtt| gtt.vram_total_bytes),
+            Some(103_079_215_104),
+            "query_gtt reads the VRAM size beside GTT"
+        );
         write(&sys, "class/drm/card1/device/mem_info_gtt_used", "not-a-number\n");
         assert_eq!(sysfs.query_gtt(), None, "unparsable GTT counters report no GTT");
     }
 
     /// `linux_sysfs_test.cpp`'s static assertions: MemTotal 128073 MiB
-    /// recommends 123977 MiB of GTT.
+    /// recommends 123977 MiB of GTT, and a BIOS reserve counts from 1.5 GiB
+    /// up.
     #[test]
     fn gtt_recommendation_leaves_four_gib() {
         const MIB: u64 = 1 << 20;
@@ -594,6 +625,11 @@ mod tests {
             assert!(!gtt_below_recommended(126_976 * MIB, RAM));
             assert!(!gtt_below_recommended(123_977 * MIB - 1000 * MIB, RAM));
             assert!(recommended_gtt_bytes(1 << 30) == 0);
+            assert!(!carve_out_above_minimum(0));
+            assert!(!carve_out_above_minimum(512 * MIB));
+            assert!(!carve_out_above_minimum(1536 * MIB));
+            assert!(carve_out_above_minimum(2048 * MIB));
+            assert!(carve_out_above_minimum(96 << 30));
         };
         for (text, expected) in [
             ("67147419648", Some(67_147_419_648)),
