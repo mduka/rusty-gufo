@@ -150,11 +150,34 @@ copied or borrowed from the live slot, into fresh and used slots, also on the
 copy engine, and continues with the tokens and log probabilities of the
 uninterrupted run.
 
-The disk cache's compatibility identity equals Gufo v0.42.0's goldens byte
-for byte (`src/models/qwen35/src/runner.rs`, goldens of
+The disk cache's compatibility identity equals Gufo v0.43.0's goldens
+(v0.42.0's) byte for byte (`src/models/qwen35/src/runner.rs`, goldens of
 `continuation_identity_test.cpp` in `tests/fixtures/continuation_identity`).
 Its `decode_attention` line (Gufo #1912) makes stored caches of the 27B and
 of dense Qwen3.5 from earlier versions miss.
+
+Text adapters (`tests/text_lora.rs`, the essentials of Gufo's
+`text_lora_test.cpp`, Gufo #1536, #1978, #2036, #2037, #2070): two generated
+adapters over all 496 declared sites (the mixer inputs and output, the FFN
+gate, up and down) at ranks around the four-wide chunk change the prefill
+and decode logits; batched decode and batched verification give each lane
+its own bits, and stock lanes beside adapted ones are refused; an ablation
+vector on every layer runs the captured decode step with its terms fused,
+repeatably, and another coefficient captures the step anew; stock is stock
+again afterwards; and the host's runner resets a populated slot whose
+selection changes (`check_text_lora`). The shared low-rank and steering
+kernels (gufo-lora against FP64 references, every tile size, the extents)
+and the Qwen kernels of the adapted route (`swiglu_primal`,
+`steering_norm`) have tests of their own. The K/V takes demand-mapped state
+pages, so run the model's test with someone at the machine:
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen35 --features gpu --test text_lora
+cargo test --profile gpu-test -p gufo-lora-kernels --features gpu
+cargo test --profile gpu-test -p gufo-lora --features gpu
+cargo test --profile gpu-test -p gufo-qwen-kernels --features gpu \
+  --test swiglu_primal --test steering_norm
+```
 
 In-pass prompt checkpoints, as Gufo 0.35.0's (`PrefillThrough`, Gufo #1224):
 

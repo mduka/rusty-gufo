@@ -177,9 +177,9 @@ python3 tests/functional/steering_batches.py \
   --speculative dflash2 --dflash-model /path/to/draft.gguf
 ```
 
-Run it for each engine with steering vectors (in this tree Qwen3.8-27B; Gufo
-also runs it for qwen4exp and Inkling 2) when steering placement, adapter
-batching or the speculative paths change. Its CPU checks run with
+Run it for each engine with steering vectors (Qwen3.8-27B, Qwen3.8-Flash-Next,
+Qwen4-35B-A3B and Inkling 2 Mini) when steering placement, adapter batching
+or the speculative paths change. Its CPU checks run with
 `python3 -m unittest discover -s tests/functional -p test_steering_batches.py`.
 
 Qwen 27B cancellation inside a prefill pass has a focused latency regression

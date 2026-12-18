@@ -19,7 +19,9 @@ and `record_fixture` recorded the chunks again. Recorded again with Gufo
 v0.42.0's kernels, only the seeded instruct case changes (see below). The A/B
 workloads `tts-customvoice` and `tts-voicedesign`
 (`tools/bench/ab-upstream.sh`), whose streamed PCM must be identical on both
-sides, are to check this against the C++ build of v0.42.0.
+sides, are to check this against the C++ build of v0.43.0, whose eager
+operators (#1233) give the 2048-wide residual RMSNorm a row kernel of the
+same order.
 
 The device code predictor and the talker's decode graphs (Gufo v0.42.0,
 #1783) have the kernel equality tests of `gufo-qwen3-tts-kernels`

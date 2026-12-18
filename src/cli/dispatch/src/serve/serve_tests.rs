@@ -37,6 +37,9 @@ fn text_options_keep_defaults_unless_given() {
     assert_eq!(config.max_pending_requests_per_client, None);
 }
 
+// rusty-gufo: `text_tp_options_reach_the_config` is cut with the TP=2
+// options, which are not ported (#2046).
+
 #[test]
 fn cache_disk_max_age_takes_a_unit() {
     let max_age = |value: &str| {

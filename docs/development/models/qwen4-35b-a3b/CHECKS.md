@@ -59,7 +59,7 @@ cargo test --profile gpu-test -p gufo-qwen4-35b-a3b-kernels --features gpu
 On the artifact: the upload (`upload.rs`: weights kept as stored byte for
 byte, the re-encoded ones at their Q8_0 size, the Q6_K head, the F16
 stacks, the split MTP projection, and the Q8_0 embedding and head a DFlash2
-drafter reads), the forward and session dumps of Gufo v0.42.0's C++ build
+drafter reads), the forward and session dumps of Gufo v0.43.0's C++ build
 (`forward.rs`, `session.rs`, MTP and DFlash2 sessions), and Flash-Next's
 model tests (`quality.rs`,
 `serving.rs`, `snapshot.rs`, `checkpoint.rs`, `batch.rs`,
@@ -86,7 +86,11 @@ drafter whose Q/K/V are not all Q8_0 or Q5_K keeps, are Flash-Next's check
 (`separate_mtp_projections`). The trunk's batch takes separate projections
 the same way, which a model file whose Q/K/V are not all Q8_0 keeps:
 `batch.rs` splits the stacked rows and its chains still equal their
-sessions' own forwards bit for bit:
+sessions' own forwards bit for bit. Its chains of two sessions also run
+Gufo #2018's and #2035's batched launches (attention, routed experts, PLE
+rows, Gated DeltaNet, the fused mixer of up to 12 rows), before the
+indexer's token budget and past it, where the batched attention must have
+run (`Executor::attention_batches`):
 
 ```sh
 cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib own_mtp_block
@@ -149,7 +153,7 @@ The forward and session tests read the C++ dumps from `GUFO_QWEN4_FIXTURES`
 (default `target/qwen4-35b-a3b`; [local fixtures](../../TESTING.md#local-fixtures)):
 the prompts from `tests/prompt_fixtures.rs`, then
 `src/models/qwen4_35b_a3b/tests/reference/cpp_*.cpp` built against Gufo
-v0.42.0 (`tests/reference/build.sh`), run in that directory with `$M` the
+v0.43.0 (`tests/reference/build.sh`), run in that directory with `$M` the
 first trunk shard and `$MTP` the MTP file:
 
 ```sh
@@ -192,7 +196,12 @@ Flash-Next, failed there and state Qwen4's contract. Gufo v0.41.0 changes
 Qwen4's prompt logits (#1674, #1754) and its text (#1712); against its
 dumps (December 11, 2026) every test of the crate passed, the forward and
 session dumps bit for bit, and the next section's checks in the form Gufo
-v0.41.0's own test gives them.
+v0.41.0's own test gives them. Gufo v0.43.0 runs the Q6_K head on int8
+WMMA at every row (#2018): against v0.42.0's, every logit dump of
+v0.43.0's moves, by at most 9.5e-6, with the same argmax, and the token
+and step files are equal. Against those dumps (December 18, 2026, on the
+sync's engine before its text adapters) the three qwen4exp kernel crates
+and this crate's tests passed, the forward and session dumps bit for bit.
 
 ## Pass splits and in-pass checkpoints
 

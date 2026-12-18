@@ -47,6 +47,8 @@ pub struct Config {
     pub cache_disk_max_age_seconds: Option<u64>,
     pub log_progress: bool,
     pub trace_path: Vec<u8>,
+    // rusty-gufo: TP=2 across two hosts (#2046) is not ported, so the
+    // `tp_*` fields and `tp_options_given` are cut.
     // rusty-gufo: the `serve llm` options only rusty-gufo has.
     pub rusty_gufo: crate::rusty_gufo::Llm,
 }
@@ -93,6 +95,7 @@ pub(crate) struct Options {
     cache_disk_max_age: usize,
     log_progress: usize,
     trace: usize,
+    // rusty-gufo: TP=2 is not ported: `tp` and `TpOptions` are cut.
     // rusty-gufo: the `serve llm` options only rusty-gufo has.
     rusty_gufo: crate::rusty_gufo::LlmOptions,
 }
@@ -357,6 +360,9 @@ followed by s, m, h or d, such as 24h (default: no limit)",
             Kind::Flag,
         );
         let trace = add(b"", b"--trace", b"PATH", TRACE_HELP, b"Logging", Kind::Bytes);
+        // rusty-gufo: TP=2 is not ported, so the "Tensor Parallel (TP=2)"
+        // options (`--tp-world-size` to `--tp-gid-index`) are not registered
+        // and a command line that gives one is a usage error.
         let lora = LoraOptions::register(&mut add);
         // rusty-gufo: the `serve llm` options only rusty-gufo has.
         let rusty_gufo = crate::rusty_gufo::LlmOptions::register(&mut add);
@@ -487,6 +493,7 @@ impl Options {
                 .and_then(|value| duration_seconds(&value)),
             log_progress: parsed.flag(self.log_progress),
             trace_path: bytes(self.trace),
+            // rusty-gufo: TP=2 is not ported: no `tp_*` values.
             // rusty-gufo: the `serve llm` options only rusty-gufo has.
             rusty_gufo: self.rusty_gufo.values(parsed),
         }

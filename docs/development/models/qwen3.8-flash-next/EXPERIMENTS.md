@@ -181,6 +181,24 @@ Gufo rejected two ideas on its own engine (December 2026, recorded with
   request decoding alone verifies up to 8 of them per pass. Upstream
   measured them on Qwen4 ([its record](../qwen4-35b-a3b/EXPERIMENTS.md)).
   Not measured on this engine yet.
+- **Multi-session decode batches** (Gufo's #2018 and #2035; exact): a
+  decode batch routes, projects and attends for all its sessions in single
+  launches, verifies its greedy chains with one argmax and syncs its logit
+  rows once. Upstream measured Qwen4 with its MTP head (greedy, 512 tokens
+  per user over 3K-token prompts) at +7.6% aggregate decode for one user,
+  +7.8% for four and +10.4% for eight, and Flash-Next with the shared Q8_0
+  MTP head at 50.0 → 55.5 tok/s for one user and 55.2 → 57.7 for two, with
+  identical output ([Qwen4's record](../qwen4-35b-a3b/EXPERIMENTS.md)). The
+  fused indexer on the side stream (#2088) is not taken yet. Not measured
+  on this engine yet.
+- **Text LoRA kernels** (Gufo's #1958, #1960, #1962, #1968; adapted
+  requests only): upstream measured with F16 factors (hot
+  `low_rank_bench`, gfx1151) the tiled F16 prefill update on 2,048 rows at
+  rank 64, the mixer 2,009 → 420 µs and shared down 1,270 → 96 µs; the
+  split decode update at rank 64, the mixer 38.11 → 7.40 µs per row (0.27
+  µs more at rank 5); rank 512 in passes of 64 ranks, the mixer on 2,048
+  rows 27.63 → 2.88 ms; and F16 factor storage, AR prefill −2.1% and decode
+  −1.3% with a synthetic rank-64 adapter. Not measured on this engine yet.
 - **Kept the n-gram reads buffered** (Gufo's #1459 `NgramTable::KeepWarm`
   not taken): upstream reads one page every 10 ms while decode gathers
   arrive, to keep the SSD out of its idle power state, but only for its

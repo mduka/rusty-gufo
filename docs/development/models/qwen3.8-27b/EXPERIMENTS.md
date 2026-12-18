@@ -27,6 +27,16 @@ the 27B with DFlash2 ([optimizations](../../OPTIMIZATIONS.md#tried-without-gain)
   first request: 275 tokens 915 ms (before 1060, Gufo 908), 3.5K tokens
   6353 ms (before 6591, Gufo 6219; later requests 6650 against Gufo's 6591);
   load 2.05 s against 2.04 s before.
+- **Text LoRA kernels** (Gufo's #1958, #1960, #1962, #1968; adapted
+  requests only): upstream measured on the 27B with F16 factors (hot
+  `low_rank_bench`, gfx1151) the tiled F16 prefill update of the FFN down
+  on 2,048 rows at rank 64, 6,296 → 1,560 µs with FP32 input and 4,701 →
+  904 µs with F16 input, and rank-64 prefill time 9.3 to 10.3% lower; the split
+  decode update of the 17,408-wide FFN down at rank 64, 78.13 → 9.55 µs per
+  row; rank 512 in passes of 64 ranks, the recurrent output site on 2,048
+  rows 31.49 → 4.21 ms; and F16 factor storage, which halves an F16 file's
+  resident factors (24.75 → 12.38 MiB) with identical outputs. Not measured
+  on this engine yet.
 
 ## Not tried yet
 

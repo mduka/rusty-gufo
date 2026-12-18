@@ -34,7 +34,9 @@ The test stays as Gufo's until Gufo fixes it
 ([open work](../../PARITY.md#open-work)). Capacity-limited serving steps
 from an unaligned frontier end on the selection block (`prefill_steps.rs`,
 `CheckUnalignedContinuationPasses`). Batched chains, also wider than one
-vector tile, equal their sessions' own forwards (`batch.rs`), also with
+vector tile, equal their sessions' own forwards (`batch.rs`), through Gufo
+#2018's and #2035's batched launches before the indexer's token budget and
+past it, where the batched attention must have run, also with
 separate attention projections, which a model file whose Q/K/V are not all
 Q8_0 keeps (the stacked rows split for the test); three sessions draft
 through an MTP block with separate projections in batches as in their own

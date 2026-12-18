@@ -7,7 +7,8 @@ into the post-convolutions (#2070), which stock steps call without them
 ([UPSTREAM](../../../../src/models/inkling2/UPSTREAM.md)).
 The C++ reference programs live in
 [`src/models/inkling2/tests/reference`](../../../../src/models/inkling2/tests/reference)
-(`build.sh` builds them against a v0.40.0 tree with its release preset):
+(`build.sh` builds them against a v0.43.0 tree with its release preset,
+the tree the fixtures in use come from; see [Results](#results)):
 Gufo's own teacher-forcing oracle (`tests/oracle/oracle.cpp`), `greedy.cpp`
 and `vision_dump.cpp`.
 
@@ -105,12 +106,20 @@ cargo test --profile gpu-test -p gufo-inkling2 --features gpu,models \
 
 ## Results
 
+2026-12-18, gfx1151, ROCm 10.1, against fixtures recorded from Gufo
+v0.43.0's C++ build, which equal the engine fixtures of v0.40.0 and the
+vision dumps of v0.39.0 byte for byte, so v0.41.0 to v0.43.0 leave
+Unsloth's GGUF where it was: the kernel crates (`gufo-lora-kernels`,
+`gufo-inkling2-kernels`), gufo-lora's tests, `route_lora`,
+`text_lora`, `cache_model` (with the adapted and steered in-pass
+checkpoints), the library tests, `conformance`, `dflash2_model`,
+`draft_policy`, `probe`, `spec_model`, `text_model`, `text`,
+`weights_model`, `engine_model` and `vision_model` pass.
+
 Gufo #1589 changed the prefill's arithmetic (F16 copies of the finished
 blocks, the messages and the expert rows, BF16 WMMA controllers, one-exp
-tanh and SITU), so the engine's fixtures (`GUFO_INKLING2_ORACLE`,
-`GUFO_INKLING2_GREEDY`) are to be recorded again from v0.40.0's C++ build;
-the vision encoder did not change. The results below are the last ones,
-before #1589.
+tanh and SITU); the vision encoder did not change. The results below are
+older, before #1589.
 
 2026-12-03, gfx1151, ROCm 10.1, against fixtures recorded from Gufo v0.39.0's
 C++ build on the revisions of the [model page](../../../models/inkling-2-mini/README.md),

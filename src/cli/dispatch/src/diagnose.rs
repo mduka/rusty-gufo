@@ -76,6 +76,8 @@ fn parser() -> (Parser, [usize; 11]) {
         add(
             b"--section",
             b"NAME",
+            // rusty-gufo: Gufo 0.42.0's list; the `rdma` section of TP=2
+            // (#1988) is not ported, so `--section rdma` is unknown.
             b"Diagnostic section to run: all, inventory, platform, gpu, npu, extensions",
             Kind::Bytes,
         ),

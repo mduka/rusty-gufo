@@ -6,25 +6,25 @@ to make it faster. How to use a model is on its page under
 
 | Model | Package | Reference | Checks | Experiments |
 | --- | --- | --- | --- | --- |
-| Qwen3.8 27B | `src/models/qwen35` | Gufo v0.42.0 | [checks](qwen3.8-27b/CHECKS.md) | [experiments](qwen3.8-27b/EXPERIMENTS.md) |
-| Qwen3.5 (dense) | `src/models/qwen35` | Gufo v0.42.0 (0.8B and 2B token fixtures; kernels of v0.42.0) | [checks](qwen3.5/CHECKS.md) | [experiments](qwen3.5/EXPERIMENTS.md) |
+| Qwen3.8 27B | `src/models/qwen35` | Gufo v0.42.0 (text adapters of v0.43.0) | [checks](qwen3.8-27b/CHECKS.md) | [experiments](qwen3.8-27b/EXPERIMENTS.md) |
+| Qwen3.5 (dense) | `src/models/qwen35` | Gufo v0.42.0 (0.8B and 2B token fixtures; kernels of v0.42.0, text adapters of v0.43.0) | [checks](qwen3.5/CHECKS.md) | [experiments](qwen3.5/EXPERIMENTS.md) |
 | Qwen3.6 35B-A3B | `src/models/qwen35moe` | strycast-qwen35moe-gufo-extension `4882b7a` | [checks](qwen3.6-35b-a3b/CHECKS.md) | [experiments](qwen3.6-35b-a3b/EXPERIMENTS.md) |
-| Qwen3.8 Flash-Next | `src/models/qwen38_flash_next`, engine `src/families/qwen/qwen4exp_engine` | Gufo v0.42.0 | [checks](qwen3.8-flash-next/CHECKS.md), [MTP notes](qwen3.8-flash-next/MTP.md) | [experiments](qwen3.8-flash-next/EXPERIMENTS.md) |
-| Qwen4 35B-A3B | `src/models/qwen4_35b_a3b`, engine `src/families/qwen/qwen4exp_engine` | Gufo v0.42.0 | [checks](qwen4-35b-a3b/CHECKS.md) | [experiments](qwen4-35b-a3b/EXPERIMENTS.md) |
+| Qwen3.8 Flash-Next | `src/models/qwen38_flash_next`, engine `src/families/qwen/qwen4exp_engine` | Gufo v0.43.0 (fixtures of v0.42.0) | [checks](qwen3.8-flash-next/CHECKS.md), [MTP notes](qwen3.8-flash-next/MTP.md) | [experiments](qwen3.8-flash-next/EXPERIMENTS.md) |
+| Qwen4 35B-A3B | `src/models/qwen4_35b_a3b`, engine `src/families/qwen/qwen4exp_engine` | Gufo v0.43.0 | [checks](qwen4-35b-a3b/CHECKS.md) | [experiments](qwen4-35b-a3b/EXPERIMENTS.md) |
 | DeepSeek V4 Flash | `src/models/deepseek_v4_flash` | Gufo v0.34.0 | [checks](deepseek-v4-flash/CHECKS.md) | [experiments](deepseek-v4-flash/EXPERIMENTS.md) |
 | Gemma 4 | `src/models/gemma4` | gemma4-gufo-extension `4de6bc4` (engine of `a31ce42`) | [checks](gemma-4/CHECKS.md) | [experiments](gemma-4/EXPERIMENTS.md) |
 | Nemotron 3.5 Bolt | `src/models/nemotron` | gufo-extensions/nemotron `62f85dc` | [checks](nemotron-3.5-bolt/CHECKS.md) | [experiments](nemotron-3.5-bolt/EXPERIMENTS.md) |
-| Inkling 2 Mini | `src/models/inkling2` | Gufo v0.40.0 | [checks](inkling-2-mini/CHECKS.md) | |
-| Qwen3-ASR 1.7B | `src/models/qwen3_asr` | Gufo v0.42.0 | [checks](qwen3-asr/CHECKS.md) | [experiments](qwen3-asr/EXPERIMENTS.md) |
-| Qwen3-TTS 1.7B | `src/models/qwen3_tts` | Gufo v0.42.0 | [checks](qwen3-tts/CHECKS.md) | [experiments](qwen3-tts/EXPERIMENTS.md) |
+| Inkling 2 Mini | `src/models/inkling2` | Gufo v0.43.0 | [checks](inkling-2-mini/CHECKS.md) | |
+| Qwen3-ASR 1.7B | `src/models/qwen3_asr` | Gufo v0.42.0 (timed results of v0.43.0) | [checks](qwen3-asr/CHECKS.md) | [experiments](qwen3-asr/EXPERIMENTS.md) |
+| Qwen3-TTS 1.7B | `src/models/qwen3_tts` | Gufo v0.43.0 | [checks](qwen3-tts/CHECKS.md) | [experiments](qwen3-tts/EXPERIMENTS.md) |
 | OmniVoice | `src/models/omnivoice` | gufo-extensions/omnivoice `4bf376c` | [checks](omnivoice/CHECKS.md) | [experiments](omnivoice/EXPERIMENTS.md) |
 | VoxCPM2 | `src/models/voxcpm` | gufo-extensions/voxcpm `0941cd1` | [checks](voxcpm2/CHECKS.md) | [experiments](voxcpm2/EXPERIMENTS.md) |
 | Nemotron 3.5 ASR Streaming 0.6B | `src/models/nemotron_asr` | gufo-extensions/nemotron_asr `c256b69` (0.1.2) | [checks](nemotron-3.5-asr/CHECKS.md) | [experiments](nemotron-3.5-asr/EXPERIMENTS.md) |
 | EmbeddingGemma 2 | `src/models/embedding_gemma2` | Gufo v0.34.0 | [checks](embeddinggemma-2/CHECKS.md) | [experiments](embeddinggemma-2/EXPERIMENTS.md) |
 | Qwen3-Reranker-0.6B | `src/models/qwen3_reranker` | Gufo v0.40.0 | [checks](qwen3-reranker-0.6b/CHECKS.md) | [experiments](qwen3-reranker-0.6b/EXPERIMENTS.md) |
-| Qwen-Image-2.1 | `src/models/qwen_image_21` | Gufo v0.34.0 | [checks](qwen-image-2.1/CHECKS.md) | [experiments](qwen-image-2.1/EXPERIMENTS.md) |
+| Qwen-Image-2.1 | `src/models/qwen_image_21` | Gufo v0.34.0 (inpainting of v0.43.0) | [checks](qwen-image-2.1/CHECKS.md) | [experiments](qwen-image-2.1/EXPERIMENTS.md) |
 | MiniMax H3 | `src/models/minimax_h3` | Gufo v0.40.0 | [checks](minimax-h3/CHECKS.md) | [experiments](minimax-h3/EXPERIMENTS.md) |
-| Loom packages | `src/models/loom` | Gufo v0.36.0 (`src/models/loom`) | [checks](loom/CHECKS.md) | [experiments](loom/EXPERIMENTS.md) |
+| Loom packages | `src/models/loom` | Gufo v0.36.0 (`src/models/loom`), with v0.43.0's changes | [checks](loom/CHECKS.md) | [experiments](loom/EXPERIMENTS.md) |
 
 The extensions are built on the Gufo revisions [relation to Gufo](../PARITY.md)
 names; it explains the references and the equivalence rule.
