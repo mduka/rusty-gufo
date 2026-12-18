@@ -1094,6 +1094,7 @@ dependencies = [
  "gufo-qwen4-35b-a3b-kernels",
  "gufo-qwen4exp-kernels",
  "libc",
+ "rustix",
  "sha2",
 ]
 

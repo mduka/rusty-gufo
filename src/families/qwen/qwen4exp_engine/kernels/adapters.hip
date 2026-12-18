@@ -98,6 +98,17 @@ void NarrowToHalf(const float* x, __half* out, std::size_t count,
   NarrowActivations(x, out, false, count, stream);
 }
 
+bool SmallGemmC12Rows(const void* rows, const void* side,
+                      std::size_t side_bytes, bool bf16, const float* x,
+                      float* out, std::uint32_t n_tokens, std::uint32_t m,
+                      std::uint32_t k, hipStream_t stream) {
+  // An escaped block's 32 values are read as four 16-byte words.
+  if (side_bytes < 32 * sizeof(std::uint16_t) || m == 0)
+    return false;
+  return SmallGemmC12(C12Weights{rows, side, bf16}, x, out, n_tokens, m, k,
+                      stream);
+}
+
 bool PleConvRows(const float* in, const float* w, float* history,
                  float* history_scratch, float* out, float* const* snapshots,
                  std::uint32_t snapshot_count, std::uint32_t n_tokens,
@@ -332,7 +343,7 @@ bool GatedDeltaNetBatchRows(
     const float* const* alpha_beta, const float* conv_w, const float* a,
     const float* dt, const float* norm_w, float* const* conv_state,
     float* const* conv_scratch, float* const* qn, float* const* kn,
-    float* const* raw, float* const* state, float* const* out,
+    float* const* raw, float* const* state, float* out,
     float* const* state_0, float* const* state_1, float* const* state_2,
     float* const* state_3, float* const* state_4, float* const* state_5,
     float* const* state_6, float* const* conv_0, float* const* conv_1,
@@ -341,12 +352,14 @@ bool GatedDeltaNetBatchRows(
     const std::uint32_t* chain_start, const std::uint32_t* chain_rows,
     const std::uint32_t* chain_flush, const std::uint32_t* n_tokens,
     std::uint32_t count, std::uint32_t k_heads, std::uint32_t v_heads,
-    float eps, hipStream_t stream) {
+    float eps, const std::uint32_t* out_row, std::uint32_t out_rows,
+    void* out_q8, std::uint32_t* fused_state, hipStream_t stream) {
   // The batch kernels keep up to eight tokens per thread in registers.
   constexpr std::uint32_t kMaxTokens = 8;
   if (count == 0 || count > 8) {
     return false;
   }
+  const std::size_t value_dim = std::size_t{v_heads} * 128;
   float* const* state_rows[] = {state_0, state_1, state_2, state_3,
                                 state_4, state_5, state_6};
   float* const* conv_rows[] = {conv_0, conv_1, conv_2, conv_3,
@@ -356,7 +369,8 @@ bool GatedDeltaNetBatchRows(
   std::uint32_t max_tokens = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
     const std::uint32_t n = n_tokens[i];
-    if (n == 0 || n > kMaxTokens) {
+    if (n == 0 || n > kMaxTokens || out_row[i] > out_rows ||
+        n > out_rows - out_row[i]) {
       return false;
     }
     const bool chained = ring[i] != nullptr;
@@ -390,7 +404,7 @@ bool GatedDeltaNetBatchRows(
             kn[i],
             raw[i],
             state[i],
-            out[i],
+            out + out_row[i] * value_dim,
             {},
             {},
             n,
@@ -412,7 +426,9 @@ bool GatedDeltaNetBatchRows(
   std::copy_n(items, count, slot);
   return GatedDeltaNetBatch(slot, count, max_tokens, (1U << count) - 1,
                             qkv_stride, z_stride, conv_w, a, dt, norm_w,
-                            k_heads, v_heads, eps, stream);
+                            k_heads, v_heads, eps, stream,
+                            out_q8 != nullptr ? out : nullptr, out_q8,
+                            fused_state);
 }
 
 bool RestoreGdnStateRows(float* state, const float* first,
@@ -466,11 +482,11 @@ bool RestoreGdnLayersRows(
 }
 
 bool PrefetchRangesRows(const void* a, std::size_t a_bytes, const void* b,
-                        std::size_t b_bytes, std::uint32_t blocks,
-                        hipStream_t stream) {
+                        std::size_t b_bytes, const void* c, std::size_t c_bytes,
+                        std::uint32_t blocks, hipStream_t stream) {
   PrefetchRanges ranges;
   for (const auto& [data, bytes] :
-       {std::pair{a, a_bytes}, std::pair{b, b_bytes}}) {
+       {std::pair{a, a_bytes}, std::pair{b, b_bytes}, std::pair{c, c_bytes}}) {
     if (data == nullptr || bytes == 0) {
       continue;
     }
@@ -620,6 +636,14 @@ bool MmqQ6KDenseVec(const void* w, const void* x_q8, float* out,
          qwen4exp_mmq_q6_K_dense_vec_preq(w, x_q8, out, static_cast<int>(m),
                                      static_cast<int>(n), static_cast<int>(k),
                                      stream) == 0;
+}
+
+bool MmqQ6KHead(const void* w, const void* x_q8, float* out, std::uint32_t m,
+                std::uint32_t n, std::uint32_t k, hipStream_t stream) {
+  return MmqReady() && FitsInt(m) && FitsInt(n) && FitsInt(k) &&
+         qwen4exp_mmq_q6_K_head_wmma_preq(w, x_q8, out, static_cast<int>(m),
+                                          static_cast<int>(n),
+                                          static_cast<int>(k), stream) == 0;
 }
 
 bool MmqMoeVec(WeightType type, const void* w, const float* x,
@@ -1021,6 +1045,151 @@ bool MmqQ4KSketchVec(const void* codes, const void* scales,
          qwen4exp_mmq_q4_K_sketch_vec_preq(codes, scales, row_scales, w, x_q8, out,
                                       counters, static_cast<int>(m),
                                       static_cast<int>(k), margin, stream) == 0;
+}
+
+bool MmqQ4KSketchRows(const void* codes, const void* scales,
+                      const float* row_scales, const void* w,
+                      const void* rows_q8, float* out, std::uint32_t* counters,
+                      std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                      std::uint32_t out_stride, float margin,
+                      hipStream_t stream) {
+  // The launch contract's counter words (Q4K_SKETCH_COUNTERS).
+  return MmqReady() && qwen4exp_mmq_q4_K_sketch_counters() == 10 && k == 2048 &&
+         FitsInt(m) && FitsInt(out_stride) &&
+         qwen4exp_mmq_q4_K_sketch_rows_preq(
+             codes, scales, row_scales, w, rows_q8, out, counters,
+             static_cast<int>(m), static_cast<int>(n), static_cast<int>(k),
+             static_cast<int>(out_stride), margin, stream) == 0;
+}
+
+bool RouterBatchRows(const void* w, WeightType type, const float* x,
+                     float* logits, std::int32_t* ids, float* weights,
+                     std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
+                     std::uint32_t n_experts, std::uint32_t top_k,
+                     std::uint32_t* state, std::size_t state_words,
+                     std::int32_t* groups, std::int32_t* order,
+                     hipStream_t stream) {
+  return state_words * sizeof(std::uint32_t) >= RouterBatchStateBytes() &&
+         RouterBatch(w, type, x, logits, ids, weights, n_tokens, m, k,
+                     n_experts, top_k, state, groups, order, stream);
+}
+
+bool MmqMoeGatedVecRouted(WeightType type, const void* gate, const void* up,
+                          const float* x, const void* x_q8,
+                          const std::int32_t* ids, std::int32_t* groups,
+                          float* out, std::uint32_t m, std::uint32_t k,
+                          std::uint32_t n_tokens, std::uint32_t n_experts,
+                          std::uint32_t n_used, void* scratch,
+                          std::size_t scratch_bytes, hipStream_t stream) {
+  const Shape shape(m, k, n_tokens, n_experts, n_used);
+  const Scratch scope(scratch, scratch_bytes);
+  return shape.valid && scope.valid &&
+         qwen4exp_mmq_moe_gated_vec_routed(static_cast<int>(type), gate, up, x,
+                                           x_q8, ids, groups, out, shape.m,
+                                           shape.k, shape.tokens, shape.experts,
+                                           shape.used, stream) == 0;
+}
+
+bool MmqMoeDownVecRouted(WeightType type, const void* w, const float* x,
+                         const std::int32_t* ids, std::int32_t* order,
+                         float* out, std::uint32_t m, std::uint32_t k,
+                         std::uint32_t slots, std::uint32_t n_experts,
+                         void* scratch, std::size_t scratch_bytes,
+                         hipStream_t stream) {
+  const Shape shape(m, k, slots, n_experts, 1);
+  const Scratch scope(scratch, scratch_bytes);
+  return shape.valid && scope.valid &&
+         qwen4exp_mmq_moe_down_vec_routed(
+             static_cast<int>(type), w, x, ids, order, out, shape.m, shape.k,
+             shape.tokens, shape.experts, stream) == 0;
+}
+
+bool AttentionBatchRows(
+    void* table_slot, __half* const* k_cache, __half* const* v_cache,
+    float* const* ring, __half* const* blocks,
+    const std::uint32_t* const* start_pos, const std::uint32_t* start_bound,
+    const std::uint32_t* const* first_block, const std::uint32_t* first_bound,
+    const std::uint32_t* n_tokens, const std::uint32_t* pool_blocks,
+    std::uint32_t count, const float* qg, std::uint32_t stride,
+    const float* q_gamma, const float* k_gamma, float* q, float* gate,
+    const float* x, const void* wk, const void* wq, WeightType index_type,
+    float* ik, float* iq, const float* iq_gamma, const float* ik_gamma,
+    std::uint32_t* mask, float* scores, float* ctx, float* partials,
+    std::uint32_t* lists, std::uint32_t* counts, std::uint32_t rows,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t rotary_dim, float theta, float eps, std::uint32_t hidden,
+    std::uint32_t ratio, std::uint32_t iheads, std::uint32_t idim,
+    std::uint32_t capacity, std::uint32_t pool_grid, std::uint32_t max_blocks,
+    std::uint32_t budget, std::uint32_t top_k, std::uint32_t mask_words,
+    bool sparse, hipStream_t stream) {
+  // The tables' sizes (Executor::kAttentionBatchRows, kAttentionBatch-
+  // Sessions) and the split count of a decode row (kAttnSplits).
+  constexpr std::uint32_t kRows = 64, kSessions = 8, kSplits = 8;
+  static_assert(sizeof(AttentionBatchRow) == 16 &&
+                sizeof(AttentionBatchSession) == 56);
+  (void)start_bound;
+  (void)first_bound;
+  // SmallGemmWholeRows' shapes for the indexer projections and the
+  // geometry BatchAttentionLayer admits.
+  const auto aligned = [](const void* p) {
+    return reinterpret_cast<std::uintptr_t>(p) % 16 == 0;
+  };
+  const bool small = index_type == WeightType::kF32 ||
+                     index_type == WeightType::kF16 ||
+                     index_type == WeightType::kBF16;
+  if (count == 0 || count > kSessions || rows == 0 || rows > kRows || !small ||
+      !aligned(wk) || !aligned(wq) || !aligned(x) || hidden % 512 != 0 ||
+      d != 256 || rotary_dim == 0 || rotary_dim > d || rotary_dim % 2 != 0 ||
+      kv_heads == 0 || heads % kv_heads != 0 || (heads / kv_heads) % 4 != 0 ||
+      stride < 2 * (heads + kv_heads) * d || ratio != 4 || iheads != 4 ||
+      idim != 128 || capacity == 0 || (capacity & (capacity - 1)) != 0)
+    return false;
+  // The host writes the tables at the slot's device address (checked by
+  // the launcher); no queued work still reads the slot (the contract).
+  auto* table_rows = static_cast<AttentionBatchRow*>(table_slot);
+  auto* sessions = reinterpret_cast<AttentionBatchSession*>(table_rows + kRows);
+  std::uint32_t row = 0;
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (n_tokens[i] == 0 || n_tokens[i] > rows - row)
+      return false;
+    for (std::uint32_t t = 0; t < n_tokens[i]; ++t)
+      table_rows[row++] = {start_pos[i], t, i};
+    sessions[i] = {k_cache[i],
+                   v_cache[i],
+                   ring[i],
+                   blocks[i],
+                   start_pos[i],
+                   first_block[i],
+                   n_tokens[i],
+                   sparse ? pool_blocks[i] : 0};
+  }
+  if (row != rows)
+    return false;
+  const AttentionBatchTable table{table_rows, sessions};
+  if (!PrepareAttentionBatch(qg, stride, q_gamma, k_gamma, q, gate, rows, heads,
+                             kv_heads, d, rotary_dim, theta, eps, table,
+                             stream))
+    return false;
+  (void)SmallGemmWholeRows(wk, index_type, x, ik, rows, idim, hidden, stream);
+  StoreRowsBatch(ik, rows, idim, capacity, table, stream);
+  // Before the token budget the per-session route keeps the raw keys only:
+  // no indexer query, pooling or selection, and a dense sweep.
+  if (sparse) {
+    (void)SmallGemmWholeRows(wq, index_type, x, iq, rows, iheads * idim,
+                             hidden, stream);
+    RmsNormRows(iq, iq_gamma, iq, rows * iheads, idim, 1, eps, stream);
+    RopeBatch(iq, rows, iheads, idim, rotary_dim, theta, table, stream);
+    PoolIndexerBlocksBatch(ik_gamma, count, pool_grid, ratio, idim, rotary_dim,
+                           theta, eps, capacity, table, stream);
+    SelectBlocksBatch(iq, mask, scores, rows, iheads, idim, ratio, budget,
+                      mask_words, max_blocks, table, stream);
+  }
+  AttentionBatch(q, sparse ? mask : nullptr, mask_words, ctx, partials, kSplits,
+                 rows, heads, kv_heads, d, ratio, sparse ? lists : nullptr,
+                 sparse ? counts : nullptr, sparse ? budget : 0, top_k, table,
+                 stream);
+  SigmoidMul(ctx, gate, std::size_t{rows} * heads * d, stream);
+  return true;
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

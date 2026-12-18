@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::device::{Block, DeviceModel, Layer};
 use crate::forward::{
     AttentionControl, Checkpoint, DecodePrefetch, GdnPending, MixInput, Pass, PrefetchWeights,
-    Widths, at, at_mut, inject_weights,
+    Widths, at, at_mut, inject_weights, prefetch_range,
 };
 use crate::mtp::{HiddenSource, MtpOutput};
 use crate::ngram::{NgramCounters, NgramGatherOwner, NgramHistory, NgramTable, hash_ngram_rows};
@@ -59,6 +59,14 @@ const WIDE_SET_STEP: u32 = 1024;
 pub(crate) const PREFETCH_OUTPUT_BYTES: usize = 12 << 20;
 pub(crate) const PREFETCH_MIXER_BYTES: usize = 4 << 20;
 pub(crate) const PREFETCH_BLOCKS: u32 = 16;
+/// The next decode step's first weights read while the host waits for the
+/// pass and samples ([`Executor::prefetch_step`], Gufo #2035): the first
+/// attention mixer's down and up projections and the first block's input
+/// projection (`kStepPrefetchMixerBytes`, `kStepPrefetchInputBytes`,
+/// `kStepPrefetchBlocks`).
+const STEP_PREFETCH_MIXER_BYTES: usize = 8 << 20;
+const STEP_PREFETCH_INPUT_BYTES: usize = 16 << 20;
+const STEP_PREFETCH_BLOCKS: u32 = 80;
 /// Head of the next projection that a fused decode mixer's idle blocks load
 /// into the cache once its down tiles are done (Gufo #1459,
 /// `kMixNextBytes`): 512 KiB and 2 MiB measured the same, 3 MiB slower.
@@ -450,6 +458,10 @@ pub enum SessionMode {
 pub struct Executor {
     pub(crate) id: u64,
     pub(crate) stream: Stream,
+    /// The stream of the next decode step's weight reads and the event it
+    /// waits on (`step_stream_`, `step_fork_`). Nothing waits for its work;
+    /// it drops, waiting for its reads, before the weights do.
+    step: (Stream, Event),
     /// Device storage of borrowed snapshots.
     pub(crate) pool: Arc<Pool>,
     /// Snapshot copies of idle sessions, beside the forwards of others.
@@ -534,10 +546,17 @@ pub(crate) struct Core {
     pub park_spare: Option<gufo_hip::DeviceBuffer<u8>>,
     /// Logit rows of the last batched forward, allocated on first use.
     pub batch_logits: Option<gufo_hip::DeviceBuffer<f32>>,
-    /// The batched GatedDeltaNet's request descriptors, one slot per layer
-    /// in host-mapped page-locked memory (`batch_gdn_host_`), allocated on
-    /// first use.
-    pub batch_gdn: Option<gufo_hip::DeviceBuffer<u8>>,
+    /// The batched GatedDeltaNet's request descriptors and fused-launch
+    /// counters ([`crate::batch::GdnBatchBuffers`]), allocated on first use.
+    pub batch_gdn: Option<crate::batch::GdnBatchBuffers>,
+    /// A decode batch's attention tables and its rows' split partials and
+    /// selection lists (`attn_batch_*`, Gufo #2018), allocated on first use.
+    pub attn_batch: Option<crate::batch::AttentionBatchBuffers>,
+    /// Layers whose attention ran batched (`attention_batches_`).
+    pub attention_batches: u64,
+    /// Logit rows whose downloads wait for one synchronisation after a
+    /// decode batch's lanes (`deferred_rows_`, Gufo #2018).
+    pub deferred: crate::batch::DeferredRows,
     pub batch_rows: u32,
     /// The batch row verification reads instead of the forward's own rows
     /// (`SelectBatchLogits`).
@@ -1024,9 +1043,14 @@ impl Executor {
             Arc::clone(&pool),
         )?;
         let chains_gdn = crate::state::chains_gdn(&model.config);
+        let step = (
+            Stream::new().map_err(|e| format!("step prefetch stream: {e}"))?,
+            Event::new().map_err(|e| format!("step prefetch fork event: {e}"))?,
+        );
         let mut executor = Self {
             id,
             stream,
+            step,
             pool,
             saver,
             core: Core {
@@ -1064,6 +1088,9 @@ impl Executor {
                 park_spare: None,
                 batch_logits: None,
                 batch_gdn: None,
+                attn_batch: None,
+                attention_batches: 0,
+                deferred: crate::batch::DeferredRows::default(),
                 batch_rows: 0,
                 selected: None,
                 penalty_rows: None,
@@ -1179,6 +1206,12 @@ impl Executor {
     /// passes are unavailable (`WidePassBytes`).
     pub fn wide_pass_bytes(&self) -> usize {
         self.core.wide.as_ref().map_or(0, |wide| wide.passes.bytes())
+    }
+
+    /// Layers of decode batches whose attention ran as one launch per kernel
+    /// over every session's rows (`attention_batches_`, Gufo #2018).
+    pub fn attention_batches(&self) -> u64 {
+        self.core.attention_batches
     }
 
     /// The wide passes' state, shared with whoever plans steps or releases
@@ -1332,6 +1365,41 @@ impl Executor {
     /// the outputs are identical.
     pub fn set_decode_prefetch(&mut self, prefetch: bool) {
         self.core.decode_prefetch = prefetch;
+    }
+
+    /// Reads the first layer's leading weights on a stream of their own
+    /// after the queued work, while the host waits for it and launches the
+    /// next target pass (`PrefetchStep`, Gufo #2035), with `decode_prefetch`.
+    /// Nothing waits for these reads; one that cannot be queued is left out.
+    pub fn prefetch_step(&self) {
+        let Some(layer) = self.core.model.layers.first().filter(|_| self.core.decode_prefetch)
+        else {
+            return;
+        };
+        let input = match &layer.block {
+            Block::Linear(l) => l.ssm_in.as_ref(),
+            Block::Attention(a) => a.qkv.as_ref(),
+        };
+        let mut ranges = [
+            Some((&layer.hc_attn.down, STEP_PREFETCH_MIXER_BYTES)),
+            Some((&layer.hc_attn.up, STEP_PREFETCH_MIXER_BYTES)),
+            input.map(|w| (w, STEP_PREFETCH_INPUT_BYTES)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|(w, bytes)| prefetch_range(w, bytes));
+        let Some(a) = ranges.next() else {
+            return;
+        };
+        let (b, c) = (ranges.next(), ranges.next());
+        let (stream, fork) = &self.step;
+        if self.stream.record(fork).is_err() || stream.wait_event(fork).is_err() {
+            return;
+        }
+        let len = |r: &Option<gufo_hip::DeviceSlice<'_, u8>>| r.as_ref().map_or(0, |r| r.len());
+        let (b_bytes, c_bytes) = (len(&b), len(&c));
+        let _ =
+            k::prefetch_ranges(stream, a, a.len(), b, b_bytes, c, c_bytes, STEP_PREFETCH_BLOCKS);
     }
 
     /// Device bytes of the weights.
@@ -2051,6 +2119,10 @@ impl Executor {
         // Only this forward's PLE layer may start the named successor's read.
         self.core.prefetch.next = None;
         result.map_err(|e| e.to_string())?;
+        // The next decode step starts with the first layer (`step_prefetch_`).
+        if graph && !plan.body.speculative && n == 1 {
+            self.prefetch_step();
+        }
         self.finish_forward(session, &plan, tokens, logits, checkpoints)
     }
 
@@ -2604,6 +2676,41 @@ impl Executor {
         keep: u32,
         logits: Option<&mut [f32]>,
     ) -> Result<(), String> {
+        self.rollback_state(session, keep)?;
+        self.rollback_logits(keep, logits)
+    }
+
+    /// [`Executor::rollback`] between [`Executor::begin_deferred_rows`] and
+    /// [`Executor::flush_deferred_rows`]: the frontier row comes down with
+    /// the flush, and without `logits` nothing waits (`Rollback` while
+    /// deferring, Gufo #2018). Outside that window, or with every deferred
+    /// row taken, as [`Executor::rollback`], returning `None`.
+    pub fn rollback_deferred(
+        &mut self,
+        session: &mut Session,
+        keep: u32,
+        logits: Option<&mut [f32]>,
+    ) -> Result<Option<crate::batch::DeferredRow>, String> {
+        self.rollback_state(session, keep)?;
+        if !self.core.deferred.active() {
+            return self.rollback_logits(keep, logits).map(|()| None);
+        }
+        let Some(logits) = logits else {
+            return Ok(None);
+        };
+        let vocab = self.config().vocab_size as usize;
+        let at = (keep - 1) as usize * vocab;
+        let Core { s, selected, batch_logits, deferred, .. } = &mut self.core;
+        let rows =
+            verification_logits(*selected, batch_logits, &s.logits, vocab as u32, at + vocab);
+        match deferred.stage(&self.stream, rows.range(at..at + vocab))? {
+            Some(row) => Ok(Some(row)),
+            None => self.rollback_logits(keep, Some(logits)).map(|()| None),
+        }
+    }
+
+    /// [`Executor::rollback`]'s state: the session keeps `keep` tokens.
+    fn rollback_state(&mut self, session: &mut Session, keep: u32) -> Result<(), String> {
         let c = self.config().clone();
         let n = session.spec_tokens;
         if n == 0 || keep == 0 || keep > n {
@@ -2614,7 +2721,6 @@ impl Executor {
         // stored its state restores it from the rollback rows below.
         let chained = session.chain.rollback(n, keep)?;
         session.spec_tokens = 0;
-        let vocab = c.vocab_size as usize;
         if keep < n {
             // The rows past the kept prefix are written again later: pages
             // of them a checkpoint shares become the session's own (Gufo
@@ -2701,6 +2807,13 @@ impl Executor {
             // rebuilt from the raw keys when needed.
             session.blocks = session.blocks.min(session.position / c.compress_ratio);
         }
+        Ok(())
+    }
+
+    /// [`Executor::rollback`]'s frontier row into `logits`, or without it a
+    /// wait for the rollback's copies.
+    fn rollback_logits(&mut self, keep: u32, logits: Option<&mut [f32]>) -> Result<(), String> {
+        let vocab = self.config().vocab_size as usize;
         match logits {
             Some(logits) => {
                 let at = (keep - 1) as usize * vocab;
@@ -2709,7 +2822,7 @@ impl Executor {
                     *selected,
                     batch_logits,
                     &s.logits,
-                    c.vocab_size,
+                    vocab as u32,
                     at + vocab,
                 );
                 download_logits(&self.stream, rows.range(at..at + vocab), host, logits)
@@ -2940,6 +3053,7 @@ impl Core {
         self.route.inject_fused = None;
         // A cancelled pass may have left one.
         self.route.pending_combine = None;
+        self.route.batch_mixer_rows = false;
     }
 
     /// Forgets which rows the staging buffers hold when another scratch
@@ -3226,7 +3340,7 @@ impl Core {
             if c.is_ple_layer(il) {
                 let p = layer.ple.as_ref().ok_or("PLE layer without its weights")?;
                 let history = ple_history.as_mut().ok_or("PLE layer without its history")?;
-                pass.ple(p, history, rollback, n, b.speculative, b.embeddings_ready)?;
+                pass.ple(p, history, rollback, n, b.speculative, b.embeddings_ready, false)?;
             }
             // Both stacked SSM projections of a wide linear layer read the
             // same F16 rows: the mixer then writes no F32 or Q8 copy. A layer

@@ -118,7 +118,11 @@ are exclusive.
   15, 25, 35 and 45, averaged over the four hyper-connection streams (the
   GGUF's `dflash.target_layers` 6..46; Qwen4's drafter reads the mixed reads
   of layers 20..36 instead, `dflash.target_feature` "hc_mixed", whose
-  mixers then keep their F32 rows). `executor::Options::dflash2_layers`
+  mixers then keep their F32 rows). Without the key a drafter of Qwen4's
+  shape still reads the mixed reads (Unsloth's GGUF of it omits the key)
+  and Flash-Next's the stream mean; the load line `gufo.dflash2`
+  (`event=dflash2_load`) reports the feature, attention, RoPE base, target
+  layers and mask token, and the keys whose defaults applied (Gufo #2110). `executor::Options::dflash2_layers`
   captures them right after each of those layers' attention mixer
   (`DflashCapture`, F16): all rows of a
   decode, verification or batched pass (they replay as graphs, so their rows

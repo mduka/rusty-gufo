@@ -173,20 +173,20 @@ pub(crate) fn load_model(
         // A split artifact is identified by all its shards, in order.
         let artifact = GgufFiles::open(&options.model_path)
             .and_then(|files| gguf_identity::identity_hex(&files.paths))
-            .map_err(|e| engine(format!("{name} disk cache fingerprinting failed: {e}")))?;
-        let draft =
-            match &mtp_path {
-                // The model file's own MTP block.
-                Some(path) if *path == options.model_path => Some(own_draft_identity(&artifact)),
-                Some(path) => {
-                    let files = GgufFiles::open(path)
-                        .map_err(|e| engine(format!("Failed to open MTP model: {e}")))?;
-                    Some(gguf_identity::identity_hex(&files.paths).map_err(|e| {
-                        engine(format!("MTP disk cache fingerprinting failed: {e}"))
-                    })?)
-                }
-                None => None,
-            };
+            .map_err(|e| engine(format!("{name} model identity failed: {e}")))?;
+        let draft = match &mtp_path {
+            // The model file's own MTP block.
+            Some(path) if *path == options.model_path => Some(own_draft_identity(&artifact)),
+            Some(path) => {
+                let files = GgufFiles::open(path)
+                    .map_err(|e| engine(format!("Failed to open MTP model: {e}")))?;
+                Some(
+                    gguf_identity::identity_hex(&files.paths)
+                        .map_err(|e| engine(format!("MTP model identity failed: {e}")))?,
+                )
+            }
+            None => None,
+        };
         // Cached states hold the drafter's context window, which its
         // weights encode: a DFlash2 disk cache is keyed by the drafter
         // artifact too (Gufo #1660), at the draft length it runs with.
@@ -194,9 +194,7 @@ pub(crate) fn load_model(
             Some(path) if !use_mtp => {
                 let id = GgufFiles::open(path)
                     .and_then(|files| gguf_identity::identity_hex(&files.paths))
-                    .map_err(|e| {
-                        engine(format!("{name} DFlash2 disk cache fingerprinting failed: {e}"))
-                    })?;
+                    .map_err(|e| engine(format!("{name} DFlash2 model identity failed: {e}")))?;
                 (id, crate::policy::MAX_DRAFT_TOKENS)
             }
             _ => (String::new(), max_draft_tokens),

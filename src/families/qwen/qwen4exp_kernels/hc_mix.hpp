@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "src/runtime/lora/steering_kernels.hpp"
+
 namespace gufo::models::qwen4exp::rocm {
 
 /// Operands of HcMixQ8Fused: the decode combine HcCombineQ8_1 would run
@@ -49,6 +51,9 @@ struct HcFusedMix {
   const float* moe_gate{nullptr};  ///< per token, at moe_gate_stride
   std::uint32_t moe_gate_stride{0};
   std::uint32_t moe_k{0};
+  /// Optional: the steering term of block_out's write, applied to the row as
+  /// the combine reads it (a null direction leaves it unsteered).
+  ::gufo::hip::SteeringTerm steer{};
 };
 /// Device bytes of HcMixQ8Fused's counters and intermediates. Allocate them
 /// zeroed once; every launch leaves its counters zero again, so captured

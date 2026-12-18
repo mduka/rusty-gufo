@@ -647,14 +647,24 @@ fn probe_function(l: &Launcher, prefix: &str) -> String {
                 _ => args.push("None".into()),
             }
         }
-        let call = format!("super::{name}({})?", with_first("stream", &args));
-        let launch = match l.returns {
-            Returns::Void => format!("            {call};\n"),
+        let call = format!("super::{name}({})", with_first("stream", &args));
+        let launched = match l.returns {
+            Returns::Void => "Ok(()) => {}".to_string(),
             Returns::Supported => format!(
-                "            if {call} == ::gufo_hip::Launch::Unsupported {{\n                \
-                 violations.push(\"{name} probe {index}: the launcher declined the probe geometry\".to_string());\n            }}\n"
+                "Ok(::gufo_hip::Launch::Unsupported) => {{\n                    \
+                 violations.push(\"{name} probe {index}: the launcher declined the probe geometry\".to_string());\n                \
+                 }}\n                Ok(::gufo_hip::Launch::Launched) => {{}}"
             ),
         };
+        // A probe that breaks the launcher's contract launches nothing: it
+        // is reported under its name, a failed launch ends the run.
+        let launch = format!(
+            "            match {call} {{\n                \
+             {launched}\n                \
+             Err(::gufo_hip::LaunchError::Hip(error)) => return Err(::gufo_hip::LaunchError::Hip(error)),\n                \
+             Err(error) => violations.push(format!(\"{name} probe {index}: {{error}}\")),\n            \
+             }}\n"
+        );
         let mut checks: String = guarded
             .iter()
             .map(|n| {
@@ -1442,7 +1452,7 @@ mod tests {
         let rust = rust_bindings(&m);
         assert!(rust.contains("pub fn gufo_demo_init(stream: ::gufo_hip::sys::HipStream)"));
         assert!(rust.contains("ffi::gufo_demo_init(stream.as_raw())"));
-        assert!(rust.contains("super::init(stream)?"));
+        assert!(rust.contains("match super::init(stream) {"));
         assert!(!rust.contains("(,"), "no empty argument before the stream");
     }
 
@@ -1731,7 +1741,10 @@ mod tests {
         ));
         assert!(probe.contains("stream.fill_bytes(buffer_input.as_mut_slice(), 0)?;"));
         assert!(probe.contains("stream.fill_bytes(buffer_output.as_mut_slice(), PATTERN)?;"));
-        assert!(probe.contains("super::scale(stream, buffer_input.slice(0..len_input), buffer_output.slice_mut(0..len_output), Some(buffer_cache.slice_mut(0..len_cache)), rows, cols, layer, factor)?"));
+        assert!(probe.contains("match super::scale(stream, buffer_input.slice(0..len_input), buffer_output.slice_mut(0..len_output), Some(buffer_cache.slice_mut(0..len_cache)), rows, cols, layer, factor) {"));
+        assert!(
+            probe.contains("Err(error) => violations.push(format!(\"scale probe 0: {error}\")),")
+        );
         assert!(probe.contains("guard_intact(stream, &buffer_output, len_output)"));
         assert!(probe.contains("guard_intact(stream, &buffer_cache, len_cache)"));
         assert!(!probe.contains("guard_intact(stream, &buffer_input"), "inputs are not guarded");

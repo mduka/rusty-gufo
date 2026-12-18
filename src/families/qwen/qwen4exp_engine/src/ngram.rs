@@ -9,13 +9,15 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use gufo_formats::GgmlType;
 use gufo_formats::dequant::dequantize;
 
 use crate::config::{Config, MAX_PLE_HEADS, MAX_PLE_NGRAM};
+use crate::storage::{self, FileStorage, ReadLatency, StorageMedium};
 
 /// Next-chunk prefetch hides later gathers behind the current pass, but a
 /// prefill's first chunk waits for its own gather. Readers block in
@@ -24,6 +26,72 @@ const WORKERS: usize = 128;
 const READ_BATCH: usize = 8;
 const BATCH_JOBS: usize = 1024;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
+/// A resident load reads the rows in chunks this large and drops each chunk
+/// from the page cache once copied, so the load never holds the table twice
+/// (`kResidentChunk`).
+const RESIDENT_CHUNK: usize = 8 * 1024 * 1024;
+
+/// Median random-read latency at or above which a table's storage counts as
+/// slow (`kSlowNgramStorageLatency`, Gufo #1901). Spinning disks take 4-15
+/// ms per random 4 KiB read; SATA SSDs about 0.1-0.3 ms and NVMe drives
+/// under 0.1 ms once awake, so a decode token's few row reads cost one
+/// device round trip on flash and a large share of the token on a disk.
+pub const SLOW_NGRAM_STORAGE_LATENCY: Duration = Duration::from_micros(2000);
+/// Timed reads and time budget of the latency probe, run only when the OS
+/// cannot say what holds the table: under 10 ms on flash, at most about
+/// 250 ms on a disk (`kNgramProbeReads`, `kNgramProbeBudget`).
+const NGRAM_PROBE_READS: usize = 32;
+const NGRAM_PROBE_BUDGET: Duration = Duration::from_millis(250);
+
+/// What holds an n-gram table's rows (`NgramStorage`).
+#[derive(Debug, Clone, Default)]
+pub struct NgramStorage {
+    pub storage: FileStorage,
+    /// The measured random-read latency; set only when the medium is
+    /// unknown and the rows could be read past the page cache.
+    pub probe: Option<ReadLatency>,
+}
+
+/// Where a table's rows are served from, and why (`NgramPlacement`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NgramPlacement {
+    pub resident: bool,
+    /// "solid_state", "unknown_storage", "probe_fast", "rotational",
+    /// "probe_slow", or "no_room" for slow storage the host cannot hold.
+    pub reason: &'static str,
+}
+
+/// Keeps the table resident when its storage is rotational or measured slow
+/// (median at or above `slow`) and `table_bytes` fit in `host_available`
+/// beyond `host_needed`, the memory the host keeps free plus what the
+/// sessions still claim (`ChooseNgramPlacement`). Anything else reads rows
+/// on demand, as on flash, where the page cache and the row cache serve
+/// repeated rows.
+pub fn choose_ngram_placement(
+    storage: &NgramStorage,
+    table_bytes: u64,
+    host_available: u64,
+    host_needed: u64,
+    slow: Duration,
+) -> NgramPlacement {
+    let slow_reason = match storage.storage.medium {
+        StorageMedium::SolidState => {
+            return NgramPlacement { resident: false, reason: "solid_state" };
+        }
+        StorageMedium::Rotational => "rotational",
+        StorageMedium::Unknown => match storage.probe {
+            None => return NgramPlacement { resident: false, reason: "unknown_storage" },
+            Some(probe) if probe.median < slow => {
+                return NgramPlacement { resident: false, reason: "probe_fast" };
+            }
+            Some(_) => "probe_slow",
+        },
+    };
+    if host_available < host_needed || host_available - host_needed < table_bytes {
+        return NgramPlacement { resident: false, reason: "no_room" };
+    }
+    NgramPlacement { resident: true, reason: slow_reason }
+}
 
 /// The newest-first previous tokens of one sequence, the whole hash state of
 /// its PLE window; copying it snapshots the state.
@@ -208,6 +276,9 @@ struct Shared {
     row_bytes: usize,
     ty: GgmlType,
     cache: Vec<Mutex<CacheSlot>>,
+    /// Every encoded row once the table is resident (`resident_rows_`): set
+    /// under the gather lock with no gather outstanding, never cleared.
+    resident: OnceLock<Box<[u8]>>,
     gather: Mutex<Gather>,
     /// Decoded rows, `row_dim` floats each.
     output: Mutex<Vec<f32>>,
@@ -277,6 +348,7 @@ impl NgramTable {
             row_bytes,
             ty,
             cache,
+            resident: OnceLock::new(),
             gather: Mutex::new(Gather {
                 jobs: Vec::new(),
                 copies: Vec::new(),
@@ -311,6 +383,80 @@ impl NgramTable {
         self.shared.rows
     }
 
+    /// Encoded bytes of the whole table: the memory
+    /// [`load_resident`](Self::load_resident) takes (`EncodedBytes`).
+    pub fn encoded_bytes(&self) -> u64 {
+        self.shared.rows.saturating_mul(self.shared.row_bytes as u64)
+    }
+
+    /// Whether gathers are served from memory.
+    pub fn resident(&self) -> bool {
+        self.shared.resident.get().is_some()
+    }
+
+    /// The storage holding the rows; probes their read latency only when
+    /// the OS does not say (`DescribeStorage`). Call before serving: the
+    /// probe reads the device.
+    pub fn describe_storage(&self) -> NgramStorage {
+        let s = &self.shared;
+        let storage = storage::describe_file_storage(&s.file);
+        let probe = (storage.medium == StorageMedium::Unknown)
+            .then(|| {
+                storage::probe_random_read_latency(
+                    &s.file,
+                    s.base_offset,
+                    self.encoded_bytes(),
+                    NGRAM_PROBE_READS,
+                    NGRAM_PROBE_BUDGET,
+                )
+            })
+            .flatten();
+        NgramStorage { storage, probe }
+    }
+
+    /// Reads every row into memory, then serves gathers from it
+    /// (`LoadResident`); a resident table counts no rows for its gathers'
+    /// owners, as the C++ runner leaves a resident table out of the request
+    /// metrics. Only before the first gather; on failure (a read error, no
+    /// memory) the table keeps reading on demand. Its descriptor and row
+    /// cache stay (the C++ table closes both).
+    pub fn load_resident(&self) -> Result<(), String> {
+        let s = &self.shared;
+        if s.resident.get().is_some() {
+            return Ok(());
+        }
+        let total = usize::try_from(self.encoded_bytes())
+            .ok()
+            .filter(|_| u32::try_from(s.rows).is_ok())
+            .ok_or("the n-gram table exceeds the address space")?;
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(total).map_err(|_| "cannot allocate the resident n-gram table")?;
+        rows.resize(total, 0u8);
+        let (mut got, mut dropped) = (0usize, 0usize);
+        while got < total {
+            let want = RESIDENT_CHUNK.min(total - got);
+            match s.file.read_at(&mut rows[got..got + want], s.base_offset + got as u64) {
+                Ok(0) => return Err("cannot read the n-gram table into memory".into()),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err("cannot read the n-gram table into memory".into()),
+            }
+            if got - dropped >= RESIDENT_CHUNK || got == total {
+                let len = std::num::NonZeroU64::new((got - dropped) as u64);
+                let offset = s.base_offset + dropped as u64;
+                let _ = rustix::fs::fadvise(&s.file, offset, len, rustix::fs::Advice::DontNeed);
+                dropped = got;
+            }
+        }
+        let gather = lock(&s.gather);
+        if gather.active {
+            return Err("cannot load an n-gram table with a gather outstanding".into());
+        }
+        let _ = s.resident.set(rows.into_boxed_slice());
+        drop(gather);
+        Ok(())
+    }
+
     /// Starts gathering `rows`; false (nothing started) for a row past the
     /// table, owners that do not partition `rows`, or while a gather is
     /// outstanding. Only one gather at a time. `owners` partitions `rows` in
@@ -325,6 +471,8 @@ impl NgramTable {
         {
             return false;
         }
+        // A resident table's rows are all memory hits: not counted.
+        let owners = if s.resident.get().is_some() { &[][..] } else { owners };
         for owner in owners {
             owner.counters.rows.fetch_add(owner.rows as u64, Ordering::Relaxed);
         }
@@ -471,6 +619,11 @@ impl Shared {
     fn read_one(&self, row: u32, dst: &mut [f32], buffer: &mut Vec<u8>) -> io::Result<bool> {
         if u64::from(row) >= self.rows {
             return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if let Some(rows) = self.resident.get() {
+            let at = row as usize * self.row_bytes;
+            self.decode(&rows[at..at + self.row_bytes], dst);
+            return Ok(true);
         }
         if self.read_cached(row, dst) {
             return Ok(true);
@@ -1136,6 +1289,113 @@ mod tests {
         drop(file);
         let mut out = [0f32; 1];
         assert!(gather(&table, &[0], &mut out) && out[0] == 1.0);
+        drop(table);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `TestPlacement` (Gufo #1901): only slow storage goes resident, and
+    /// only when the table fits beyond what the host keeps free and the
+    /// sessions claim.
+    #[test]
+    fn only_slow_storage_with_room_keeps_the_table_resident() {
+        let storage = |medium, median: Option<u64>| NgramStorage {
+            storage: FileStorage { medium, device: "test".into() },
+            probe: median.map(|us| ReadLatency { median: Duration::from_micros(us), reads: 32 }),
+        };
+        const GIB: u64 = 1 << 30;
+        let (table, available, needed) = (11 * GIB, 64 * GIB, 20 * GIB);
+        let slow = SLOW_NGRAM_STORAGE_LATENCY;
+        let place = |s: NgramStorage, available: u64, needed: u64, slow: Duration| {
+            let p = choose_ngram_placement(&s, table, available, needed, slow);
+            (p.resident, p.reason)
+        };
+        use StorageMedium::{Rotational, SolidState, Unknown};
+        let threshold = slow.as_micros() as u64;
+        for (s, want) in [
+            (storage(SolidState, None), (false, "solid_state")),
+            (storage(Rotational, None), (true, "rotational")),
+            (storage(Unknown, None), (false, "unknown_storage")),
+            (storage(Unknown, Some(120)), (false, "probe_fast")),
+            (storage(Unknown, Some(threshold)), (true, "probe_slow")),
+            (storage(Unknown, Some(9000)), (true, "probe_slow")),
+        ] {
+            assert_eq!(place(s, available, needed, slow), want);
+        }
+        // A forced threshold turns flash-speed reads into slow storage.
+        let forced = Duration::from_micros(50);
+        assert_eq!(
+            place(storage(Unknown, Some(80)), available, needed, forced),
+            (true, "probe_slow")
+        );
+        // The memory guard: an exact fit, one byte short, a host already
+        // below its need, a saturated need.
+        let disk = || storage(Rotational, None);
+        assert_eq!(place(disk(), needed + table, needed, slow), (true, "rotational"));
+        assert_eq!(place(disk(), needed + table - 1, needed, slow), (false, "no_room"));
+        assert_eq!(place(disk(), needed / 2, needed, slow), (false, "no_room"));
+        assert_eq!(
+            place(storage(Unknown, Some(9000)), available, u64::MAX, slow),
+            (false, "no_room")
+        );
+    }
+
+    /// `TestPromoteAfterOpen` (Gufo #1901): a table opened on demand becomes
+    /// resident after load, keeps its values, counts no rows and survives
+    /// its file; a failed load stays on demand.
+    #[test]
+    fn a_resident_table_serves_its_rows_from_memory() {
+        let path = temp("promote");
+        let (dim, rows, offset) = (64usize, 300u64, 8192 + 6);
+        let value = |r: u64, i: usize| bf16(r as f32 * 2.0 + i as f32);
+        let write = |written: u64| {
+            let mut bytes = vec![0u8; offset];
+            for r in 0..written {
+                for i in 0..dim {
+                    bytes.extend_from_slice(&value(r, i).to_le_bytes());
+                }
+            }
+            std::fs::write(&path, bytes).unwrap();
+        };
+        let expected = |r: u64, i: usize| f32::from_bits(u32::from(value(r, i)) << 16);
+        write(rows);
+        let open = || {
+            let file = File::open(&path).unwrap();
+            NgramTable::open(&file, offset as u64, rows, dim as u32, GgmlType::Bf16).unwrap()
+        };
+        let table = open();
+        assert!(!table.resident(), "a table opens on demand");
+        assert_eq!(table.encoded_bytes(), rows * dim as u64 * 2);
+        let storage = table.describe_storage();
+        eprintln!(
+            "ngram test storage: {} on {} probe={:?}",
+            storage.storage.medium.name(),
+            storage.storage.device,
+            storage.probe.map(|p| p.median)
+        );
+        table.load_resident().unwrap();
+        assert!(table.resident(), "the table is resident after the load");
+        std::fs::remove_file(&path).unwrap();
+        let ids = [0u32, 299, 150, 0];
+        let counters = Arc::new(NgramCounters::default());
+        let owner = NgramGatherOwner { rows: ids.len(), counters: Arc::clone(&counters) };
+        let mut out = vec![-1f32; ids.len() * dim];
+        assert!(table.start_read(&ids, std::slice::from_ref(&owner)) && table.wait_read(&mut out));
+        for (j, &id) in ids.iter().enumerate() {
+            for i in 0..dim {
+                assert_eq!(out[j * dim + i], expected(u64::from(id), i), "row {id}");
+            }
+        }
+        assert_eq!(counters.load(), NgramTotals::default(), "a resident table counts no rows");
+        drop(table);
+        // A short file fails the load; the table still serves the rows it has.
+        write(rows - 1);
+        let table = open();
+        assert!(table.load_resident().is_err(), "a short table fails its resident load");
+        assert!(!table.resident(), "a failed load stays on demand");
+        let mut got = vec![-1f32; 2 * dim];
+        assert!(gather(&table, &[3, 298], &mut got));
+        assert_eq!(got[dim + 5], expected(298, 5));
+        assert!(!gather(&table, &[299], &mut got[..dim]), "the missing row still fails");
         drop(table);
         let _ = std::fs::remove_file(&path);
     }

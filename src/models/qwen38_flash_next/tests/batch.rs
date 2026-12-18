@@ -44,7 +44,16 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 #[test]
 fn batched_forwards_match_isolated_ones() {
-    batched_forwards_match_isolated(false);
+    batched_forwards_match_isolated(false, false);
+}
+
+/// Both sessions past the indexer's token budget: the batched sparse
+/// attention (pooling, selection, compacted lists) against each session's
+/// own route (Gufo #2018); the cases above run the batched dense sweep
+/// before the budget (Gufo #2035).
+#[test]
+fn batched_forwards_past_the_token_budget_match_isolated_ones() {
+    batched_forwards_match_isolated(false, true);
 }
 
 /// The batch projects separate Q, K and V over all rows and every session
@@ -54,7 +63,7 @@ fn batched_forwards_match_isolated_ones() {
 /// model fell back to one session at a time.
 #[test]
 fn batched_forwards_with_separate_attention_projections_match_isolated_ones() {
-    batched_forwards_match_isolated(true);
+    batched_forwards_match_isolated(true, false);
 }
 
 /// Splits every stacked [q|gate ; k ; v] projection into three matrices
@@ -76,7 +85,7 @@ fn separate_attention_projections(device: &mut DeviceModel, c: &Config) {
     assert!(split > 0, "no attention layer to split");
 }
 
-fn batched_forwards_match_isolated(separate: bool) {
+fn batched_forwards_match_isolated(separate: bool, deep: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let files = GgufFiles::open(&trunk_path()).unwrap();
     let model = ModelTensors::bind(&files.parse().unwrap()).unwrap();
@@ -115,12 +124,26 @@ fn batched_forwards_match_isolated(separate: bool) {
     )
     .unwrap();
     let vocab = ex.config().vocab_size as usize;
-    let prompt = prompt();
+    let mut prompt = prompt();
+    // Past the token budget (2,048): the prompt repeated.
+    let b_len = if deep {
+        prompt = prompt.iter().copied().cycle().take(2100).collect();
+        2093
+    } else {
+        43
+    };
     let mut a = ex.create_session(SessionMode::Autoregressive, 4096).unwrap();
     let mut b = ex.create_session(SessionMode::Autoregressive, 4096).unwrap();
     let mut last = vec![0f32; vocab];
-    ex.forward(&mut a, &prompt, 1, Some(&mut last), ForwardMode::Prefill).unwrap();
-    ex.forward(&mut b, &prompt[..43], 1, Some(&mut last), ForwardMode::Prefill).unwrap();
+    // Prefill passes of at most `max_batch` tokens, as the engine splits a
+    // longer prompt.
+    let pass = ex.options().max_batch as usize;
+    for chunk in prompt.chunks(pass) {
+        ex.forward(&mut a, chunk, 1, Some(&mut last), ForwardMode::Prefill).unwrap();
+    }
+    for chunk in prompt[..b_len].chunks(pass) {
+        ex.forward(&mut b, chunk, 1, Some(&mut last), ForwardMode::Prefill).unwrap();
+    }
     // Each case runs the chains alone, restores both contexts, runs them
     // together and restores again.
     for (label, na, nb, spec) in [
@@ -130,6 +153,9 @@ fn batched_forwards_match_isolated(separate: bool) {
         // staging buffer, reused by the shared projections.
         ("6+3 verify", 6, 3, true),
         ("8+5 verify", 8, 5, true),
+        // Eleven rows: the routed expert launches of 9-64 rows (Gufo #2018)
+        // and, at rank 256, the fused mixer of up to twelve (Gufo #2035).
+        ("7+4 verify", 7, 4, true),
     ] {
         let ta: Vec<i32> = (0..na as i32).map(|i| 1000 + i).collect();
         let tb: Vec<i32> = (0..nb as i32).map(|i| 2000 + i).collect();
@@ -155,7 +181,11 @@ fn batched_forwards_match_isolated(separate: bool) {
                 BatchItem { session: &mut a, tokens: &ta, speculative: spec },
                 BatchItem { session: &mut b, tokens: &tb, speculative: spec },
             ];
+            let before = ex.attention_batches();
             ex.forward_batch(&mut items).unwrap();
+            // Separate projections keep each session's own attention route.
+            let batched = ex.attention_batches() != before;
+            assert_eq!(batched, !separate, "{label}: batched attention route");
         }
         let mut batch_a = vec![0f32; na * vocab];
         let mut batch_b = vec![0f32; nb * vocab];

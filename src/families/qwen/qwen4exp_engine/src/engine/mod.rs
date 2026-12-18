@@ -15,7 +15,7 @@ use gufo_hip::{CodeObjectLoad, MappedFile, Stream};
 use gufo_qwen::vision::{Encoder, Prompt};
 use gufo_qwen4exp_kernels::Qwen4expOps;
 
-use crate::batch::{BATCH_SESSIONS, BatchItem, MtpBatchItem, MtpHeadItem};
+use crate::batch::{BATCH_SESSIONS, BatchItem, DeferredRow, MtpBatchItem, MtpHeadItem};
 use crate::borrowed::Handle;
 use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoint};
 use crate::config::Config;
@@ -234,6 +234,8 @@ pub struct Model {
     d2_specials: Option<Vec<i32>>,
     /// See [`Model::expanded_q8_0_tensors`].
     expanded_q8_0: usize,
+    /// See [`Model::dflash2_load_line`].
+    dflash2_load: Option<String>,
     /// See [`Model::batch_fallback_log`].
     batch_fallbacks: Arc<BatchFallbackLog>,
     /// Per token: bit 0 a line break in its text, bit 1 only spaces and
@@ -862,6 +864,7 @@ impl Model {
             dflash,
             d2_specials,
             expanded_q8_0,
+            dflash2_load: spec.map(|s| s.info()),
             batch_fallbacks: Arc::default(),
             token_shapes,
             think_end,
@@ -873,6 +876,63 @@ impl Model {
     /// the model's lock.
     pub fn batch_fallback_log(&self) -> Arc<BatchFallbackLog> {
         Arc::clone(&self.batch_fallbacks)
+    }
+
+    /// Keeps the n-gram table resident when its storage is slow and the host
+    /// holds it with `host_needed` bytes to spare
+    /// ([`crate::ngram::choose_ngram_placement`]) (`PlaceNgramTable`, Gufo
+    /// #1901). Returns the load line `event=ngram_table` and whether it is
+    /// a warning (slow storage without room, or a failed load). Once after
+    /// load, before any session exists.
+    pub fn place_ngram_table(&mut self, host_needed: u64) -> Option<(bool, String)> {
+        use std::fmt::Write as _;
+        let ngram = self.executor().core.ngram.clone().filter(|t| !t.resident())?;
+        let storage = ngram.describe_storage();
+        let table_bytes = ngram.encoded_bytes();
+        let available = gufo_mem::host_available_bytes();
+        let placement = crate::ngram::choose_ngram_placement(
+            &storage,
+            table_bytes,
+            available,
+            host_needed,
+            crate::ngram::SLOW_NGRAM_STORAGE_LATENCY,
+        );
+        let mut line = format!(
+            "event=ngram_table device={} medium={}",
+            storage.storage.device,
+            storage.storage.medium.name()
+        );
+        if let Some(probe) = storage.probe {
+            let _ = write!(
+                line,
+                " probe_median_us={} probe_reads={}",
+                probe.median.as_micros(),
+                probe.reads
+            );
+        }
+        let _ = write!(
+            line,
+            " table_bytes={table_bytes} host_available_bytes={available} \
+             host_needed_bytes={host_needed} reason={}",
+            placement.reason
+        );
+        if !placement.resident {
+            // On slow storage without room, say what keeps the table on disk.
+            return Some((placement.reason == "no_room", format!("{line} resident=false")));
+        }
+        let start = std::time::Instant::now();
+        Some(match ngram.load_resident() {
+            Ok(()) => {
+                (false, format!("{line} resident=true load_ms={}", start.elapsed().as_millis()))
+            }
+            Err(error) => (true, format!("{line} resident=false error=\"{error}\"")),
+        })
+    }
+
+    /// The DFlash2 drafter's metadata and the defaults that apply to it, as
+    /// the load line `gufo.dflash2` reports them (Gufo #2110).
+    pub fn dflash2_load_line(&self) -> Option<&str> {
+        self.dflash2_load.as_deref()
     }
 
     /// Trunk tensors the official GGUF keeps in F32 but this artifact stores

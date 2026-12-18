@@ -8,10 +8,11 @@ use gufo_formats::GgmlType;
 use gufo_hip::{DeviceCopy, DeviceSlice, DeviceSliceMut, DeviceTensor, Stream};
 use gufo_qwen4exp_kernels as k;
 
-use crate::device::{Block, Linear, Matrix, Mixer, Moe};
+use crate::config::Config;
+use crate::device::{Attention, Block, Linear, Matrix, Mixer, Moe};
 use crate::executor::{Core, Executor, download_logits, verification_logits};
 use crate::forward::{AttentionControl, Pass, at, at_mut};
-use crate::mtp::{MTP_CANDIDATES, MtpOutput};
+use crate::mtp::{ARGMAX_PARTS, ArgmaxCandidate, MTP_CANDIDATES, MtpOutput};
 use crate::ngram::{NgramGatherOwner, hash_ngram_rows};
 use crate::routes::{Ctx, Result, launch_error, launched};
 use crate::state::{Q8tKey, ROLLBACK_ROWS, Session};
@@ -162,16 +163,46 @@ impl Ctx<'_> {
         }
         let (m, cols) = (w.rows as usize, w.cols as usize);
         if w.format() != GgmlType::Q8_0 {
-            return k::small_gemm(
+            // A BF16 projection's 12.25-bit copy in groups of decode rows:
+            // the decode GEMV's bytes and order for every row (Gufo #2002);
+            // up to sixteen rows share one read of the copy (two tokens per
+            // wave, Gufo #2035).
+            if w.c12.is_some() {
+                let mut done = true;
+                let mut r0 = 0;
+                while r0 < rows && done {
+                    let n = (2 * DECODE_ROWS).min(rows - r0);
+                    done = self.small_gemm_c12(
+                        w,
+                        x.range(r0 as usize * cols..(r0 + n) as usize * cols),
+                        out.reborrow().range(r0 as usize * m..(r0 + n) as usize * m),
+                        n,
+                    )?;
+                    r0 += n;
+                }
+                if done {
+                    return Ok(());
+                }
+            }
+            // The whole-pass route where it takes the shape: each row as its
+            // own 1-8 row call computes it, and the small projections in
+            // fuller blocks (Gufo #2018).
+            let (x, mut out) = (x.range(0..rows as usize * cols), out.range(0..rows as usize * m));
+            let whole = k::small_gemm_whole_rows(
                 self.stream,
                 w.view(),
-                x.range(0..rows as usize * cols),
-                out.range(0..rows as usize * m),
+                x,
+                out.reborrow(),
                 rows,
                 w.rows,
                 w.cols,
             )
-            .map_err(launch_error("batched small GEMM"));
+            .map_err(launch_error("batched small GEMM"))?;
+            if whole == gufo_hip::Launch::Launched {
+                return Ok(());
+            }
+            return k::small_gemm(self.stream, w.view(), x, out, rows, w.rows, w.cols)
+                .map_err(launch_error("batched small GEMM"));
         }
         // More rows than the staging quantizes at once: project them in
         // chunks that fit. Rows are independent, so the result is unchanged.
@@ -209,9 +240,15 @@ impl Ctx<'_> {
                 "batched Q8 projection failed",
             )
         };
-        // Flash-Next's HC mixer down projection: the vector kernel takes it
-        // whole (`q4n_mmq_q8_0_dense_vec_preq`'s [320, 10240] route).
-        if w.rows == 320 && w.cols == 10240 {
+        // The HC mixer down projection: the vector kernel takes it whole
+        // (`qwen4exp_mmq_q8_0_dense_vec_preq`'s [rank, 4 x hidden] routes).
+        // Up to 32 rows take one launch: every width gives each row the
+        // scalar projection's bytes (Gufo #2018).
+        let hc_down = w.rows == self.config().hc_low_rank && w.cols == self.config().hc_dim();
+        if hc_down {
+            if rows <= 32 {
+                return project(self, 0, rows);
+            }
             let full = rows / DECODE_ROWS * DECODE_ROWS;
             project(self, 0, full)?;
             if full != rows {
@@ -594,69 +631,133 @@ impl Pass<'_> {
         let stream = self.ctx.stream;
         let used = c.num_experts_used;
         let slots = (rows * used) as usize;
-        self.ctx.dense_batch(
-            &m.router,
-            at(&self.s.mixed, 0),
-            at_mut(&mut self.s.router, 0),
-            rows,
-        )?;
-        k::router_top_k(
-            stream,
-            at(&self.s.router, 0),
-            c.num_experts + 1,
-            self.s.ids.slice_mut(0..slots),
-            at_mut(&mut self.s.weights, 0),
-            rows,
-            c.num_experts,
-            used,
-        )
-        .map_err(launch_error("router"))?;
-        self.gated_dense_batch(&m.shexp_up, &m.shexp_gate, rows)?;
-        self.ctx.dense_batch(
-            &m.shexp_down,
-            at(&self.s.shexp_up, 0),
-            at_mut(&mut self.s.shexp_out, 0),
-            rows,
-        )?;
+        let (ff, hidden) = (c.expert_ff, c.hidden_size);
         // Q4_K and Q5_K (Gufo #1697: Qwen4's Q5_K layers, Flash-Next's layer
         // 2) take the wave32 split kernels past eight rows.
-        if matches!(m.gate_exps.format(), GgmlType::Q4K | GgmlType::Q5K)
-            && m.up_exps.format() == m.gate_exps.format()
-        {
+        let vec_experts = matches!(m.gate_exps.format(), GgmlType::Q4K | GgmlType::Q5K)
+            && m.up_exps.format() == m.gate_exps.format();
+        // The router, its selection and the routed kernels' groupings in one
+        // launch when the experts take the vector route below (Gufo #2018,
+        // `RouterBatch`).
+        let (groups_len, order_len) = (k::route_groups_words(slots), k::route_order_words(slots));
+        let routed = vec_experts
+            && rows <= k::ROUTE_ROWS
+            && m.router.rows == c.num_experts + 1
+            && matches!(m.router.format(), GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+            && k::router_batch(
+                stream,
+                m.router.view(),
+                at(&self.s.mixed, 0).range(0..(rows * m.router.cols) as usize),
+                at_mut(&mut self.s.router, 0).range(0..(rows * m.router.rows) as usize),
+                self.s.ids.slice_mut(0..slots),
+                at_mut(&mut self.s.weights, 0),
+                rows,
+                m.router.rows,
+                m.router.cols,
+                c.num_experts,
+                used,
+                self.s.router_batch_state.as_mut_slice(),
+                k::ROUTER_BATCH_STATE_WORDS,
+                self.s.route_groups.slice_mut(0..groups_len),
+                self.s.route_order.slice_mut(0..order_len),
+            )
+            .map_err(launch_error("batched router"))?
+                == gufo_hip::Launch::Launched;
+        if !routed {
+            self.ctx.dense_batch(
+                &m.router,
+                at(&self.s.mixed, 0),
+                at_mut(&mut self.s.router, 0),
+                rows,
+            )?;
+            k::router_top_k(
+                stream,
+                at(&self.s.router, 0),
+                c.num_experts + 1,
+                self.s.ids.slice_mut(0..slots),
+                at_mut(&mut self.s.weights, 0),
+                rows,
+                c.num_experts,
+                used,
+            )
+            .map_err(launch_error("router"))?;
+        }
+        // The Q8_0 shared expert runs on the side stream beside the routed
+        // experts, as in wide and prefill passes; batched passes are never
+        // captured. It reads `mixed` and writes only its own scratch and
+        // `x_q8t`, which the routed vector kernels below then do not read.
+        // The epilogue waits for it (Gufo #2018).
+        let overlap = [&m.shexp_gate, &m.shexp_up, &m.shexp_down]
+            .iter()
+            .all(|w| w.format() == GgmlType::Q8_0);
+        let mixed_key = Q8tKey::q8_1(at(&self.s.mixed, 0).address(), rows, hidden as usize);
+        // The Q8_1 rows of `mixed`, written before the fork (the mixer's
+        // epilogue), feed the shared expert beside the routed gate/up; the
+        // shared down projection then quantizes into its own buffer instead
+        // of over them.
+        let share_q8 = overlap
+            && vec_experts
+            && self.ctx.stage.q8t_src == Some(mixed_key)
+            && m.shexp_up.cols == hidden
+            && m.shexp_gate.cols == hidden
+            && rows <= k::ROUTE_ROWS
+            && k::q8_1_bytes(rows.div_ceil(DECODE_ROWS) as usize * 8, m.shexp_down.cols as usize)
+                <= self.ctx.stage.moe_side_q8.len();
+        let fork = if overlap {
+            let side = self.ctx.side;
+            let fork = stream
+                .fork(&side.stream, &side.start, &side.done)
+                .map_err(|e| format!("side stream fork: {e}"))?;
+            let stage = &self.ctx.stage;
+            let (lent, own) = if share_q8 {
+                (Some(stage.x_q8t.allocation()), stage.moe_side_q8.allocation())
+            } else {
+                (None, stage.x_q8t.allocation())
+            };
+            fork.lend(self.s.mixed.allocation())
+                .and_then(|()| lent.map_or(Ok(()), |x_q8t| fork.lend(x_q8t)))
+                .and_then(|()| {
+                    [
+                        self.s.shexp_up.allocation(),
+                        self.s.shexp_gate.allocation(),
+                        self.s.shexp_half.allocation(),
+                        self.s.shexp_out.allocation(),
+                        own,
+                    ]
+                    .into_iter()
+                    .try_for_each(|memory| fork.hand_over(memory))
+                })
+                .map_err(|e| format!("side stream fork: {e}"))?;
+            self.ctx.stream = &side.stream;
+            Some(fork)
+        } else {
+            None
+        };
+        let shared = self.shared_expert_batch(m, rows, share_q8, mixed_key);
+        self.ctx.stream = stream;
+        shared?;
+        if vec_experts {
             // Expert weights shared across requests, with the scalar Q8
             // activations and reduction of each; the Q8_1 rows of `mixed`
-            // its mixer or the shared expert left serve when still staged.
-            let (ff, hidden) = (c.expert_ff, c.hidden_size);
+            // its mixer left serve when still staged and not the side's.
             let scratch_bytes = self.ctx.stage.mmq.len();
             let mixed = at(&self.s.mixed, 0).range(0..rows as usize * hidden as usize);
-            let staged = self.ctx.stage.q8t_src
-                == Some(Q8tKey::q8_1(mixed.address(), rows, hidden as usize));
-            let gate_e = self.s.phase.slice_mut(self.s.gate_e.at(0)).range(0..slots * ff as usize);
+            let staged = (fork.is_none() || share_q8) && self.ctx.stage.q8t_src == Some(mixed_key);
+            let x_q8 = self.ctx.stage.x_q8t.slice(0..k::q8_1_bytes(rows as usize, hidden as usize));
+            let mut gate_e =
+                self.s.phase.slice_mut(self.s.gate_e.at(0)).range(0..slots * ff as usize);
             let ids = self.s.ids.slice(0..slots);
-            let result = if staged {
-                k::mmq_q8_moe_gated_vec(
-                    stream,
-                    m.gate_exps.view(),
-                    m.up_exps.view(),
-                    self.ctx.stage.x_q8t.slice(0..k::q8_1_bytes(rows as usize, hidden as usize)),
-                    ids,
-                    gate_e,
-                    ff,
-                    hidden,
-                    rows,
-                    c.num_experts,
-                    used,
-                    self.ctx.stage.mmq.as_mut_slice(),
-                    scratch_bytes,
-                )
-            } else {
-                k::mmq_moe_gated_vec(
+            let mut gated = gufo_hip::Launch::Unsupported;
+            if routed {
+                gated = k::mmq_moe_gated_vec_routed(
                     stream,
                     m.gate_exps.view(),
                     m.up_exps.view(),
                     mixed,
+                    staged.then_some(x_q8),
                     ids,
-                    gate_e,
+                    self.s.route_groups.slice_mut(0..groups_len),
+                    gate_e.reborrow(),
                     ff,
                     hidden,
                     rows,
@@ -665,27 +766,90 @@ impl Pass<'_> {
                     self.ctx.stage.mmq.as_mut_slice(),
                     scratch_bytes,
                 )
-            };
-            launched(result, "batched routed vector projection failed")?;
+                .map_err(launch_error("batched routed vector projection"))?;
+            }
+            if gated != gufo_hip::Launch::Launched {
+                let result = if staged {
+                    k::mmq_q8_moe_gated_vec(
+                        stream,
+                        m.gate_exps.view(),
+                        m.up_exps.view(),
+                        x_q8,
+                        ids,
+                        gate_e,
+                        ff,
+                        hidden,
+                        rows,
+                        c.num_experts,
+                        used,
+                        self.ctx.stage.mmq.as_mut_slice(),
+                        scratch_bytes,
+                    )
+                } else {
+                    k::mmq_moe_gated_vec(
+                        stream,
+                        m.gate_exps.view(),
+                        m.up_exps.view(),
+                        mixed,
+                        ids,
+                        gate_e,
+                        ff,
+                        hidden,
+                        rows,
+                        c.num_experts,
+                        used,
+                        self.ctx.stage.mmq.as_mut_slice(),
+                        scratch_bytes,
+                    )
+                };
+                launched(result, "batched routed vector projection failed")?;
+            }
             let ([gate_e], [down_e]) =
                 self.s.phase.views([self.s.gate_e.at(0)], [self.s.down_e.at(0)]);
-            launched(
-                k::mmq_moe_vec(
+            let (gate_e, mut down_e) =
+                (gate_e.range(0..slots * ff as usize), down_e.range(0..slots * hidden as usize));
+            let mut down = gufo_hip::Launch::Unsupported;
+            if routed {
+                down = k::mmq_moe_down_vec_routed(
                     stream,
                     m.down_exps.view(),
-                    gate_e.range(0..slots * ff as usize),
+                    gate_e,
                     self.s.ids.slice(0..slots),
-                    down_e.range(0..slots * hidden as usize),
+                    self.s.route_order.slice_mut(0..order_len),
+                    down_e.reborrow(),
                     hidden,
                     ff,
                     slots as u32,
                     c.num_experts,
-                    1,
                     self.ctx.stage.mmq.as_mut_slice(),
                     scratch_bytes,
-                ),
-                "batched routed vector projection failed",
-            )?;
+                )
+                .map_err(launch_error("batched routed down projection"))?;
+            }
+            if down != gufo_hip::Launch::Launched {
+                launched(
+                    k::mmq_moe_vec(
+                        stream,
+                        m.down_exps.view(),
+                        gate_e,
+                        self.s.ids.slice(0..slots),
+                        down_e,
+                        hidden,
+                        ff,
+                        slots as u32,
+                        c.num_experts,
+                        1,
+                        self.ctx.stage.mmq.as_mut_slice(),
+                        scratch_bytes,
+                    ),
+                    "batched routed vector projection failed",
+                )?;
+            }
+            // LoRA seam (Gufo #1681, #1964): the request LoRA's routed-down
+            // term goes here, over `gate_e` into `down_e` by `ids`.
+            if let Some(fork) = fork {
+                fork.join().map_err(|e| format!("side stream join: {e}"))?;
+            }
             return k::moe_epilogue(
                 stream,
                 self.s.phase.slice(self.s.down_e.at(0)),
@@ -700,6 +864,28 @@ impl Pass<'_> {
             )
             .map_err(launch_error("MoE epilogue"));
         }
+        if let Some(fork) = fork {
+            fork.join().map_err(|e| format!("side stream join: {e}"))?;
+        }
+        // Q8_0 gate/up rows take one grouped launch for each two chunks: an
+        // expert several of the sixteen rows route to is read once, and each
+        // slot keeps its dot and reduction. Down and the epilogue stay per
+        // chunk (Gufo #2035).
+        let (gate, up, down) = (&m.gate_exps, &m.up_exps, &m.down_exps);
+        let q8_pairs = gate.format() == GgmlType::Q8_0
+            && up.format() == GgmlType::Q8_0
+            && gate.rows == ff
+            && up.rows == gate.rows
+            && up.cols == gate.cols
+            && up.experts == gate.experts
+            && used <= 32;
+        // Their down rows too (one run grouping over both chunks' slots).
+        // LoRA seam (Gufo #1681, #1964): a request LoRA's routed-down term
+        // adapts them per chunk, which keeps this off.
+        let q8_down = q8_pairs && down.cols == gate.rows;
+        let scratch_bytes = self.ctx.stage.mmq.len();
+        let w = self.w;
+        let mut ready_next = false;
         let mut r = 0;
         while r < rows {
             self.row = r as usize;
@@ -707,7 +893,66 @@ impl Pass<'_> {
             self.ctx.stage.half_src = None;
             self.ctx.route.xn_half = false;
             self.ctx.route.moe_pending = false;
+            let mut ready = std::mem::take(&mut ready_next);
+            if q8_pairs && !ready && rows - r > DECODE_ROWS {
+                let n = (2 * DECODE_ROWS).min(rows - r) as usize;
+                let (ids_at, slots) = (r as usize * w.used, n * w.used);
+                let ([], [gate_e]) =
+                    self.s.phase.views([], [self.s.gate_e.at(ids_at * w.expert_ff)]);
+                let paired = k::mmq_moe_gated_vec(
+                    stream,
+                    gate.view(),
+                    up.view(),
+                    at(&self.s.mixed, r as usize * w.hidden).range(0..n * w.hidden),
+                    self.s.ids.slice(ids_at..ids_at + slots),
+                    gate_e.range(0..slots * w.expert_ff),
+                    ff,
+                    hidden,
+                    n as u32,
+                    gate.experts,
+                    used,
+                    self.ctx.stage.mmq.as_mut_slice(),
+                    scratch_bytes,
+                );
+                let paired = launched(paired, "batched Q8_0 gated expert projection failed");
+                let paired = paired.and_then(|()| {
+                    if !q8_down {
+                        return Ok(());
+                    }
+                    let ([gate_e], [down_e]) = self.s.phase.views(
+                        [self.s.gate_e.at(ids_at * w.expert_ff)],
+                        [self.s.down_e.at(ids_at * w.hidden)],
+                    );
+                    launched(
+                        k::mmq_moe_vec(
+                            stream,
+                            down.view(),
+                            gate_e.range(0..slots * w.expert_ff),
+                            self.s.ids.slice(ids_at..ids_at + slots),
+                            down_e.range(0..slots * w.hidden),
+                            hidden,
+                            ff,
+                            slots as u32,
+                            down.experts,
+                            1,
+                            self.ctx.stage.mmq.as_mut_slice(),
+                            scratch_bytes,
+                        ),
+                        "batched routed down projection failed",
+                    )
+                });
+                if let Err(e) = paired {
+                    self.row = 0;
+                    return Err(e);
+                }
+                ready = true;
+                ready_next = true;
+            }
+            self.ctx.route.gated_ready = ready;
+            self.ctx.route.down_ready = ready && q8_down;
             let result = self.moe_experts(m, DECODE_ROWS.min(rows - r), None, None);
+            self.ctx.route.gated_ready = false;
+            self.ctx.route.down_ready = false;
             self.row = 0;
             result?;
             r += DECODE_ROWS;
@@ -718,19 +963,445 @@ impl Pass<'_> {
         self.ctx.route.moe_pending = false;
         Ok(())
     }
+
+    /// The shared expert of a batch's MoE on `ctx.stream`. With `share_q8`
+    /// its gate/up reads the staged Q8_1 rows of `mixed` (`mixed_key`) and
+    /// its down projection quantizes into `moe_side_q8`, leaving them for
+    /// the routed experts.
+    fn shared_expert_batch(
+        &mut self,
+        m: &Moe,
+        rows: u32,
+        share_q8: bool,
+        mixed_key: Q8tKey,
+    ) -> Result<()> {
+        self.gated_dense_batch(&m.shexp_up, &m.shexp_gate, rows)?;
+        let stage = &mut self.ctx.stage;
+        if share_q8 {
+            std::mem::swap(&mut stage.x_q8t, &mut stage.moe_side_q8);
+            stage.q8t_src = None;
+        }
+        let down = self.ctx.dense_batch(
+            &m.shexp_down,
+            at(&self.s.shexp_up, 0),
+            at_mut(&mut self.s.shexp_out, 0),
+            rows,
+        );
+        if share_q8 {
+            // The rows of `mixed` in the shared buffer are untouched.
+            let stage = &mut self.ctx.stage;
+            std::mem::swap(&mut stage.x_q8t, &mut stage.moe_side_q8);
+            stage.q8t_src = Some(mixed_key);
+        }
+        // LoRA seam (Gufo #2018): the request LoRA's shared-down term runs
+        // here, on the shared expert's stream; it reads and writes only the
+        // shared expert's rows.
+        down
+    }
+}
+
+impl Pass<'_> {
+    /// A decode batch's PLE projections, norms and gate over all `rows` at
+    /// once (`PleProjectRows`, Gufo #2018, #2035); each session's [`Pass::ple`]
+    /// with `projected` then runs its own convolution. Only where each
+    /// session's projection takes SmallGemm's whole-pass route or the 12.25-bit
+    /// copy in groups of decode rows, whose per-row arithmetic is the same at
+    /// any width; false, launching nothing, otherwise. The n-gram rows are in
+    /// device memory already (the C++ copies them out of host-coherent
+    /// memory first: the same floats).
+    fn ple_project_rows(&mut self, p: &crate::device::Ple, rows: u32) -> Result<bool> {
+        let dim = self.ctx.config().ple_embedding_dim();
+        // A session's `dense_q` takes `small_gemm` for these at 1-8 rows
+        // outside prefill; a Q8_0 projection keeps the per-session route.
+        let small = |m: &Matrix| {
+            matches!(m.format(), GgmlType::F32 | GgmlType::Bf16 | GgmlType::F16)
+                && m.experts == 1
+                && m.cols == dim
+                && m.cols.is_multiple_of(512)
+        };
+        if self.ctx.route.prefill || rows > k::ROUTE_ROWS || !small(&p.key) || !small(&p.value) {
+            return Ok(false);
+        }
+        let emb = at(&self.s.ple_emb, 0).range(0..rows as usize * dim as usize);
+        let key = self.s.hc_gate.at(0);
+        if !project_rows(&mut self.ctx, &p.key, emb, self.s.phase.slice_mut(key), rows)? {
+            return Ok(false);
+        }
+        if !project_rows(&mut self.ctx, &p.value, emb, at_mut(&mut self.s.block_out, 0), rows)? {
+            return Ok(false);
+        }
+        self.ple_gate_rows(p, rows)?;
+        Ok(true)
+    }
+}
+
+/// `rows` rows of `x` through `w` as each row's own 1-8 row `small_gemm`
+/// computes it: the 12.25-bit copy in groups of decode rows (a session's own
+/// decode projects them so), else the whole-pass route. False, launching
+/// nothing, where neither takes the shape.
+fn project_rows(
+    ctx: &mut Ctx<'_>,
+    w: &Matrix,
+    x: DeviceSlice<'_, f32>,
+    mut out: DeviceSliceMut<'_, f32>,
+    rows: u32,
+) -> Result<bool> {
+    let (m, cols) = (w.rows as usize, w.cols as usize);
+    if w.c12.is_some() {
+        let mut done = true;
+        let mut r0 = 0;
+        while r0 < rows && done {
+            let n = DECODE_ROWS.min(rows - r0);
+            done = ctx.small_gemm_c12(
+                w,
+                x.range(r0 as usize * cols..(r0 + n) as usize * cols),
+                out.reborrow().range(r0 as usize * m..(r0 + n) as usize * m),
+                n,
+            )?;
+            r0 += n;
+        }
+        if done {
+            return Ok(true);
+        }
+    }
+    let launch = k::small_gemm_whole_rows(
+        ctx.stream,
+        w.view(),
+        x.range(0..rows as usize * cols),
+        out.range(0..rows as usize * m),
+        rows,
+        w.rows,
+        w.cols,
+    )
+    .map_err(launch_error("batched PLE projection"))?;
+    Ok(launch == gufo_hip::Launch::Launched)
+}
+
+/// A logit row whose download waits for [`Executor::flush_deferred_rows`]
+/// (`StagingRow`), which hands it over under this name.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeferredRow(usize);
+
+/// One-row logit downloads in flight between
+/// [`Executor::begin_deferred_rows`] and [`Executor::flush_deferred_rows`]
+/// (`deferred_rows_`): each in a pinned row of its own, so none waits for
+/// another; the rows are allocated as a batch first needs them, one per
+/// session at most.
+#[derive(Default)]
+pub(crate) struct DeferredRows {
+    active: bool,
+    /// Rows `rows[..staged]` hold this window's downloads.
+    staged: usize,
+    rows: Vec<gufo_hip::PinnedBuffer<f32>>,
+}
+
+impl DeferredRows {
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+
+    /// Enqueues the download of `row` into the next free pinned row; `None`
+    /// outside the window or with every row taken.
+    pub(crate) fn stage(
+        &mut self,
+        stream: &Stream,
+        row: DeviceSlice<'_, f32>,
+    ) -> std::result::Result<Option<DeferredRow>, String> {
+        if !self.active || self.staged == BATCH_SESSIONS {
+            return Ok(None);
+        }
+        let error = |e: gufo_hip::HipError| format!("deferred logit row: {e}");
+        if self.rows.len() == self.staged {
+            self.rows.push(gufo_hip::PinnedBuffer::zeroed(row.len()).map_err(error)?);
+        }
+        stream.download_async_front(row, &mut self.rows[self.staged]).map_err(error)?;
+        self.staged += 1;
+        Ok(Some(DeferredRow(self.staged - 1)))
+    }
 }
 
 /// Bytes of one layer's batched GatedDeltaNet descriptors (eight of them).
 const GDN_SLOT_BYTES: usize = 8 * 232;
+
+/// A decode batch's GatedDeltaNet descriptors, one slot per layer in
+/// host-mapped page-locked memory (`batch_gdn_host_`), and the fused
+/// launch's counters, one zeroed block per request
+/// (`gdn_batch_fused_state_`, Gufo #2035).
+pub(crate) struct GdnBatchBuffers {
+    slots: gufo_hip::DeviceBuffer<u8>,
+    fused_state: gufo_hip::DeviceBuffer<u32>,
+}
+
+/// A decode batch's attention tables, one slot per layer in host-mapped
+/// page-locked memory, and its rows' split partials, selection lists and
+/// counts (`AllocateBatchAttention`).
+pub(crate) struct AttentionBatchBuffers {
+    tables: gufo_hip::DeviceBuffer<u8>,
+    partials: gufo_hip::DeviceBuffer<f32>,
+    lists: gufo_hip::DeviceBuffer<u32>,
+    counts: gufo_hip::DeviceBuffer<u32>,
+}
+
+/// How a decode batch runs its attention layers together
+/// (`ForwardBatchImpl`'s `batch_attention`): the sessions' common context
+/// size, ring capacity and side of the token budget, and the indexer blocks
+/// each pools.
+struct AttentionBatchPlan {
+    context: u32,
+    capacity: u32,
+    sparse: bool,
+    pools: [u32; BATCH_SESSIONS],
+    pool_grid: u32,
+}
+
+/// Whether a layer's weights and the geometry take the batched attention
+/// launches (`BatchAttentionLayer`): the stacked projection with 256-wide
+/// heads in groups of four per KV head, four indexer heads of 128 at ratio
+/// 4 and unquantized indexer projections the whole-row GEMM takes.
+fn batch_attention_layer(a: &Attention, c: &Config) -> bool {
+    let whole = |m: &Matrix| {
+        matches!(m.format(), GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16)
+            && m.cols == c.hidden_size
+            && m.cols.is_multiple_of(512)
+    };
+    let (heads, kv, d) = (c.num_heads, c.num_kv_heads, c.head_dim);
+    a.qkv.as_ref().is_some_and(|qkv| qkv.rows >= 2 * (heads + kv) * d)
+        && d == 256
+        && c.rotary_dim != 0
+        && c.rotary_dim <= d
+        && c.rotary_dim.is_multiple_of(2)
+        && kv != 0
+        && heads.is_multiple_of(kv)
+        && (heads / kv).is_multiple_of(4)
+        && c.compress_ratio == 4
+        && c.indexer_heads == 4
+        && c.indexer_head_dim == 128
+        && whole(&a.indexer_k)
+        && whole(&a.indexer_q)
+        && a.indexer_k.rows == c.indexer_head_dim
+        && a.indexer_q.rows == c.indexer_heads * c.indexer_head_dim
+}
 
 impl Core {
     fn ensure_batch_gdn(&mut self, stream: &Stream) -> Result<()> {
         if self.batch_gdn.is_none() {
             let bytes = self.model.config.num_layers as usize * GDN_SLOT_BYTES;
             let host = gufo_hip::HostMemory::pinned(bytes, true)?;
-            self.batch_gdn = Some(host.into_device(stream).map_err(|(_, e)| e)?);
+            self.batch_gdn = Some(GdnBatchBuffers {
+                slots: host.into_device(stream).map_err(|(_, e)| e)?,
+                fused_state: crate::state::alloc::<u32>(
+                    stream,
+                    BATCH_SESSIONS * k::GDN_FUSED_STATE_WORDS,
+                )?,
+            });
         }
         Ok(())
+    }
+
+    fn ensure_attention_batch(&mut self, stream: &Stream) -> Result<()> {
+        if self.attn_batch.is_some() {
+            return Ok(());
+        }
+        let c = &self.model.config;
+        let bytes = c.num_layers as usize * k::ATTENTION_BATCH_TABLE_BYTES;
+        let host = gufo_hip::HostMemory::pinned(bytes, true)?;
+        let tables = host.into_device(stream).map_err(|(_, e)| e)?;
+        let rows = k::ATTENTION_BATCH_ROWS as usize;
+        let partials = rows
+            * c.num_heads as usize
+            * crate::state::ATTN_SPLITS as usize
+            * (c.head_dim as usize + 2);
+        let budget = (c.indexer_top_k / c.compress_ratio) as usize;
+        self.attn_batch = Some(AttentionBatchBuffers {
+            tables,
+            partials: stream.alloc_persistent::<f32>(partials)?,
+            lists: stream.alloc_persistent::<u32>(rows * budget)?,
+            counts: stream.alloc_persistent::<u32>(rows)?,
+        });
+        Ok(())
+    }
+
+    /// Plans a decode batch's attention as one launch per kernel when every
+    /// session takes the per-session decode route's batched form: all past
+    /// the token budget or all before it, unscaled rotary without image
+    /// positions, one context size and ring capacity (Gufo #2018, #2035).
+    fn plan_attention_batch(
+        &mut self,
+        stream: &Stream,
+        items: &[BatchItem<'_>],
+        b: &BatchBody,
+    ) -> Result<Option<AttentionBatchPlan>> {
+        let c = &self.model.config;
+        let first = &items[0].session;
+        let (context, capacity, sparse) = (first.max_context, first.index_capacity, b.sparse[0]);
+        if items.len() < 2 || c.compress_ratio == 0 || b.rows > k::ATTENTION_BATCH_ROWS {
+            return Ok(None);
+        }
+        let max_blocks = context.div_ceil(c.compress_ratio).div_ceil(32) * 32;
+        if b.rows as usize * max_blocks as usize + k::SELECT_SCORE_EXTRA_FLOATS
+            > self.s.scores.len()
+        {
+            return Ok(None);
+        }
+        let mut plan = AttentionBatchPlan {
+            context,
+            capacity,
+            sparse,
+            pools: [0; BATCH_SESSIONS],
+            pool_grid: 0,
+        };
+        for (i, item) in items.iter().enumerate() {
+            let s = &item.session;
+            let yarn = if self.dynamic_yarn { s.yarn_rope.enabled } else { self.yarn.enabled };
+            // A text session's image table (no images) rotates by the
+            // physical position, as none does.
+            let plain = s.vision.rope().is_none() || s.vision.layout().images.is_empty();
+            if b.sparse[i] != sparse
+                || s.max_context != context
+                || s.index_capacity != capacity
+                || yarn != 0
+                || !plain
+            {
+                return Ok(None);
+            }
+            if sparse && b.complete[i] > s.blocks {
+                plan.pools[i] = b.complete[i] - s.blocks;
+            }
+            plan.pool_grid = plan.pool_grid.max(plan.pools[i]);
+        }
+        self.ensure_attention_batch(stream)?;
+        Ok(Some(plan))
+    }
+
+    /// One attention layer of every session of a decode batch in one launch
+    /// per kernel (`BatchAttention`). False, launching nothing, when the
+    /// launcher declines.
+    fn attention_batch(
+        &mut self,
+        stream: &Stream,
+        items: &mut [BatchItem<'_>],
+        b: &BatchBody,
+        a: &Attention,
+        il: usize,
+        plan: &AttentionBatchPlan,
+    ) -> Result<bool> {
+        let c = self.model.config.clone();
+        let w = self.widths;
+        let rows = b.rows;
+        let qkv = a.qkv.as_ref().ok_or("batched attention without its stacked projection")?;
+        let count = items.len();
+        let (mut k_cache, mut v_cache, mut ring, mut blocks) = (
+            Vec::with_capacity(count),
+            Vec::with_capacity(count),
+            Vec::with_capacity(count),
+            Vec::with_capacity(count),
+        );
+        let (mut start_pos, mut start_bound, mut first_block, mut first_bound) = (
+            Vec::with_capacity(count),
+            Vec::with_capacity(count),
+            Vec::with_capacity(count),
+            Vec::with_capacity(count),
+        );
+        let mut n_tokens = Vec::with_capacity(count);
+        for item in items.iter_mut() {
+            let n = item.tokens.len() as u32;
+            let Session { attention, control, .. } = &mut *item.session;
+            let cache = attention[il].as_mut().ok_or("attention layer without caches")?;
+            k_cache.push(cache.k_cache.as_mut_slice());
+            v_cache.push(cache.v_cache.as_mut_slice());
+            ring.push(cache.index_k.as_mut_slice());
+            blocks.push(cache.block_k.as_mut_slice());
+            let position = control.position(n).ok_or("position not uploaded")?.view();
+            start_pos.push(position.values());
+            start_bound.push(position.bound());
+            let first = control.blocks().view();
+            first_block.push(first.values());
+            first_bound.push(first.bound());
+            n_tokens.push(n);
+        }
+        let ratio = c.compress_ratio;
+        let max_blocks = plan.context.div_ceil(ratio).div_ceil(32) * 32;
+        let budget = c.indexer_top_k / ratio;
+        let (heads, d, iheads, idim) =
+            (c.num_heads as usize, c.head_dim as usize, c.indexer_heads, c.indexer_head_dim);
+        let n = rows as usize;
+        let buffers = self.attn_batch.as_mut().ok_or("batched attention buffers missing")?;
+        let table_bytes = k::ATTENTION_BATCH_TABLE_BYTES;
+        let ([qg], [q, gate, ik, iq, mask, ctx]) = self.s.phase.views(
+            [self.s.qg.at(0)],
+            [
+                self.s.q.at(0),
+                self.s.attn_gate.at(0),
+                self.s.ik.at(0),
+                self.s.iq.at(0),
+                self.s.mask.at(0),
+                self.s.ctx.at(0),
+            ],
+        );
+        let qg_len = (n - 1) * qkv.rows as usize + 2 * (heads + c.num_kv_heads as usize) * d;
+        let mask = mask
+            .range(0..n * w.mask)
+            .cast::<u32>()
+            .ok_or("misaligned mask view")?
+            .range(0..n * self.mask_words as usize);
+        let launch = k::attention_batch(
+            stream,
+            buffers.tables.slice_mut(il * table_bytes..(il + 1) * table_bytes),
+            &mut k_cache,
+            &mut v_cache,
+            &mut ring,
+            &mut blocks,
+            &start_pos,
+            &start_bound,
+            &first_block,
+            &first_bound,
+            &n_tokens,
+            &plan.pools[..count],
+            count as u32,
+            qg.range(0..qg_len),
+            qkv.rows,
+            a.q_norm.view(),
+            a.k_norm.view(),
+            q.range(0..n * heads * d),
+            gate.range(0..n * heads * d),
+            at(&self.s.mixed, 0).range(0..n * w.hidden),
+            a.indexer_k.view(),
+            a.indexer_q.view(),
+            ik.range(0..n * idim as usize),
+            iq.range(0..n * (iheads * idim) as usize),
+            a.indexer_q_norm.view(),
+            a.indexer_k_norm.view(),
+            mask,
+            self.s.scores.as_mut_slice(),
+            ctx.range(0..n * heads * d),
+            buffers.partials.as_mut_slice(),
+            buffers.lists.slice_mut(0..n * budget as usize),
+            buffers.counts.slice_mut(0..n),
+            rows,
+            c.num_heads,
+            c.num_kv_heads,
+            c.head_dim,
+            c.rotary_dim,
+            c.rope_theta,
+            c.rms_eps,
+            c.hidden_size,
+            ratio,
+            iheads,
+            idim,
+            plan.capacity,
+            plan.pool_grid,
+            max_blocks,
+            budget,
+            c.indexer_top_k,
+            self.mask_words,
+            plan.sparse,
+            plan.context,
+        )
+        .map_err(launch_error("batched attention"))?;
+        let launched = launch == gufo_hip::Launch::Launched;
+        self.attention_batches += u64::from(launched);
+        Ok(launched)
     }
 
     fn ensure_batch_logits(&mut self, stream: &Stream) -> Result<()> {
@@ -968,6 +1639,101 @@ impl Executor {
                 .map_err(|e| format!("batched forward: {e}"))?;
         }
         Ok(())
+    }
+
+    /// [`Executor::select_batch_logits`] of the one row at `offset`: between
+    /// [`Executor::begin_deferred_rows`] and [`Executor::flush_deferred_rows`]
+    /// its download waits for the flush (`SelectBatchLogits` while
+    /// deferring, Gufo #2018); otherwise, or with every deferred row taken,
+    /// it comes down into `logits` now and this returns `None`.
+    pub fn select_batch_row(
+        &mut self,
+        offset: u32,
+        logits: &mut [f32],
+    ) -> std::result::Result<Option<DeferredRow>, String> {
+        self.select_batch_logits(offset, 1, None)?;
+        let vocab = self.config().vocab_size;
+        let Core { s, selected, batch_logits, deferred, .. } = &mut self.core;
+        let row = verification_logits(*selected, batch_logits, &s.logits, vocab, vocab as usize);
+        if let Some(row) = deferred.stage(&self.stream, row)? {
+            return Ok(Some(row));
+        }
+        self.select_batch_logits(offset, 1, Some(logits))?;
+        Ok(None)
+    }
+
+    /// From here until [`Executor::flush_deferred_rows`], one-row downloads
+    /// of [`Executor::select_batch_row`] and [`Executor::rollback_deferred`]
+    /// stay in flight instead of synchronising the stream each
+    /// (`BeginDeferredRows`). Their pinned rows are their own, so a
+    /// download of several rows meanwhile overwrites none of them (Gufo
+    /// #2029 waits for them there instead).
+    pub fn begin_deferred_rows(&mut self) {
+        self.core.deferred.active = true;
+        self.core.deferred.staged = 0;
+    }
+
+    /// Ends the deferral: waits for the deferred rows and hands each to
+    /// `deliver` (`FlushDeferredRows`).
+    pub fn flush_deferred_rows(
+        &mut self,
+        mut deliver: impl FnMut(DeferredRow, &[f32]),
+    ) -> std::result::Result<(), String> {
+        let deferred = &mut self.core.deferred;
+        deferred.active = false;
+        let staged = std::mem::take(&mut deferred.staged);
+        for (i, row) in deferred.rows[..staged].iter().enumerate() {
+            let values = row.host().map_err(|e| format!("deferred logit rows: {e}"))?;
+            deliver(DeferredRow(i), values);
+        }
+        Ok(())
+    }
+
+    /// The greedy token and its logit of the first `predictions.len()` rows
+    /// of the last batch in one launch each and one download
+    /// (`BatchGreedyPredictions`): [`Executor::greedy_mtp_predictions`]'
+    /// unpenalized route over every row at once. A row's argmax (the lowest
+    /// index among equal finite maxima) and its gathered logit do not
+    /// depend on the other rows.
+    pub fn batch_greedy_predictions(
+        &mut self,
+        predictions: &mut [ArgmaxCandidate],
+    ) -> std::result::Result<(), String> {
+        let rows = predictions.len();
+        if rows == 0 || rows > self.core.batch_rows as usize || rows > ARGMAX_PARTS {
+            return Err("invalid batched greedy verification request".into());
+        }
+        let vocab = self.config().vocab_size as usize;
+        let core = &mut self.core;
+        let logits = core.batch_logits.as_ref().ok_or("batched logits missing")?;
+        let workspace = k::mtp_candidate_workspace(vocab as u32) as usize;
+        let scratch = core
+            .s
+            .mtp_scratch_ids
+            .slice_mut(0..workspace)
+            .cast::<f32>()
+            .ok_or("misaligned argmax scratch")?;
+        gufo_qwen_kernels::batched_argmax(
+            &self.stream,
+            logits.slice(0..rows * vocab),
+            core.s.mtp_ids.slice_mut(0..rows),
+            rows,
+            vocab,
+            scratch,
+            workspace,
+        )
+        .map_err(|e| format!("batched greedy predictions: {e}"))?;
+        k::gather_argmax_candidates(
+            &self.stream,
+            logits.slice(0..rows * vocab),
+            core.s.mtp_ids.slice(0..rows),
+            core.s.mtp_argmax.slice_mut(0..rows * 8),
+            rows as u32,
+            vocab as u32,
+        )
+        .map_err(|e| format!("batched greedy predictions: {e}"))?;
+        self.download_argmax(predictions)
+            .map_err(|e| format!("batched greedy predictions download: {e}"))
     }
 
     /// Short predictor chains of independent sessions with shared
@@ -1227,12 +1993,27 @@ impl Executor {
                     if subset_rows != 0 {
                         let draft = draft.ok_or("no small draft head")?;
                         let staged = capacity - subset_rows * prefix;
-                        pass.ctx.dense_batch(
-                            &draft.prefix,
-                            at(&pass.s.mixed, 0),
-                            logits.slice_mut(staged..staged + subset_rows * prefix),
-                            subset_rows as u32,
-                        )?;
+                        let out = staged..staged + subset_rows * prefix;
+                        // Rows that only want a greedy token read the prefix
+                        // through its two-bit sketch, as one-session drafts
+                        // do (Gufo #2088).
+                        let greedy = (0..n).filter(|&i| in_subset(i)).all(|i| {
+                            items[i].output.candidates.is_none() && items[i].output.token.is_some()
+                        });
+                        let sketched = greedy
+                            && pass.draft_sketch_rows(
+                                draft,
+                                subset_rows as u32,
+                                logits.slice_mut(out.clone()),
+                            )?;
+                        if !sketched {
+                            pass.ctx.dense_batch(
+                                &draft.prefix,
+                                at(&pass.s.mixed, 0),
+                                logits.slice_mut(out),
+                                subset_rows as u32,
+                            )?;
+                        }
                         // Out of the tail into rows of the small head's width.
                         let (tail, rows) =
                             (staged..staged + subset_rows * prefix, 0..subset_rows * small);
@@ -1411,6 +2192,9 @@ impl Core {
         let model = std::sync::Arc::clone(&self.model);
         let rows = b.rows;
         self.reset_route();
+        // Mixers of up to FUSED_MIXER_ROWS rows take the fused launch
+        // (`BatchMixerRows`); the forward's `reset_route` clears it.
+        self.route.batch_mixer_rows = true;
         let batch_gdn = items.len() > 1 && c.ssm_head_dim == 128 && c.ssm_conv_kernel == 4;
         if batch_gdn {
             self.ensure_batch_gdn(stream)?;
@@ -1449,6 +2233,7 @@ impl Core {
                 .map_err(launch_error("image injection"))?;
         }
         let w = self.widths;
+        let attention_plan = self.plan_attention_batch(stream, items, b)?;
         let mut normed = false;
         for il in 0..c.num_layers as usize {
             if !any_active(items.iter_mut().map(|i| &mut *i.session)) {
@@ -1457,11 +2242,17 @@ impl Core {
             let layer = &model.layers[il];
             if c.is_ple_layer(il as u32) {
                 let p = layer.ple.as_ref().ok_or("PLE layer without its weights")?;
-                {
+                // The projections, norms and gate are per row: one launch
+                // each over the whole batch where every session would take
+                // the same per-row route alone; the convolution stays per
+                // session (its history).
+                let projected = {
                     let mut pass = self.pass(stream, 0);
                     pass.wait_ple()?;
                     pass.upload_ple(rows)?;
-                }
+                    items.iter().all(|item| item.tokens.len() <= DECODE_ROWS as usize)
+                        && pass.ple_project_rows(p, rows)?
+                };
                 for (i, item) in items.iter_mut().enumerate() {
                     let s = &mut *item.session;
                     if s.cancelled() {
@@ -1471,12 +2262,25 @@ impl Core {
                     let n = item.tokens.len() as u32;
                     self.use_scratch();
                     let mut pass = self.pass(stream, b.offsets[i] as usize);
-                    pass.ple(p, history, &mut s.rollback, n, item.speculative, true)?;
+                    pass.ple(p, history, &mut s.rollback, n, item.speculative, true, projected)?;
                 }
             }
             self.use_scratch();
             let mut pass = self.pass(stream, 0);
-            pass.hc_mix_batch(&layer.hc_attn, normed, true, rows)?;
+            // The previous layer's MoE epilogue and combine may wait for
+            // this mixer's fused launch (below), which warms the next
+            // projection's rows as a single session's does (Gufo #2035).
+            pass.mix_next = match &layer.block {
+                Block::Linear(l) => l.ssm_in.as_ref(),
+                Block::Attention(a) => a.qkv.as_ref(),
+            };
+            let mixed = if pass.ctx.route.pending_combine.is_some() {
+                pass.hc_mix(&layer.hc_attn, 0, true, true, rows, false, false)
+            } else {
+                pass.hc_mix_batch(&layer.hc_attn, normed, true, rows)
+            };
+            pass.mix_next = None;
+            mixed?;
             pass.capture_dflash(il as u32, rows, false, &[])?;
             match &layer.block {
                 Block::Linear(l) => {
@@ -1530,8 +2334,13 @@ impl Core {
                     }
                 },
             }
+            // The batched GatedDeltaNet's epilogue wrote the output
+            // projection's Q8_1 rows (`gdn_q8`).
+            let mut gdn_q8 = false;
             match &layer.block {
-                Block::Linear(l) if batch_gdn => self.gdn_batch(stream, items, b, l, il)?,
+                Block::Linear(l) if batch_gdn => {
+                    gdn_q8 = self.gdn_batch(stream, items, b, l, il)?
+                }
                 Block::Linear(l) => {
                     for (i, item) in items.iter_mut().enumerate() {
                         let s = &mut *item.session;
@@ -1565,7 +2374,23 @@ impl Core {
                     }
                 }
                 Block::Attention(a) => {
-                    for (i, item) in items.iter_mut().enumerate() {
+                    // A cancelled session leaves the batched launches to the
+                    // per-session route, which zeroes its rows.
+                    let batched = match &attention_plan {
+                        Some(plan)
+                            if batch_attention_layer(a, &c)
+                                && items.iter_mut().all(|item| !item.session.check_cancelled()) =>
+                        {
+                            // The per-session route leaves the last
+                            // session's rotary scaling.
+                            if let Some(last) = items.last() {
+                                self.use_yarn(&*last.session);
+                            }
+                            self.attention_batch(stream, items, b, a, il, plan)?
+                        }
+                        _ => false,
+                    };
+                    for (i, item) in items.iter_mut().enumerate().filter(|_| !batched) {
                         let s = &mut *item.session;
                         let n = item.tokens.len() as u32;
                         let r = b.offsets[i] as usize;
@@ -1611,6 +2436,10 @@ impl Core {
                 }
             }
             self.use_scratch();
+            if gdn_q8 {
+                let out = self.s.phase.slice(self.s.gdn_out.at(0));
+                self.stage.q8t_src = Some(Q8tKey::q8_1(out.address(), rows, w.value));
+            }
             let mut pass = self.pass(stream, 0);
             match &layer.block {
                 Block::Linear(l) => pass.ctx.dense_batch(
@@ -1640,12 +2469,26 @@ impl Core {
                 pass.ctx.route.xn_q8 = None;
                 pass.ctx.route.mixed_q8 = None;
                 pass.combine(Some(&layer.hc_ffn.norm), Some(&layer.hc_ffn), rows, None, true)?;
-                pass.hc_mix(&layer.hc_ffn, 0, true, true, rows, false, false)?;
+                pass.mix_next = Some(&layer.moe.router);
+                let mixed = pass.hc_mix(&layer.hc_ffn, 0, true, true, rows, false, false);
+                pass.mix_next = None;
+                mixed?;
             } else {
                 pass.combine_batch(Some(&layer.hc_ffn.norm), rows)?;
                 pass.hc_mix_batch(&layer.hc_ffn, true, true, rows)?;
             }
-            pass.moe_batch(&layer.moe, rows)?;
+            // As a single session's decode: the MoE epilogue and the combine
+            // run inside the next layer's fused attention mixer (Gufo #2035).
+            let next_attn = (il + 1 < c.num_layers as usize && !c.is_ple_layer(il as u32 + 1))
+                .then(|| &model.layers[il + 1].hc_attn);
+            let fuse_attn = next_attn.is_some_and(|m| pass.fused_mixer(m, rows));
+            pass.ctx.route.moe_defer_ok = fuse_attn;
+            let moe = pass.moe_batch(&layer.moe, rows);
+            pass.ctx.route.moe_defer_ok = false;
+            if moe.is_err() {
+                pass.ctx.route.moe_vec_pending = false;
+            }
+            moe?;
             let next_norm = if il + 1 < c.num_layers as usize {
                 if c.is_ple_layer(il as u32 + 1) {
                     None
@@ -1655,8 +2498,27 @@ impl Core {
             } else {
                 Some(&model.hc_head.norm)
             };
+            // `UseScratch` keeps an epilogue the MoE left to the combine.
+            let moe_vec = std::mem::take(&mut self.route.moe_vec_pending);
             self.use_scratch();
-            self.pass(stream, 0).combine_batch(next_norm, rows)?;
+            self.route.moe_vec_pending = moe_vec;
+            let mut pass = self.pass(stream, 0);
+            let route = &pass.ctx.route;
+            if fuse_attn
+                && route.pending_combine.is_none()
+                && !route.res_deferred
+                && !route.defer_residual
+                && !route.moe_pending
+            {
+                pass.ctx.route.xn_q8 = None;
+                pass.ctx.route.mixed_q8 = None;
+                pass.combine(next_norm, next_attn, rows, None, true)?;
+            } else {
+                if std::mem::take(&mut pass.ctx.route.moe_vec_pending) {
+                    pass.pending_moe_epilogue(rows)?;
+                }
+                pass.combine_batch(next_norm, rows)?;
+            }
             normed = next_norm.is_some();
         }
         let hc = w.hc;
@@ -1690,7 +2552,9 @@ impl Core {
     }
 
     /// The Gated DeltaNet of one linear layer for every active session in
-    /// one launch per stage (`GatedDeltaNetBatch`).
+    /// one fused launch (`GatedDeltaNetBatch`). True when its epilogue also
+    /// wrote the batch's Q8_1 rows of `gdn_out` into `x_q8t` for the output
+    /// projection (`gdn_q8`).
     fn gdn_batch(
         &mut self,
         stream: &Stream,
@@ -1698,7 +2562,7 @@ impl Core {
         b: &BatchBody,
         l: &Linear,
         il: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let c = self.model.config.clone();
         let w = self.widths;
         let (channels, value) = (w.channels, w.value);
@@ -1716,10 +2580,24 @@ impl Core {
             }
         }
         if active.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let n_tokens: Vec<u32> = active.iter().map(|&i| items[i].tokens.len() as u32).collect();
         let starts: Vec<usize> = active.iter().map(|&i| b.offsets[i] as usize).collect();
+        let rows = b.rows;
+        // Every request's epilogue also writes its rows' Q8_1 rows where the
+        // batched output projection quantizes them (`QuantizeBatch`'s bytes,
+        // Gufo #2018).
+        let q8 = active.len() == items.len()
+            && rows > DECODE_ROWS
+            && l.out.format() == GgmlType::Q8_0
+            && l.out.cols as usize == value
+            && unpadded_q8(value as u32)
+            && {
+                let pass = self.pass(stream, 0);
+                rows <= pass.ctx.q8_rows_that_fit(value as u32)
+                    && pass.ctx.q8_1_rows_fit(rows, value as u32)
+            };
         let span = |width: usize| -> Vec<(usize, usize)> {
             starts.iter().zip(&n_tokens).map(|(&r, &n)| (r * width, n as usize * width)).collect()
         };
@@ -1763,7 +2641,7 @@ impl Core {
         let mut qn = split_rows(qn, &span(w.key));
         let mut kn = split_rows(kn, &span(w.key));
         let mut raw = split_rows(raw, &span(value));
-        let mut out = split_rows(out, &span(value));
+        let out_row: Vec<u32> = starts.iter().map(|&r| r as u32).collect();
         let mut conv_state = Vec::with_capacity(active.len());
         let mut state = Vec::with_capacity(active.len());
         let mut state_rows: [Vec<Option<DeviceSliceMut<'_, f32>>>; 7] = Default::default();
@@ -1826,11 +2704,12 @@ impl Core {
         let [c0, c1, c2, c3, c4, c5, c6] = &mut conv_rows;
         // This layer's slot: the previous batch synchronised the stream, so
         // no queued kernel still reads it.
-        let slot = self
-            .batch_gdn
-            .as_mut()
-            .ok_or("batched GatedDeltaNet descriptors missing")?
-            .slice_mut(il * GDN_SLOT_BYTES..(il + 1) * GDN_SLOT_BYTES);
+        let gdn = self.batch_gdn.as_mut().ok_or("batched GatedDeltaNet descriptors missing")?;
+        let slot = gdn.slots.slice_mut(il * GDN_SLOT_BYTES..(il + 1) * GDN_SLOT_BYTES);
+        let out_q8 = q8.then(|| {
+            let bytes = k::q8_1_bytes(rows as usize, value);
+            self.stage.x_q8t.slice_mut(0..bytes)
+        });
         launched(
             k::gated_delta_net_batch(
                 stream,
@@ -1850,7 +2729,7 @@ impl Core {
                 &mut kn,
                 &mut raw,
                 &mut state,
-                &mut out,
+                out.range(0..rows as usize * value),
                 s0,
                 s1,
                 s2,
@@ -1874,9 +2753,14 @@ impl Core {
                 c.ssm_num_k_heads,
                 c.ssm_num_v_heads,
                 c.rms_eps,
+                &out_row,
+                rows,
+                out_q8,
+                Some(gdn.fused_state.as_mut_slice()),
             ),
             "batched GatedDeltaNet launch failed",
-        )
+        )?;
+        Ok(q8)
     }
 
     /// Everything a draft batch enqueues after its host preparation.

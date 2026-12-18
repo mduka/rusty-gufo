@@ -274,6 +274,17 @@ step does not wait for them; the request log line reports the n-gram rows a
 request gathered (`ngram_rows`, with `ngram_dedup_rows`, `ngram_cache_hits`
 and `ngram_disk_reads`).
 
+Qwen3.8 Flash-Next and Qwen4-35B-A3B read n-gram table rows from the model
+file for every token. When the file sits on a spinning disk, or on storage
+whose random reads take 2 ms or more (ZFS pools, network shares; probed with
+up to 32 direct reads when the OS does not say), the server copies the table
+into RAM at load if it fits beside every session at full context and the
+host's free floor: 11 GiB for Qwen4-35B-A3B Q4, about 75 s from a disk. The
+log line `event=ngram_table` shows the choice (`reason=solid_state`,
+`unknown_storage`, `probe_fast`, `rotational`, `probe_slow`, or `no_room`
+when it did not fit); a resident table's requests report no n-gram rows.
+Moving the model to an SSD avoids both the copy and the slow reads.
+
 Prompt reuse is enabled by default; how the cache finds, retains and
 evicts that state is described in [the KV cache](KV-CACHE.md).
 `cache_prompt: false` on

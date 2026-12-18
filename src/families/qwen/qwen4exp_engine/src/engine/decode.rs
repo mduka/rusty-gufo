@@ -562,7 +562,11 @@ impl Model {
     }
 
     /// Verifies the chain against the target rows, rolls back to the kept
-    /// prefix and commits it (`FinishDecode`).
+    /// prefix and commits it (`FinishDecode`). `batch_predictions`: this
+    /// chain's rows of a batch's greedy predictions
+    /// ([`Executor::batch_greedy_predictions`]). Between
+    /// [`Executor::begin_deferred_rows`] and the flush, the kept frontier's
+    /// logits come down with the flush as the returned row.
     pub(super) fn finish_decode(
         &mut self,
         s: &mut Session,
@@ -570,7 +574,8 @@ impl Model {
         stop_at_eos: bool,
         pending: &PendingDecode,
         result: &mut DecodeResult,
-    ) -> Result<(), String> {
+        batch_predictions: Option<&[ArgmaxCandidate]>,
+    ) -> Result<Option<DeferredRow>, String> {
         let chain = &pending.chain;
         let anchor = chain[0];
         let k = chain.len() as u32;
@@ -591,7 +596,7 @@ impl Model {
             s.tokens.push(anchor);
             sampler.accept(anchor as TokenId).map_err(|e| e.to_string())?;
             result.tokens.push(anchor);
-            return Ok(());
+            return Ok(None);
         }
         sampler.accept(anchor as TokenId).map_err(|e| e.to_string())?;
         // Every row's argmax: the kept row's is the next anchor. Under
@@ -603,12 +608,18 @@ impl Model {
         } else {
             k as usize
         };
-        if pending.gpu_greedy {
-            self.executor.greedy_mtp_predictions(
-                &mut greedy[..greedy_rows],
-                sampler,
-                &chain[1..],
-            )?;
+        match batch_predictions {
+            Some(rows) if pending.gpu_greedy => {
+                greedy[..greedy_rows].copy_from_slice(&rows[..greedy_rows]);
+            }
+            _ if pending.gpu_greedy => {
+                self.executor.greedy_mtp_predictions(
+                    &mut greedy[..greedy_rows],
+                    sampler,
+                    &chain[1..],
+                )?;
+            }
+            _ => {}
         }
         let mut keep = 1u32;
         let mut correction = None;
@@ -759,7 +770,7 @@ impl Model {
         let logits =
             if pending.gpu_verification && !cpu_rows { Some(&mut s.logits[..]) } else { None };
         result.stop_token = stop_token;
-        self.executor.rollback(&mut s.native, keep, logits)?;
+        let deferred = self.executor.rollback_deferred(&mut s.native, keep, logits)?;
         Self::d2_observe(s, pending, keep, result.stop);
         if !pending.gpu_verification || cpu_rows {
             let at = (keep - 1) as usize * vocab;
@@ -834,7 +845,7 @@ impl Model {
             // bias it.
             sampler.defer_sample(token as TokenId).map_err(|e| e.to_string())?;
         }
-        Ok(())
+        Ok(deferred)
     }
 
     /// Decodes up to `max_tokens` tokens: greedy decoding verifies
@@ -893,7 +904,8 @@ impl Model {
             Some(&mut s.verify_logits[..])
         };
         self.executor.forward(&mut s.native, &pending.chain, rows, logits, mode)?;
-        self.finish_decode(s, sampler, stop_at_eos, &pending, &mut result)?;
+        // Outside a batch nothing defers: the frontier is in `s.logits`.
+        let _ = self.finish_decode(s, sampler, stop_at_eos, &pending, &mut result, None)?;
         s.valid = true;
         Ok(result)
     }

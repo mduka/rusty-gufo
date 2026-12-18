@@ -433,6 +433,37 @@ impl Model {
                 self.executor.forward_batch(&mut items)?;
             }
         }
+        // Greedy verification of every chain in one launch and one download,
+        // in place of one `greedy_mtp_predictions` call (and
+        // synchronisation) per session. Only chains on its unpenalized
+        // route of at most seven drafts take it (Gufo #2018).
+        let max_logit_rows = self.executor.options().max_logit_rows as usize;
+        let batch_greedy = |p: &PendingDecode, sampler: &SamplerState| {
+            p.speculative
+                && p.gpu_greedy
+                && p.chain.len() >= 2
+                && p.chain.len() - 1 <= max_logit_rows.min(7)
+                && !sampler.config().penalties_enabled()
+        };
+        let mut predictions = Vec::new();
+        {
+            let rows: usize = pending
+                .iter()
+                .zip(&included)
+                .filter(|(_, inc)| **inc)
+                .map(|(p, _)| p.chain.len())
+                .sum();
+            let any = requests.iter().zip(&pending).any(|(r, p)| batch_greedy(p, r.sampler));
+            // A cohort cancelled since its forward has no rows to verify.
+            if any && rows != 0 && rows <= crate::mtp::ARGMAX_PARTS {
+                predictions = vec![ArgmaxCandidate::default(); rows];
+                self.executor.batch_greedy_predictions(&mut predictions)?;
+            }
+        }
+        // Frontier and one-row logits come down with one synchronisation
+        // after the loop; `finish_decode` does not read them.
+        self.executor.begin_deferred_rows();
+        let mut deferred: Vec<Option<DeferredRow>> = vec![None; requests.len()];
         let mut offset = 0u32;
         for (i, r) in requests.iter_mut().enumerate() {
             let p = &mut pending[i];
@@ -455,22 +486,49 @@ impl Model {
                 continue;
             }
             let s = &mut *r.session;
-            let logits = if !p.speculative {
-                Some(&mut s.logits[..])
-            } else if p.gpu_verification {
-                None
+            let rows = p.chain.len() as u32;
+            let selected = if !p.speculative && rows == 1 {
+                self.executor.select_batch_row(row_offset, &mut s.logits[..])
             } else {
-                Some(&mut s.verify_logits[..])
+                let logits = if !p.speculative {
+                    Some(&mut s.logits[..])
+                } else if p.gpu_verification {
+                    None
+                } else {
+                    Some(&mut s.verify_logits[..])
+                };
+                self.executor.select_batch_logits(row_offset, rows, logits).map(|()| None)
             };
-            let finished = self
-                .executor
-                .select_batch_logits(row_offset, p.chain.len() as u32, logits)
-                .and_then(|()| {
-                    self.finish_decode(s, r.sampler, r.stop_at_eos, p, &mut outcome.result)
-                });
+            let chain_predictions = (!predictions.is_empty() && batch_greedy(p, r.sampler))
+                .then(|| &predictions[row_offset as usize..(row_offset + rows) as usize]);
+            let finished = selected.and_then(|row| {
+                deferred[i] = row;
+                self.finish_decode(
+                    s,
+                    r.sampler,
+                    r.stop_at_eos,
+                    p,
+                    &mut outcome.result,
+                    chain_predictions,
+                )
+            });
             match finished {
-                Ok(()) => outcome.completed = true,
+                Ok(row) => {
+                    deferred[i] = deferred[i].or(row);
+                    outcome.completed = true;
+                }
                 Err(e) => outcome.error = e,
+            }
+        }
+        let flushed = self.executor.flush_deferred_rows(|row, values| {
+            if let Some(i) = deferred.iter().position(|&d| d == Some(row)) {
+                requests[i].session.logits[..values.len()].copy_from_slice(values);
+            }
+        });
+        if let Err(e) = flushed {
+            for outcome in outcomes.iter_mut().filter(|o| o.completed) {
+                outcome.completed = false;
+                outcome.error = e.clone();
             }
         }
         let used_lookup = pending.iter().any(|p| p.lookup != 0);

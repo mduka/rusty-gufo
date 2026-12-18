@@ -1,5 +1,6 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
+#include "src/families/qwen/qwen4exp_mmq/moe_route.hpp"
 
 // qwen4exp kernels: expert routing and counts, the MoE epilogue, MTP hidden
 // rows and the sampling and draft-candidate kernels. They follow the layouts
@@ -116,15 +117,15 @@ __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
                               blockIdx.x, probs, shared, chosen, chosen_p);
 }
 
-/// grid (tokens, dim chunks of kThreads). Up to kMaxSlots slots, every read
+/// grid (dim chunks of kThreads, tokens). Up to kMaxSlots slots, every read
 /// is issued before the first product (a slot loop waits out each load in
 /// turn), and the sum still runs slot by slot from zero.
 __global__ void MoeEpilogueKernel(const float* expert_out, const float* weights,
                                   const float* shared_out, const float* gate,
                                   std::uint32_t gate_stride, float* out,
                                   std::uint32_t k, std::uint32_t dim) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= dim) {
     return;
   }
@@ -173,8 +174,8 @@ __global__ void MoeEpilogueVec4Kernel(const ExpertT* expert_out,
                                       const float* gate,
                                       std::uint32_t gate_stride, float* out,
                                       std::uint32_t k, std::uint32_t dim) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = (blockIdx.y * blockDim.x + threadIdx.x) * 4;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (i >= dim) {
     return;
   }
@@ -212,12 +213,12 @@ __global__ void MtpHiddenKernel(const float* base, const float* alt,
   }
 }
 
-/// MtpHiddenKernel in 16-byte pieces over grid (tokens, chunks of kThreads).
+/// MtpHiddenKernel in 16-byte pieces over grid (chunks of kThreads, tokens).
 __global__ void MtpHiddenVec4Kernel(const float4* base, const float4* alt,
                                     const std::int32_t* row, float4* dst,
                                     std::uint32_t width4) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= width4) {
     return;
   }
@@ -237,14 +238,14 @@ __global__ void MtpAddEmbeddingKernel(const float* embedding, float* residual,
   }
 }
 
-/// MtpAddEmbeddingKernel in 16-byte pieces over grid (tokens, chunks of
-/// kThreads): the same one add per element. `hidden4` is hidden / 4.
+/// MtpAddEmbeddingKernel in 16-byte pieces over grid (chunks of
+/// kThreads, tokens): the same one add per element. `hidden4` is hidden / 4.
 __global__ void MtpAddEmbeddingVec4Kernel(const float4* embedding,
                                           float4* residual,
                                           std::uint32_t hidden4,
                                           std::uint32_t streams) {
-  const std::uint32_t t = blockIdx.x;
-  const std::uint32_t i = blockIdx.y * blockDim.x + threadIdx.x;
+  const std::uint32_t t = blockIdx.y;
+  const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= streams * hidden4) {
     return;
   }
@@ -368,6 +369,73 @@ __global__ void PenaltyArgmaxPartialKernel(const float* logits,
     if (begin < penalties.offsets[row + 1] &&
         penalties.penalties[begin].token == token) {
       const auto penalty = penalties.penalties[begin];
+      // Preserve the CPU's FP64 operations. In particular, do not narrow
+      // the adjusted logit before comparing close candidates.
+      if (penalty.repeated && repeat != 1.0F)
+        value = value <= 0 ? __dmul_rn(value, double(repeat))
+                           : __ddiv_rn(value, double(repeat));
+      value = __dadd_rn(value, -__dmul_rn(double(frequency),
+                                          double(penalty.generated_count)));
+      if (penalty.generated_count != 0)
+        value = __dadd_rn(value, -double(presence));
+    }
+    best =
+        BetterPenaltyCandidate(best, {value, static_cast<std::int32_t>(token)});
+  }
+  best = PenaltyArgmaxBlock(best, shared);
+  if (threadIdx.x == 0)
+    partial[row * kArgmaxParts + blockIdx.x] = best;
+}
+
+// Tokens of one PenaltyArgmaxSpanKernel block.
+constexpr std::uint32_t kPenaltySpan = 4096;
+
+/// PenaltyArgmaxPartialKernel over a contiguous span of the vocabulary per
+/// block: the span's penalty entries are found once and scattered into a
+/// token -> entry table in LDS, instead of a binary search over the row's
+/// whole list for every token. Every token gets the same value, and the
+/// candidate order (value, then lowest index) does not depend on which
+/// thread visits it, so the partial results rank the same.
+__global__ void PenaltyArgmaxSpanKernel(
+    const float* logits, GreedyPenaltyRows penalties, float repeat,
+    float frequency, float presence, PenaltyArgmaxCandidate* partial,
+    std::uint32_t vocab, std::uint32_t span) {
+  __shared__ PenaltyArgmaxCandidate shared[kThreads / 32];
+  __shared__ std::uint32_t entry[kPenaltySpan];
+  __shared__ std::uint32_t range[2];
+  const unsigned row = blockIdx.y;
+  const auto* src = logits + std::size_t(row) * vocab;
+  const std::uint32_t lo = blockIdx.x * span;
+  const std::uint32_t hi = min(vocab, lo + span);
+  for (std::uint32_t i = threadIdx.x; i < span; i += blockDim.x)
+    entry[i] = UINT32_MAX;
+  if (threadIdx.x < 2) {
+    // The first entry at or after lo (thread 0) or hi (thread 1).
+    const std::uint32_t bound = threadIdx.x == 0 ? lo : hi;
+    auto begin = penalties.offsets[row];
+    auto end = penalties.offsets[row + 1];
+    while (begin < end) {
+      const auto mid = begin + (end - begin) / 2;
+      if (penalties.penalties[mid].token < bound)
+        begin = mid + 1;
+      else
+        end = mid;
+    }
+    range[threadIdx.x] = begin;
+  }
+  __syncthreads();
+  // The binary search finds a token's first entry: keep the lowest.
+  for (std::uint32_t e = range[0] + threadIdx.x; e < range[1]; e += blockDim.x)
+    atomicMin(&entry[penalties.penalties[e].token - lo], e);
+  __syncthreads();
+  PenaltyArgmaxCandidate best{-INFINITY, INT32_MAX};
+  for (std::uint32_t token = lo + threadIdx.x; token < hi;
+       token += blockDim.x) {
+    if (!isfinite(src[token]))
+      continue;
+    double value = src[token];
+    if (const std::uint32_t e = entry[token - lo]; e != UINT32_MAX) {
+      const auto penalty = penalties.penalties[e];
       // Preserve the CPU's FP64 operations. In particular, do not narrow
       // the adjusted logit before comparing close candidates.
       if (penalty.repeated && repeat != 1.0F)
@@ -802,6 +870,161 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
   }
 }
 
+namespace {
+
+/// Counters of RouterBatchKernel, zero between launches.
+struct RouterBatchState {
+  unsigned gemm;    ///< projection blocks finished
+  unsigned topk;    ///< selection blocks finished
+  unsigned exited;  ///< selection and routing blocks finished
+};
+
+constexpr std::uint32_t kRouterBatchSlots = 1024;
+
+/// A 9-64-token decode batch's router in one launch, phase after phase:
+/// SmallGemmKernel's whole-pass rows over `group`-token groups (each row the
+/// same as its own 1-8 row call), RouterTopKKernel's block per token, then
+/// the routed vector kernels' groupings from the ids: the gate/up expert
+/// groups (group_moe_batch_split, counters zeroed by the first projection
+/// block) and the down projection's slot order and runs
+/// (quantize_q8_1_by_expert's ranks, group_moe_down_runs). Later phases wait
+/// for earlier blocks, which the hardware dispatches first.
+template<WeightType type, unsigned group>
+__launch_bounds__(kThreads) __global__
+    void RouterBatchKernel(const void* w, const float* x, float* logits,
+                           std::uint32_t m, std::uint32_t k, std::int32_t* ids,
+                           float* weights, std::uint32_t n_experts,
+                           std::uint32_t top_k, std::uint32_t tokens,
+                           RouterBatchState* st, std::int32_t* groups,
+                           std::int32_t* order) {
+  __shared__ float probs[1024];
+  __shared__ float shared[32];
+  __shared__ std::uint32_t chosen[32];
+  __shared__ float chosen_p[32];
+  __shared__ std::int32_t lds[2 * kRouterBatchSlots];
+  __shared__ std::int32_t lds_ids[kRouterBatchSlots];
+  constexpr std::uint32_t kRows = kThreads / 32;
+  const std::uint32_t row_blocks = (m + kRows - 1) / kRows;
+  const std::uint32_t gemm_blocks = row_blocks * ((tokens + group - 1) / group);
+  const std::uint32_t slots = tokens * top_k;
+  const std::uint32_t split_blocks = (slots + kThreads - 1) / kThreads;
+  const std::uint32_t b = blockIdx.x;
+  if (b < gemm_blocks) {
+    const std::uint32_t row = (b % row_blocks) * kRows + threadIdx.x / warpSize;
+    const std::uint32_t first = b / row_blocks * group;
+    const std::uint32_t lane = threadIdx.x % warpSize;
+    if (row < m) {
+      if (first + group <= tokens) {
+        SmallGemmRow<type, group, true>(w, x + std::size_t{first} * k,
+                                        logits + std::size_t{first} * m, m, k,
+                                        row, lane);
+      } else {
+        for (std::uint32_t t = first; t < tokens; ++t)
+          SmallGemmRow<type, 1, true>(w, x + std::size_t{t} * k,
+                                      logits + std::size_t{t} * m, m, k, row,
+                                      lane);
+      }
+    }
+    if (b == 0 && threadIdx.x < 2)
+      groups[threadIdx.x] = 0;
+    FusedDone(&st->gemm);
+    return;
+  }
+  if (b < gemm_blocks + tokens) {
+    FusedWait(&st->gemm, gemm_blocks);
+    RouterTopKToken<512>(logits, m, ids, weights, n_experts, top_k,
+                         b - gemm_blocks, probs, shared, chosen, chosen_p);
+    FusedDone(&st->topk);
+  } else {
+    FusedWait(&st->topk, tokens);
+    // The groupings scan the ids many times over: from LDS.
+    for (std::uint32_t i = threadIdx.x; i < slots; i += kThreads)
+      lds_ids[i] = ids[i];
+    __syncthreads();
+    const std::uint32_t r = b - gemm_blocks - tokens;
+    if (r < split_blocks) {
+      const std::uint32_t anchor = r * kThreads + threadIdx.x;
+      if (anchor < slots)
+        moe_batch_split_anchor(lds_ids, groups, static_cast<int>(tokens),
+                               static_cast<int>(top_k),
+                               static_cast<int>(anchor));
+    } else {
+      moe_down_runs_block(lds_ids, order, order + slots, order + 2 * slots,
+                          static_cast<int>(slots), lds);
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_AGENT) ==
+          tokens + split_blocks) {
+    FusedClear(&st->gemm);
+    FusedClear(&st->topk);
+    FusedClear(&st->exited);
+  }
+}
+
+template<WeightType type, unsigned group>
+void LaunchRouterBatch(const void* w, const float* x, float* logits,
+                       std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                       std::int32_t* ids, float* weights,
+                       std::uint32_t n_experts, std::uint32_t top_k,
+                       void* state, std::int32_t* groups, std::int32_t* order,
+                       hipStream_t stream) {
+  constexpr std::uint32_t kRows = kThreads / 32;
+  const std::uint32_t gemm_blocks =
+      (m + kRows - 1) / kRows * ((tokens + group - 1) / group);
+  const std::uint32_t split_blocks = (tokens * top_k + kThreads - 1) / kThreads;
+  hipLaunchKernelGGL((RouterBatchKernel<type, group>),
+                     dim3(gemm_blocks + tokens + split_blocks + 1),
+                     dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
+                     weights, n_experts, top_k, tokens,
+                     static_cast<RouterBatchState*>(state), groups, order);
+}
+
+}  // namespace
+
+std::size_t RouterBatchStateBytes() {
+  return sizeof(RouterBatchState);
+}
+
+bool RouterBatch(const void* w, WeightType type, const float* x, float* logits,
+                 std::int32_t* ids, float* weights, std::uint32_t n_tokens,
+                 std::uint32_t m, std::uint32_t k, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, std::int32_t* groups,
+                 std::int32_t* order, hipStream_t stream) {
+  // SmallGemmWholeRows' shapes in two-row groups (kernels_small_gemm),
+  // RouterTopKKernel<512>'s widths, and the routings' slot limits.
+  const bool aligned = (reinterpret_cast<std::uintptr_t>(w) |
+                        reinterpret_cast<std::uintptr_t>(x)) %
+                           16 ==
+                       0;
+  if (state == nullptr || groups == nullptr || order == nullptr ||
+      n_tokens <= 8 || n_tokens > 64 || !aligned || k % (32 * 4 * 4) != 0 ||
+      n_experts > 512 || n_experts > m || top_k == 0 || top_k > 32 ||
+      n_tokens * top_k > kRouterBatchSlots)
+    return false;
+  switch (type) {
+    case WeightType::kF32:
+      LaunchRouterBatch<WeightType::kF32, 2>(w, x, logits, n_tokens, m, k, ids,
+                                             weights, n_experts, top_k, state,
+                                             groups, order, stream);
+      return true;
+    case WeightType::kBF16:
+      LaunchRouterBatch<WeightType::kBF16, 2>(w, x, logits, n_tokens, m, k, ids,
+                                              weights, n_experts, top_k, state,
+                                              groups, order, stream);
+      return true;
+    case WeightType::kF16:
+      LaunchRouterBatch<WeightType::kF16, 2>(w, x, logits, n_tokens, m, k, ids,
+                                             weights, n_experts, top_k, state,
+                                             groups, order, stream);
+      return true;
+    default:
+      return false;
+  }
+}
+
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
                   std::uint32_t n_tokens, std::uint32_t n_experts,
                   std::uint32_t k, hipStream_t stream) {
@@ -822,7 +1045,7 @@ void MoeEpilogue(const float* expert_out, const float* weights,
                  const float* shared, const float* gate,
                  std::uint32_t gate_stride, float* out, std::uint32_t n_tokens,
                  std::uint32_t k, std::uint32_t dim, hipStream_t stream) {
-  hipLaunchKernelGGL(MoeEpilogueKernel, dim3(n_tokens, Blocks(dim)),
+  hipLaunchKernelGGL(MoeEpilogueKernel, dim3(Blocks(dim), n_tokens),
                      dim3(kThreads), 0, stream, expert_out, weights, shared,
                      gate, gate_stride, out, k, dim);
 }
@@ -838,7 +1061,7 @@ void MoeEpilogueVec4(const float* expert_out, const float* weights,
     return;
   }
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<float>,
-                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     dim3(Blocks(dim / 4), n_tokens), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,
                      dim);
 }
@@ -849,7 +1072,7 @@ void MoeEpilogueVec4F16(const __half* expert_out, const float* weights,
                         std::uint32_t n_tokens, std::uint32_t k,
                         std::uint32_t dim, hipStream_t stream) {
   hipLaunchKernelGGL(MoeEpilogueVec4Kernel<__half>,
-                     dim3(n_tokens, Blocks(dim / 4)), dim3(kThreads), 0, stream,
+                     dim3(Blocks(dim / 4), n_tokens), dim3(kThreads), 0, stream,
                      expert_out, weights, shared, gate, gate_stride, out, k,
                      dim);
 }
@@ -863,7 +1086,7 @@ void MtpHidden(const float* base, const float* alt, const std::int32_t* row,
                            16 ==
                        0;
   if (aligned && width % 4 == 0) {
-    hipLaunchKernelGGL(MtpHiddenVec4Kernel, dim3(n_tokens, Blocks(width / 4)),
+    hipLaunchKernelGGL(MtpHiddenVec4Kernel, dim3(Blocks(width / 4), n_tokens),
                        dim3(kThreads), 0, stream,
                        reinterpret_cast<const float4*>(base),
                        reinterpret_cast<const float4*>(alt), row,
@@ -883,7 +1106,7 @@ void MtpAddEmbedding(const float* embedding, float* residual,
                        0;
   if (aligned && hidden % 4 == 0) {
     hipLaunchKernelGGL(
-        MtpAddEmbeddingVec4Kernel, dim3(n_tokens, Blocks(streams * hidden / 4)),
+        MtpAddEmbeddingVec4Kernel, dim3(Blocks(streams * hidden / 4), n_tokens),
         dim3(kThreads), 0, stream, reinterpret_cast<const float4*>(embedding),
         reinterpret_cast<float4*>(residual), hidden / 4, streams);
     return;
@@ -955,8 +1178,14 @@ void PenalizedArgmax(const float* logits, GreedyPenaltyRows penalties,
                      hipStream_t stream) {
   if (rows == 0 || rows > 7 || vocab == 0)
     throw std::invalid_argument("invalid penalty argmax shape");
-  PenaltyArgmaxPartialKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
-      logits, penalties, repeat, frequency, presence, partial, vocab);
+  const std::uint32_t span = (vocab + kArgmaxParts - 1) / kArgmaxParts;
+  if (span <= kPenaltySpan)
+    PenaltyArgmaxSpanKernel<<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
+        logits, penalties, repeat, frequency, presence, partial, vocab, span);
+  else
+    PenaltyArgmaxPartialKernel<<<dim3(kArgmaxParts, rows), kThreads, 0,
+                                 stream>>>(logits, penalties, repeat, frequency,
+                                           presence, partial, vocab);
   PenaltyArgmaxFinishKernel<<<rows, kThreads, 0, stream>>>(logits, partial, out,
                                                            vocab);
 }

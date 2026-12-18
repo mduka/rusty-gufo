@@ -71,6 +71,33 @@ pub const SELECT_SCORE_EXTRA_FLOATS: usize = 128;
 /// `u32` words of `router_fused`'s counters (`RouterFusedStateBytes() / 4`).
 pub const ROUTER_FUSED_STATE_WORDS: usize = 2;
 
+/// `u32` words of the sketched draft head's counters
+/// (`qwen4exp_mmq_q4_K_sketch_counters()`, Gufo #2088): the one-row
+/// launch's maximum and exit count, then one maximum per row of
+/// `mmq_q4k_sketch_rows`, which takes at most `Q4K_SKETCH_ROWS` rows.
+pub const Q4K_SKETCH_ROWS: u32 = 8;
+pub const Q4K_SKETCH_COUNTERS: usize = 2 + Q4K_SKETCH_ROWS as usize;
+
+/// `u32` words of `router_batch`'s counters (`RouterBatchStateBytes() / 4`,
+/// Gufo #2018), and the most rows it routes (`kRouteRows`).
+pub const ROUTER_BATCH_STATE_WORDS: usize = 3;
+pub const ROUTE_ROWS: u32 = 64;
+
+/// `i32` words of `router_batch`'s gate/up groups and of its down order for
+/// `slots` (token, expert) slots (`route_groups_`, `route_order_`).
+pub const fn route_groups_words(slots: usize) -> usize {
+    2 + 2 * slots * 18
+}
+pub const fn route_order_words(slots: usize) -> usize {
+    3 * slots + 1
+}
+
+/// Bytes of one layer's tables of `attention_batch` (64 rows of 16 bytes,
+/// then eight sessions of 56), and the most rows and sessions they hold
+/// (`kAttentionBatchRows`, `kAttentionBatchSessions`, Gufo #2018).
+pub const ATTENTION_BATCH_TABLE_BYTES: usize = 64 * 16 + 8 * 56;
+pub const ATTENTION_BATCH_ROWS: u32 = 64;
+
 /// `u32` words of `indexer_decode_fused`'s counters
 /// (`IndexerFusedStateBytes() / 4`).
 pub const INDEXER_FUSED_STATE_WORDS: usize = 4;
@@ -135,14 +162,19 @@ pub fn routed_tile_cols_for_counts(counts: &[u32]) -> u32 {
     best.0
 }
 
+/// Rows of one WMMA output-head launch (`qwen4exp_mmq_q6_K_head_rows`,
+/// `kQ6KHeadWmmaTokens`).
+pub const Q6K_HEAD_ROWS: u32 = 32;
+
 const fn round_256(bytes: usize) -> usize {
     bytes.div_ceil(256) * 256
 }
 
 /// Scratch of `mmq_moe_vec` and `mmq_moe_vec_pair`: the Q8_1 rows and the
-/// expert-ordered slot maps of the down projection's route.
+/// down projection's route by expert (sorted ids, the slot of each rank and
+/// the expert runs: 3 * n_tokens + 1 ints).
 pub const fn moe_vec_scratch(n_tokens: usize, k: usize) -> usize {
-    round_256(q8_1_bytes(n_tokens, k) + 8 * n_tokens)
+    round_256(q8_1_bytes(n_tokens, k) + (3 * n_tokens + 1) * 4)
 }
 
 /// Scratch of `mmq_moe_gated_vec`: the Q8_1 rows and a bound on both
@@ -358,8 +390,12 @@ mod tests {
         assert_eq!(moe_gated_vec_scratch(12, 2560, 10), 58_112);
         // Qwen4's decode down projection (eight slot rows of 512): the Q8_1
         // rows alone fill 4,608 bytes, and the route's pool takes them with
-        // 64 bytes of slot maps in one 256-byte-aligned allocation.
+        // 100 bytes of slot maps and expert runs in one 256-byte-aligned
+        // allocation.
         assert_eq!(moe_vec_scratch(8, 512), 4864);
+        // Flash-Next's MTP verification down projection (8 rows of 10 slots
+        // of 512): 80 Q8_1 rows and 241 route ints.
+        assert_eq!(moe_vec_scratch(80, 512), 47_104);
     }
 
     #[test]

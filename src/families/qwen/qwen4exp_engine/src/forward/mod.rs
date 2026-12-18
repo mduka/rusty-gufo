@@ -24,8 +24,8 @@ use crate::routes::{
     unrouted_slots,
 };
 use crate::state::{
-    ATTN_SPLITS, AttentionState, DraftTable, Host, LinearState, Q8tKey, ROLLBACK_ROWS, RollbackRow,
-    SELECT_CHUNK, Scratch, VEC_BATCH,
+    ATTN_SPLITS, AttentionState, DraftTable, FUSED_MIXER_ROWS, Host, LinearState, Q8tKey,
+    ROLLBACK_ROWS, RollbackRow, SELECT_CHUNK, Scratch, VEC_BATCH,
 };
 
 mod attention;
@@ -203,15 +203,21 @@ impl PrefetchWeights for DecodePrefetch<'_> {
         };
         let (a_bytes, b_bytes) = (a.len(), b.as_ref().map_or(0, DeviceSlice::len));
         // Misaligned ranges are not read (Unsupported).
-        k::prefetch_ranges(fork.side(), a, a_bytes, b, b_bytes, PREFETCH_BLOCKS)
+        k::prefetch_ranges(fork.side(), a, a_bytes, b, b_bytes, None, 0, PREFETCH_BLOCKS)
             .map(|_| ())
             .map_err(launch_error("weight prefetch"))
     }
 }
 
 /// The first `bytes` of `w` the prefetch reads: at most its stored bytes
-/// (`WeightBytes`, none for a format it skips), whole 16-byte words.
-fn prefetch_range(w: &Matrix, bytes: usize) -> Option<DeviceSlice<'_, u8>> {
+/// (`WeightBytes`, none for a format it skips), whole 16-byte words. Decode
+/// widths read a projection's 12.25-bit copy (Gufo #2002).
+pub(crate) fn prefetch_range(w: &Matrix, bytes: usize) -> Option<DeviceSlice<'_, u8>> {
+    if let Some(c12) = &w.c12 {
+        let rows = c12.rows();
+        let bytes = bytes.min(rows.len()) / 16 * 16;
+        return (bytes != 0).then(|| rows.range(0..bytes));
+    }
     let n = w.rows as usize * w.cols as usize * w.experts as usize;
     let stored = match w.format() {
         GgmlType::Q8_0 => n / 32 * 34,

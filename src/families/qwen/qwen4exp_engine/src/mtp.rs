@@ -22,7 +22,7 @@ use crate::routes::{Error, launch_error};
 use crate::state::{DraftTable, PENALTY_ROWS, Session, VEC_BATCH};
 
 /// Partial candidates per row of the argmax kernels (`kArgmaxParts`).
-const ARGMAX_PARTS: usize = 64;
+pub(crate) const ARGMAX_PARTS: usize = 64;
 
 /// Candidates of a draft proposal (`kMtpCandidates`).
 pub const MTP_CANDIDATES: usize = 64;
@@ -367,10 +367,19 @@ impl Executor {
             )
             .map_err(|e| format!("greedy MTP predictions: {e}"))?;
         }
+        self.download_argmax(predictions)
+            .map_err(|e| format!("greedy MTP predictions download: {e}"))
+    }
+
+    /// The first `predictions.len()` gathered argmax rows (`mtp_argmax`),
+    /// after the stream's queued work.
+    pub(crate) fn download_argmax(
+        &self,
+        predictions: &mut [ArgmaxCandidate],
+    ) -> Result<(), gufo_hip::HipError> {
+        let rows = predictions.len();
         let mut bytes = vec![0u8; rows * 8];
-        self.stream
-            .download(self.core.s.mtp_argmax.slice(0..rows * 8), &mut bytes)
-            .map_err(|e| format!("greedy MTP predictions download: {e}"))?;
+        self.stream.download(self.core.s.mtp_argmax.slice(0..rows * 8), &mut bytes)?;
         for (p, b) in predictions.iter_mut().zip(bytes.as_chunks::<8>().0) {
             *p = ArgmaxCandidate {
                 value: f32::from_le_bytes([b[0], b[1], b[2], b[3]]),

@@ -204,18 +204,23 @@ fn prefetch_reads_frozen_weights_beside_the_pass() {
         len / 2,
         Some(weights.slice(len / 2..len)),
         len / 2,
+        None,
+        0,
         16,
     )
     .unwrap();
     assert_eq!(launched, Launch::Launched);
     fork.sync().unwrap();
     let launched =
-        k::prefetch_ranges(fork.side(), weights.slice(16..4112), 4096, None, 0, 16).unwrap();
+        k::prefetch_ranges(fork.side(), weights.slice(16..4112), 4096, None, 0, None, 0, 16)
+            .unwrap();
     assert_eq!(launched, Launch::Launched);
     // Ranges the kernel cannot read in 16-byte words are refused.
-    let refused = k::prefetch_ranges(fork.side(), weights.slice(4..4100), 4096, None, 0, 16);
+    let refused =
+        k::prefetch_ranges(fork.side(), weights.slice(4..4100), 4096, None, 0, None, 0, 16);
     assert_eq!(refused.unwrap(), Launch::Unsupported);
-    let refused = k::prefetch_ranges(fork.side(), weights.slice(0..4100), 4100, None, 0, 16);
+    let refused =
+        k::prefetch_ranges(fork.side(), weights.slice(0..4100), 4100, None, 0, None, 0, 16);
     assert_eq!(refused.unwrap(), Launch::Unsupported);
     fork.join().unwrap();
     let mut back = vec![0u8; len];

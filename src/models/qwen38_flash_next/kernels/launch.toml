@@ -64,9 +64,9 @@ params = [
 # not reach outside the declared buffers).
 requires = ["n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
-  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0 },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next"] },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0, with = ["inject_w"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0, with = ["inject_w"] },
 ]
 
 [[launcher]]
@@ -117,8 +117,8 @@ params = [
 # not reach outside the declared buffers).
 requires = ["moe_k >= 1", "moe_k <= 10", "n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
-  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513 },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 4096, moe_k = 10, moe_gate_stride = 1, with = ["inject_w", "mixed_q8", "next"] },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513, with = ["inject_w"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 4096, moe_k = 10, moe_gate_stride = 1, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513, with = ["inject_w"] },
 ]
 

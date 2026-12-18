@@ -442,12 +442,13 @@ impl Pass<'_> {
                 ),
                 "routed F16 down GEMM failed",
             )?;
-        } else if let Some(slot) = (n == 1 && fused_down_input(m, &c))
-            .then(|| {
-                let x = at(&self.s.mixed, r * w.hidden).range(0..w.hidden);
-                self.ctx.held_q8(x_q8, x, 1, c.hidden_size).and_then(|q| q.slot)
-            })
-            .flatten()
+        } else if let Some(slot) =
+            (n == 1 && !self.ctx.route.gated_ready && fused_down_input(m, &c))
+                .then(|| {
+                    let x = at(&self.s.mixed, r * w.hidden).range(0..w.hidden);
+                    self.ctx.held_q8(x_q8, x, 1, c.hidden_size).and_then(|q| q.slot)
+                })
+                .flatten()
         {
             // One token: the gated launch also quantizes the down input
             // (Gufo #1712).
@@ -485,31 +486,35 @@ impl Pass<'_> {
                     self.s.up_e.at(r * w.used * w.expert_ff),
                 ],
             );
-            self.ctx.gated_experts(
-                &m.gate_exps,
-                &m.up_exps,
-                at(&self.s.mixed, r * w.hidden),
-                self.s.ids.slice(ids_at..ids_at + slots),
-                gate_e,
-                up_e,
-                n,
-                used,
-                x_q8,
-            )?;
+            if !self.ctx.route.gated_ready {
+                self.ctx.gated_experts(
+                    &m.gate_exps,
+                    &m.up_exps,
+                    at(&self.s.mixed, r * w.hidden),
+                    self.s.ids.slice(ids_at..ids_at + slots),
+                    gate_e,
+                    up_e,
+                    n,
+                    used,
+                    x_q8,
+                )?;
+            }
             // The down projection sees one (token, slot) row per expert ID.
             let ([gate_e], [down_e]) = self.s.phase.views(
                 [self.s.gate_e.at(r * w.used * w.expert_ff)],
                 [self.s.down_e.at(r * w.used * w.hidden)],
             );
-            self.ctx.experts(
-                &m.down_exps,
-                gate_e,
-                self.s.ids.slice(ids_at..ids_at + slots),
-                down_e,
-                slots as u32,
-                1,
-                n,
-            )?;
+            if !self.ctx.route.down_ready {
+                self.ctx.experts(
+                    &m.down_exps,
+                    gate_e,
+                    self.s.ids.slice(ids_at..ids_at + slots),
+                    down_e,
+                    slots as u32,
+                    1,
+                    n,
+                )?;
+            }
         }
         // The epilogue reads the shared expert's output (`JoinSide`).
         if let Some(fork) = side {

@@ -370,8 +370,17 @@ impl Pass<'_> {
     /// another format keeps the separate kernels (`FusedMixer`).
     pub(crate) fn fused_mixer(&self, m: &Mixer, n: u32) -> bool {
         let c = self.c();
-        !self.ctx.matrix_rows(n)
-            && n <= VEC_BATCH
+        // A multi-session batch keeps every row's decode arithmetic up to
+        // FUSED_MIXER_ROWS (its batched projections match the scalar rows);
+        // at rank 320 (a second Q8 block per lane) the wider launches
+        // measured slower (Gufo #2035).
+        let limit = if self.ctx.route.batch_mixer_rows && c.hc_low_rank <= 256 {
+            FUSED_MIXER_ROWS
+        } else {
+            VEC_BATCH
+        };
+        !self.ctx.route.prefill
+            && n <= limit
             && c.hc_count == 4
             && matches!((c.hidden_size, c.hc_low_rank), (2560, 320) | (2048, 256))
             && m.down.format() == GgmlType::Q8_0
@@ -424,7 +433,11 @@ impl Pass<'_> {
         // projection after this mixer (Gufo #1459, `HcFusedMix::next`).
         let next = self.mix_next.and_then(|next| prefetch_range(next, MIX_NEXT_BYTES));
         let next_bytes = next.as_ref().map_or(0, |next| next.len());
-        let mixed_q8 = Some(mixed_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hidden)));
+        // Past a vector batch the projections that follow quantize their own
+        // input (Gufo #2035).
+        let vec_rows = p.n <= VEC_BATCH;
+        let mixed_q8 =
+            vec_rows.then(|| mixed_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hidden)));
         let xn_q8 = xn_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hc));
         let stream = self.ctx.stream;
         let ops = self.ctx.ops;
@@ -504,8 +517,11 @@ impl Pass<'_> {
         self.ctx.route.inject_fused = None;
         self.ctx.stage.q8t_src = None;
         self.ctx.stage.half_src = None;
-        self.ctx.record_q8(mixed_slot, at(&self.s.mixed, r * w.hidden), p.n, hidden);
-        self.ctx.route.mixed_q8 = Some(mixed_slot);
+        self.ctx.route.mixed_q8 = None;
+        if vec_rows {
+            self.ctx.record_q8(mixed_slot, at(&self.s.mixed, r * w.hidden), p.n, hidden);
+            self.ctx.route.mixed_q8 = Some(mixed_slot);
+        }
         self.ctx.route.inject_parts =
             if fused_inject.is_some() { k::inject_parts(hidden) } else { 1 };
         if let Some(inject_w) = inject_w.filter(|_| fused_inject.is_none()) {
@@ -584,7 +600,6 @@ impl Pass<'_> {
         // F32 MoE epilogue the MoE left (Gufo #1459); otherwise that epilogue
         // runs first.
         let fuse_next = fuse
-            && !self.ctx.matrix_rows(n)
             && match (gamma, next) {
                 (Some(gamma), Some(next)) => {
                     gamma.view().address() == next.norm.view().address()
@@ -596,7 +611,7 @@ impl Pass<'_> {
         if moe_vec && !fuse_next {
             self.pending_moe_epilogue(n)?;
         }
-        let xn_half = self.wide_mixer && self.ctx.matrix_rows(n) && gamma.is_some();
+        let xn_half = !fuse_next && self.wide_mixer && self.ctx.matrix_rows(n) && gamma.is_some();
         self.ctx.route.xn_half = xn_half;
         self.ctx.route.xn_q8 = None;
         self.ctx.route.inject_fused = None;

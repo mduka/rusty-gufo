@@ -421,6 +421,39 @@ pub struct Spec {
     /// `dflash.attention.causal`: block-causal attention.
     pub causal: bool,
     pub mask: u32,
+    /// The metadata keys the GGUF omits, whose defaults apply (Gufo #2110):
+    /// `dflash.target_feature`, `dflash.attention.causal` and
+    /// `dflash.rope.freq_base`.
+    pub defaulted: [bool; 3],
+}
+
+/// The metadata keys [`Spec::defaulted`] reports, in its order.
+const DEFAULTED_KEYS: [&str; 3] =
+    ["dflash.target_feature", "dflash.attention.causal", "dflash.rope.freq_base"];
+
+/// `value` as a C++ stream writes a float by default (`%g`: six significant
+/// digits, trailing zeros dropped, an exponent of at least two digits below
+/// 1e-4 and from 1e6).
+fn stream_float(value: f32) -> String {
+    let value = f64::from(value);
+    if value == 0.0 || !value.is_finite() {
+        return if value.is_nan() { "nan".into() } else { format!("{value}") };
+    }
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let trim = |s: &str| {
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    if !(-4..6).contains(&exponent) {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{}e{sign}{:02}", trim(mantissa), exponent.abs());
+    }
+    trim(&format!("{value:.*}", (5 - exponent) as usize))
 }
 
 impl Spec {
@@ -457,7 +490,8 @@ impl Spec {
             Some(Value::IntArray(v)) => v.clone(),
             _ => Vec::new(),
         };
-        let feature = match r.string("dflash.target_feature").unwrap_or_default() {
+        let named = r.string(DEFAULTED_KEYS[0]).unwrap_or_default();
+        let mut feature = match named {
             b"hc_mixed" => Feature::MixedRead,
             b"" | b"stream_mean" => Feature::StreamMean,
             other => {
@@ -467,10 +501,11 @@ impl Spec {
                 ));
             }
         };
-        let theta = r.f32("dflash.rope.freq_base").unwrap_or(1e4);
+        let (causal, theta) = (r.bool(DEFAULTED_KEYS[1]), r.f32(DEFAULTED_KEYS[2]));
+        let defaulted = [named.is_empty(), causal.is_none(), theta.is_none()];
+        let (causal, theta) = (causal.unwrap_or(false), theta.unwrap_or(1e4));
         let eps = r.f32("dflash.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
         let softcap = r.f32("dflash.final_logit_softcapping").unwrap_or(0.0);
-        let causal = r.bool("dflash.attention.causal").unwrap_or(false);
         let hyper = [
             ("dflash.block_count", LAYERS),
             ("dflash.block_size", BLOCK),
@@ -482,6 +517,13 @@ impl Spec {
         ];
         if hyper.iter().any(|&(key, want)| dim(key) != want) || !shape.known() {
             return Err("unsupported DFlash2 hyperparameters".into());
+        }
+        // Without the key, a drafter reads its checkpoint's feature:
+        // RadixArk's Qwen4-35B-A3B drafter, the only one of its shape, reads
+        // the mixed read (Unsloth's GGUF of it omits the key); Flash-Next's,
+        // the stream mean (Gufo #2110).
+        if named.is_empty() && shape == d2::QWEN4_SHAPE {
+            feature = Feature::MixedRead;
         }
         if shape.embd != target.width as usize {
             return Err(format!(
@@ -506,7 +548,39 @@ impl Spec {
         if !target.vocab.is_multiple_of(16) {
             return Err("target vocabulary not a multiple of 16".into());
         }
-        Ok(Self { shape, target_layers, feature, theta, eps, softcap, causal, mask })
+        Ok(Self { shape, target_layers, feature, theta, eps, softcap, causal, mask, defaulted })
+    }
+
+    /// The metadata keys whose defaults apply, comma-separated, or "none"
+    /// (`Dflash2Metadata::Defaulted`).
+    pub fn defaulted_keys(&self) -> String {
+        let keys: Vec<&str> = DEFAULTED_KEYS
+            .iter()
+            .zip(self.defaulted)
+            .filter(|(_, d)| *d)
+            .map(|(k, _)| *k)
+            .collect();
+        if keys.is_empty() { "none".into() } else { keys.join(",") }
+    }
+
+    /// The load line the drafter reports (`Dflash2Metadata::Info`, logged
+    /// as `gufo.dflash2`, Gufo #2110).
+    pub fn info(&self) -> String {
+        let layers: Vec<String> = self.target_layers.iter().map(u32::to_string).collect();
+        format!(
+            "event=dflash2_load target_feature={} causal={} rope_theta={} target_layers={} \
+             width={} block={BLOCK} mask_id={} defaulted={}",
+            match self.feature {
+                Feature::MixedRead => "hc_mixed",
+                Feature::StreamMean => "stream_mean",
+            },
+            self.causal,
+            stream_float(self.theta),
+            layers.join(","),
+            self.shape.embd,
+            self.mask,
+            self.defaulted_keys()
+        )
     }
 }
 
@@ -1392,6 +1466,7 @@ impl Dflash2 {
         stream: &Stream,
         req: &mut [Request],
         states: &mut [&mut State],
+        queued: Option<&dyn Fn()>,
     ) -> Result<(), String> {
         let ns = req.len();
         if !(1..=S).contains(&ns) || states.len() != ns {
@@ -1530,7 +1605,7 @@ impl Dflash2 {
             let rings: Vec<_> = states.iter().map(|st| (&st.k[..], &st.v[..])).collect();
             pass_body(stream, &fixed, &plan, &rings, quant, blk).map_err(message)?;
         }
-        select(stream, softcap, req, &plan, blk, h_out)
+        select(stream, softcap, req, &plan, blk, h_out, queued)
     }
 }
 
@@ -2060,6 +2135,7 @@ fn select(
     plan: &Plan,
     blk: &mut Block,
     h_out: &mut PinnedBuffer<u32>,
+    queued: Option<&dyn Fn()>,
 ) -> Result<(), String> {
     let (hrows, off) = (plan.hrows, &plan.off);
     let nids = hrows * TOP_K;
@@ -2175,6 +2251,9 @@ fn select(
         }
         dl.finish().map_err(|e| e.to_string())?;
     }
+    if let Some(queued) = queued {
+        queued();
+    }
     stream.synchronize().map_err(|e| format!("propose sync: {e}"))?;
     let host = h_out.host().map_err(|e| e.to_string())?;
     for (g, rq) in req.iter_mut().enumerate() {
@@ -2203,6 +2282,189 @@ fn select(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tests/families/qwen/qwen4exp/dflash2_metadata_test.cpp`'s fixture.
+    struct Fixture {
+        flash_next: bool,
+        feature: Option<&'static str>,
+        causal: Option<bool>,
+        theta: Option<f32>,
+        layers: Vec<i32>,
+        block: u32,
+        mask: Option<i32>,
+    }
+
+    impl Default for Fixture {
+        fn default() -> Self {
+            Self {
+                flash_next: false,
+                feature: Some("hc_mixed"),
+                causal: Some(true),
+                theta: Some(500_000.0),
+                layers: vec![20, 24, 28, 32, 36],
+                block: 8,
+                mask: Some(123),
+            }
+        }
+    }
+
+    fn resolve(f: &Fixture, width: u32) -> Result<Spec, String> {
+        let mut kv = Vec::new();
+        let mut count = 0u64;
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let mut entry = |kv: &mut Vec<u8>, key: &str, ty: u32, value: &[u8]| {
+            text(kv, key);
+            kv.extend_from_slice(&ty.to_le_bytes());
+            kv.extend_from_slice(value);
+            count += 1;
+        };
+        let mut string = Vec::new();
+        text(&mut string, "dflash");
+        entry(&mut kv, "general.architecture", 8, &string);
+        let fnx = f.flash_next;
+        for (key, value) in [
+            ("dflash.embedding_length", if fnx { 2560 } else { 2048 }),
+            ("dflash.attention.head_count", if fnx { 32 } else { 16 }),
+            ("dflash.attention.head_count_kv", if fnx { 8 } else { 2 }),
+            ("dflash.feed_forward_length", if fnx { 7680 } else { 6144 }),
+            ("dflash.block_count", 5),
+            ("dflash.block_size", f.block),
+            ("dflash.conv_kernel_size", 2),
+            ("dflash.conv_group_size", 16),
+            ("dflash.selector_rank", 256),
+            ("dflash.selector_top_k", 16),
+            ("dflash.attention.sliding_window", 2048),
+        ] {
+            entry(&mut kv, key, 4, &value.to_le_bytes());
+        }
+        // uint32 for Flash-Next, int32 for Qwen4, as the C++ fixture.
+        let (ty, layers): (u32, Vec<i32>) =
+            if fnx { (4, vec![6, 16, 26, 36, 46]) } else { (5, f.layers.clone()) };
+        let mut array = ty.to_le_bytes().to_vec();
+        array.extend_from_slice(&(layers.len() as u64).to_le_bytes());
+        layers.iter().for_each(|l| array.extend_from_slice(&l.to_le_bytes()));
+        entry(&mut kv, "dflash.target_layers", 9, &array);
+        if let Some(feature) = f.feature {
+            let mut string = Vec::new();
+            text(&mut string, feature);
+            entry(&mut kv, "dflash.target_feature", 8, &string);
+        }
+        if let Some(causal) = f.causal {
+            entry(&mut kv, "dflash.attention.causal", 7, &[u8::from(causal)]);
+        }
+        if let Some(theta) = f.theta {
+            entry(&mut kv, "dflash.rope.freq_base", 6, &theta.to_le_bytes());
+        }
+        if let Some(mask) = f.mask {
+            entry(&mut kv, "tokenizer.ggml.mask_token_id", 5, &mask.to_le_bytes());
+        }
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&kv);
+        text(&mut b, "selector_hidden.weight");
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        b.resize(b.len().next_multiple_of(32) + 32, 0);
+        let r = Gguf::parse(&b).unwrap();
+        Spec::of(&r, Target { width, layers: 48, vocab: 256 })
+    }
+
+    #[test]
+    fn drafter_metadata_resolves_with_its_defaults_and_reports_them() {
+        let mixed = resolve(&Fixture::default(), 2048).unwrap();
+        assert_eq!(
+            mixed.info(),
+            "event=dflash2_load target_feature=hc_mixed causal=true rope_theta=500000 \
+             target_layers=20,24,28,32,36 width=2048 block=8 mask_id=123 defaulted=none"
+        );
+        let flash = Fixture {
+            flash_next: true,
+            feature: Some("stream_mean"),
+            causal: Some(false),
+            theta: Some(10_000.0),
+            ..Fixture::default()
+        };
+        let mean = resolve(&flash, 2560).unwrap();
+        assert!(mean.feature == Feature::StreamMean && !mean.causal);
+        assert_eq!(mean.target_layers[4], 46);
+        // Unsloth's GGUF of the Qwen4 drafter omits the feature: it still
+        // reads the mixed read.
+        let mut missing =
+            Fixture { feature: None, causal: None, theta: None, ..Fixture::default() };
+        assert_eq!(
+            resolve(&missing, 2048).unwrap().info(),
+            "event=dflash2_load target_feature=hc_mixed causal=false rope_theta=10000 \
+             target_layers=20,24,28,32,36 width=2048 block=8 mask_id=123 \
+             defaulted=dflash.target_feature,dflash.attention.causal,dflash.rope.freq_base"
+        );
+        let explicit = Fixture { feature: Some("stream_mean"), ..Fixture::default() };
+        assert_eq!(resolve(&explicit, 2048).unwrap().feature, Feature::StreamMean);
+        missing.flash_next = true;
+        let legacy = resolve(&missing, 2560).unwrap();
+        assert!(legacy.feature == Feature::StreamMean && !legacy.causal && legacy.theta == 1e4);
+        let causal = Fixture { causal: None, ..Fixture::default() };
+        assert_eq!(resolve(&causal, 2048).unwrap().defaulted_keys(), "dflash.attention.causal");
+
+        let reject = |f: Fixture, width: u32, expected: &str| {
+            assert_eq!(resolve(&f, width).err().as_deref(), Some(expected));
+        };
+        reject(
+            Fixture { feature: Some("bad"), ..Fixture::default() },
+            2048,
+            "unsupported DFlash2 target feature bad",
+        );
+        reject(
+            Fixture { block: 4, ..Fixture::default() },
+            2048,
+            "unsupported DFlash2 hyperparameters",
+        );
+        reject(Fixture::default(), 2560, "DFlash2 width 2048 is not the target's hidden size 2560");
+        for layers in [
+            vec![],
+            vec![1, 2, 3, 4],
+            vec![0, 2, 3, 4, 5],
+            vec![1, 2, 2, 4, 5],
+            vec![1, 3, 2, 4, 5],
+            vec![1, 2, 3, 4, 48],
+        ] {
+            reject(
+                Fixture { layers, ..Fixture::default() },
+                2048,
+                "unsupported DFlash2 target layers",
+            );
+        }
+        for mask in [None, Some(-1), Some(256)] {
+            reject(
+                Fixture { mask, ..Fixture::default() },
+                2048,
+                "DFlash2 mask token outside the vocabulary",
+            );
+        }
+    }
+
+    #[test]
+    fn floats_print_as_a_cpp_stream_does() {
+        for (value, text) in [
+            (500_000.0, "500000"),
+            (10_000.0, "10000"),
+            (1e7, "1e+07"),
+            (1e6, "1e+06"),
+            (5e6, "5e+06"),
+            (1_234_567.0, "1.23457e+06"),
+            (0.5, "0.5"),
+            (1e-5, "1e-05"),
+            (0.0, "0"),
+        ] {
+            assert_eq!(stream_float(value), text);
+        }
+    }
 
     #[test]
     fn window_header_is_the_cpp_struct() {

@@ -19,6 +19,7 @@ use gufo_hip::{
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 use gufo_qwen4exp_kernels as k;
 
+use crate::c12;
 use crate::config::Config;
 use crate::reencode;
 use crate::weights::{LayerRefs, MixerKind, MixerRefs, ModelTensors, MtpTensors, TensorRef};
@@ -44,6 +45,31 @@ pub struct Matrix {
     pub rows: u32,
     pub cols: u32,
     pub experts: u32,
+    /// The lossless 12.25-bit copy decode rows read instead (a BF16
+    /// projection's, Gufo #2002: `DeviceTensor::c12`); never on a slice of
+    /// the matrix's rows.
+    pub c12: Option<C12Copy>,
+}
+
+/// A BF16 projection's 12.25-bit copy ([`crate::c12`]): its rows, then the
+/// table of the blocks it keeps whole, in one allocation as the C++ upload
+/// makes it (`AddBf16C12`).
+#[derive(Clone)]
+pub struct C12Copy {
+    bytes: DeviceTensor<u8>,
+    rows_bytes: usize,
+}
+
+impl C12Copy {
+    /// The copy's rows (49 bytes per 32 weights).
+    pub fn rows(&self) -> DeviceSlice<'_, u8> {
+        self.bytes.slice(0..self.rows_bytes)
+    }
+
+    /// The escaped blocks' table, with its unused room.
+    pub fn side(&self) -> DeviceSlice<'_, u8> {
+        self.bytes.slice(self.rows_bytes..self.bytes.len())
+    }
 }
 
 impl Matrix {
@@ -75,6 +101,7 @@ impl Matrix {
             rows,
             cols: self.cols,
             experts: 1,
+            c12: None,
         })
     }
 
@@ -91,6 +118,7 @@ impl Matrix {
             rows,
             cols: self.cols,
             experts: 1,
+            c12: None,
         })
     }
 
@@ -102,7 +130,7 @@ impl Matrix {
     }
 
     fn quant(weights: QuantTensor, rows: u64, cols: u64, experts: u64) -> Self {
-        Self { weights, rows: rows as u32, cols: cols as u32, experts: experts as u32 }
+        Self { weights, rows: rows as u32, cols: cols as u32, experts: experts as u32, c12: None }
     }
 
     /// A copy of the matrix in its own memory whose first weight is a NaN
@@ -125,7 +153,7 @@ impl Matrix {
         let mut copy = stream.alloc_persistent::<u8>(host.len()).map_err(error)?;
         stream.upload_blocking(&host, copy.as_mut_slice()).map_err(error)?;
         let weights = QuantTensor::new(copy.freeze(stream).map_err(error)?, self.format());
-        Ok(Self { weights, ..*self })
+        Ok(Self { weights, rows: self.rows, cols: self.cols, experts: self.experts, c12: None })
     }
 }
 
@@ -288,7 +316,7 @@ impl DraftExtensionRows {
             .weights
             .tail(first as usize * row_bytes)?
             .head(count as usize * row_bytes + TAIL)?;
-        Some(Matrix { weights, rows: count, cols: self.rows.cols, experts: 1 })
+        Some(Matrix { weights, rows: count, cols: self.rows.cols, experts: 1, c12: None })
     }
 
     /// Calls `run(first, count)` for each maximal run of consecutive groups
@@ -323,7 +351,7 @@ impl DraftExtensionRows {
 /// weight): per 32 weights eight bytes of codes and one scale byte, and one
 /// scale per row. Greedy draft steps find their argmax candidates in it and
 /// rescore only those (`DeviceModel::draft_sketch`); each executor keeps the
-/// two counters of its launches.
+/// counters of its launches.
 pub struct DraftSketch {
     pub codes: DeviceTensor<u8>,
     pub scales: DeviceTensor<u8>,
@@ -622,6 +650,9 @@ impl DeviceModel {
 /// A tensor queued with a group's loader, redeemed once it finished.
 enum Queued {
     Matrix(Pending<u8>, GgmlType, u64, u64, u64),
+    /// A BF16 projection that also keeps its 12.25-bit copy, encoded on the
+    /// host from the mapped rows.
+    MatrixC12(Pending<u8>, TensorRef),
     Vector(Pending<f32>),
     /// F32 stacks narrowed to F16 after loading.
     Narrow(Pending<f32>, u64, u64),
@@ -804,6 +835,13 @@ impl<'s> Uploader<'s> {
                     let tensor = loaded.get(pending);
                     matrix =
                         Some(Matrix::quant(QuantTensor::new(tensor, format), rows, cols, experts));
+                }
+                Queued::MatrixC12(pending, t) => {
+                    let tensor = loaded.get(pending);
+                    let mut m =
+                        Matrix::quant(QuantTensor::new(tensor, t.ty), t.rows, t.cols, t.experts);
+                    m.c12 = self.c12_copy(&t)?;
+                    matrix = Some(m);
                 }
                 Queued::Vector(pending) => vector = Some(loaded.get(pending)),
                 Queued::Narrow(pending, rows, cols) => {
@@ -1037,6 +1075,32 @@ impl<'s> Uploader<'s> {
         }
     }
 
+    /// The 12.25-bit copy of the BF16 projection `t` (`AddBf16C12`): its
+    /// rows, then room for 1 % of its blocks and 16 more kept whole. None,
+    /// with nothing allocated, when more blocks need that room; the C++
+    /// upload allocates and counts the room before it encodes.
+    fn c12_copy(&mut self, t: &TensorRef) -> Result<Option<C12Copy>, String> {
+        let (rows, cols) = (t.rows as usize, t.cols as usize);
+        let encoded = c12::encode_bf16(self.encoded(t)?, rows, cols);
+        self.release(t);
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let error = |e: gufo_hip::HipError| format!("upload failed for {}: {e}", t.name);
+        let rows_bytes = encoded.rows.len();
+        let total = rows_bytes + c12::side_capacity(rows, cols) * 32 * 2;
+        let mut buffer = self.stream.alloc_persistent::<u8>(total).map_err(error)?;
+        self.stream.upload(&encoded.rows, buffer.slice_mut(0..rows_bytes)).map_err(error)?;
+        if !encoded.side.is_empty() {
+            let side: Vec<u8> = encoded.side.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.stream
+                .upload(&side, buffer.slice_mut(rows_bytes..rows_bytes + side.len()))
+                .map_err(error)?;
+        }
+        self.resident_bytes += total;
+        Ok(Some(C12Copy { bytes: buffer.freeze(self.stream).map_err(error)?, rows_bytes }))
+    }
+
     /// `host` in device memory, followed by [`TAIL`] zero bytes.
     fn upload_padded(&mut self, host: &[u8]) -> Result<DeviceTensor<u8>, String> {
         let error = |e: gufo_hip::HipError| format!("weight upload failed: {e}");
@@ -1265,6 +1329,20 @@ impl Group<'_, '_> {
     fn projection(&mut self, t: &TensorRef) -> Result<Slot, String> {
         if matches!(t.ty, GgmlType::Q6K | GgmlType::Q5K) && t.experts == 1 {
             return self.q8_0(t);
+        }
+        // Wide BF16 projections (the PLE key and value rows) also keep a
+        // 12.25-bit copy for decode rows (Gufo #2002).
+        if t.ty == GgmlType::Bf16
+            && c12::keeps_copy(t.rows as usize, t.cols as usize, t.experts as usize)
+        {
+            let file = Arc::clone(self.file(t)?);
+            let pending = self
+                .loader
+                .add_parts::<u8>(&[(&file, t.offset, t.bytes)], TAIL)
+                .map_err(|e| Self::fail(t, e))?;
+            self.up.resident_bytes += t.bytes + TAIL;
+            self.up.max_half_cols = self.up.max_half_cols.max(t.cols as usize);
+            return Ok(Slot(self.push(Queued::MatrixC12(pending, t.clone()))));
         }
         self.matrix(t)
     }

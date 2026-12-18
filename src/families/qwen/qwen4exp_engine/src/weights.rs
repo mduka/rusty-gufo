@@ -342,6 +342,7 @@ impl MtpTensors {
         }
         config.vocab_size = trunk.vocab_size;
         let mut b = Binder::new(shards);
+        b.mtp_block = true;
         // The draft block is a full-attention layer at index num_layers.
         let block = b.layer(&config, config.num_layers, false, false, true);
         b.finish()?;
@@ -354,6 +355,9 @@ impl MtpTensors {
 struct Binder<'s, 'a> {
     index: HashMap<&'a str, (usize, &'s Tensor<'a>)>,
     error: Option<String>,
+    /// Binding an MTP draft block: a rejected format points at the
+    /// `--mtp-model` sidecar (Gufo #2034).
+    mtp_block: bool,
 }
 
 impl<'s, 'a> Binder<'s, 'a> {
@@ -364,7 +368,7 @@ impl<'s, 'a> Binder<'s, 'a> {
                 index.insert(t.name, (shard, t));
             }
         }
-        Self { index, error: None }
+        Self { index, error: None, mtp_block: false }
     }
 
     fn fail(&mut self, message: String) {
@@ -417,7 +421,14 @@ impl<'s, 'a> Binder<'s, 'a> {
         let row_bytes = t.ty.encoded_bytes(cols);
         let size = row_bytes.and_then(|r| r.checked_mul(rows)?.checked_mul(experts));
         if !types.contains(&t.ty) || size != Some(t.bytes as u64) {
-            self.fail(format!("tensor {name} has unsupported format {}", t.ty.name()));
+            let mut message = format!("tensor {name} has unsupported format {}", t.ty.name());
+            if self.mtp_block {
+                message.push_str(
+                    " for the MTP draft block: gufo cannot run MTP drafts in this quantization. \
+                     Pass --mtp-model with the model's Q8_0 MTP sidecar.",
+                );
+            }
+            self.fail(message);
             return None;
         }
         Some(TensorRef {
@@ -716,5 +727,123 @@ impl<'s, 'a> Binder<'s, 'a> {
             moe: moe?,
             nextn: nextn?,
         })
+    }
+}
+
+/// `tests/families/qwen/qwen4exp/mtp_format_reject_test.cpp` (Gufo #2034):
+/// synthetic GGUFs on the Flash-Next geometry.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GGUF with `block_count` trunk layers' metadata (`nextn` adds the
+    /// key a draft-shaped file carries) and `tensors` (name, dims, ggml type
+    /// id, bytes) laid out in order.
+    fn gguf(block_count: u32, nextn: bool, tensors: &[(&str, [u64; 2], u32, usize)]) -> Vec<u8> {
+        let text = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        let mut kv = Vec::new();
+        let mut count = 0u64;
+        let mut u32_kv = |kv: &mut Vec<u8>, key: &str, value: u32| {
+            text(kv, key);
+            kv.extend_from_slice(&4u32.to_le_bytes());
+            kv.extend_from_slice(&value.to_le_bytes());
+            count += 1;
+        };
+        for (key, value) in [
+            ("block_count", block_count),
+            ("embedding_length", 2560),
+            ("context_length", 262_144),
+            ("hyper_connection.count", 4),
+            ("hyper_connection.low_rank", 320),
+            ("full_attention_interval", 4),
+            ("attention.head_count", 24),
+            ("attention.head_count_kv", 2),
+            ("attention.key_length", 256),
+            ("rope.dimension_count", 64),
+            ("attention.indexer.head_count", 4),
+            ("attention.indexer.key_length", 128),
+            ("attention.indexer.top_k", 2048),
+            ("ssm.conv_kernel", 4),
+            ("ssm.state_size", 128),
+            ("ssm.group_count", 16),
+            ("ssm.time_step_rank", 48),
+            ("ssm.inner_size", 6144),
+            ("expert_count", 512),
+            ("expert_used_count", 10),
+            ("expert_feed_forward_length", 640),
+            ("expert_shared_feed_forward_length", 640),
+        ] {
+            u32_kv(&mut kv, &format!("qwen4exp.{key}"), value);
+        }
+        if nextn {
+            u32_kv(&mut kv, "qwen4exp.nextn_predict_layers", 1);
+        }
+        text(&mut kv, "general.architecture");
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        text(&mut kv, "qwen4exp");
+        for (key, value) in [
+            ("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f32),
+            ("qwen4exp.rope.freq_base", 1e7),
+        ] {
+            text(&mut kv, key);
+            kv.extend_from_slice(&6u32.to_le_bytes());
+            kv.extend_from_slice(&value.to_le_bytes());
+        }
+        let ratios: Vec<u64> = (0..block_count).map(|i| if i % 4 == 3 { 4 } else { 0 }).collect();
+        for (key, values) in [
+            ("qwen4exp.rope.dimension_sections", vec![11u64, 11, 10, 0]),
+            ("qwen4exp.attention.compress_ratios", ratios),
+        ] {
+            text(&mut kv, key);
+            kv.extend_from_slice(&9u32.to_le_bytes());
+            kv.extend_from_slice(&10u32.to_le_bytes());
+            kv.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            values.iter().for_each(|v| kv.extend_from_slice(&v.to_le_bytes()));
+        }
+        count += 5;
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        b.extend_from_slice(&count.to_le_bytes());
+        b.extend_from_slice(&kv);
+        let mut offset = 0usize;
+        for &(name, dims, ty, bytes) in tensors {
+            text(&mut b, name);
+            b.extend_from_slice(&2u32.to_le_bytes());
+            dims.iter().for_each(|d| b.extend_from_slice(&d.to_le_bytes()));
+            b.extend_from_slice(&ty.to_le_bytes());
+            b.extend_from_slice(&(offset as u64).to_le_bytes());
+            offset = (offset + bytes).next_multiple_of(32);
+        }
+        b.resize(b.len().next_multiple_of(32) + offset, 0);
+        b
+    }
+
+    #[test]
+    fn an_unsupported_draft_block_format_points_at_the_mtp_sidecar() {
+        // The draft block (index 48) stores its fused HC mixer weight in
+        // Q4_K (ggml type 12), the case of Gufo #1933.
+        const F32: u32 = 0;
+        const Q4_K: u32 = 12;
+        let sidecar = gguf(
+            49,
+            true,
+            &[
+                ("blk.48.hc_attn_norm.weight", [10240, 1], F32, 10240 * 4),
+                ("blk.48.hc_attn_down_inject.weight", [10240, 324], Q4_K, 10240 / 256 * 144 * 324),
+            ],
+        );
+        let trunk = gguf(48, false, &[]);
+        let trunk = Config::from_gguf(&Gguf::parse(&trunk).unwrap(), true).unwrap();
+        let sidecar = Gguf::parse(&sidecar).unwrap();
+        let Err(error) = MtpTensors::bind(std::slice::from_ref(&sidecar), &trunk) else {
+            panic!("a Q4_K draft mixer must be rejected");
+        };
+        for part in ["blk.48.hc_attn_down_inject.weight", "Q4_K", "--mtp-model", "Q8_0"] {
+            assert!(error.contains(part), "the rejection names {part}: {error}");
+        }
     }
 }

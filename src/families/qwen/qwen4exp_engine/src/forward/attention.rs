@@ -258,12 +258,15 @@ impl Pass<'_> {
         }
         // A sparse decode pass runs its whole indexer in one launch (Gufo
         // #1459, `IndexerDecodeFusedKernel`), with the separate launches'
-        // bytes; other passes take those launches.
+        // bytes; other passes take those launches. Rows projected beforehand
+        // (the MTP head's steps and catch-up, batched passes) take it too
+        // since Gufo #2088: up to eight rows, `dense_batch` is `dense`, whose
+        // rows the fused projection reproduces.
         let small =
             |m: &Matrix| matches!(m.format(), GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16);
         let (ik_w, iq_w) = (&a.indexer_k, &a.indexer_q);
         let indexed = control.sparse
-            && !projections_ready
+            && n <= VEC_BATCH
             && !self.ctx.matrix_rows(n)
             && small(ik_w)
             && small(iq_w)

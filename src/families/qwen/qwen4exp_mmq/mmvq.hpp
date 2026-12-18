@@ -1,20 +1,17 @@
 #pragma once
 #include "common.hpp"
+#include "moe_route.hpp"
 
 constexpr int MMVQ_MAX_BATCH_SIZE = 8;
 constexpr int MMVQ_MAX_ROUTED_BATCH = 64;
+// Rows of one grouped Q8_0 gate/up launch (mul_mat_vec_moe_gated).
+constexpr int MMVQ_MAX_Q8_0_GATED_BATCH = 16;
 
 // Resolve the first dense decode function before serving; launches no work.
 int prepare_q8_decode();
 
-// One expert's independent inputs, in groups of eight. The anchor also
-// identifies an inactive slot that must be zeroed.
-struct MoeBatchGroup {
-  int expert;
-  int anchor;
-  int token[MMVQ_MAX_BATCH_SIZE];
-  uint32_t slots[MMVQ_MAX_BATCH_SIZE];
-};
+static_assert(MMVQ_MAX_BATCH_SIZE == kMoeGroupTokens,
+              "gate/up expert groups hold one batch of tokens");
 
 // Tuned routed-vector batch limits for gfx1151.
 constexpr __host__ __device__ int mmvq_moe_max_batch(ggml_type type) {
@@ -29,6 +26,19 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
 // The Q4_K draft head through its two-bit sketch: sketch logits for every
 // row, then mul_mat_vec_q4k_dense<1>'s logit for each row within `margin`
 // of the largest sketch logit. counters: two zeroed words, zero again after.
+// Rows mul_mat_vec_q4k_sketch_rows_dispatch takes per launch; its counters
+// hold 2 + this many words.
+constexpr int kMmvqSketchMaxRows = 8;
+
+// mul_mat_vec_q4k_sketch_dispatch for 1..kMmvqSketchMaxRows rows at K = 2048:
+// each row's logits equal its one-row launch's. counters[2 + t] holds row t's
+// largest sketch logit during the launch, counters[1] the exit count.
+void mul_mat_vec_q4k_sketch_rows_dispatch(
+    const void* codes, const void* scales, const float* row_scales,
+    const void* weights, const block_q8_1* input, float* output,
+    uint32_t* counters, int k, int rows, int tokens, int input_stride,
+    int output_stride, float margin, hipStream_t stream);
+
 void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
                                      const float* row_scales,
                                      const void* weights,
@@ -41,6 +51,23 @@ void mul_mat_vec_q4k_dense_dispatch(const void* weights,
                                     int k, int rows, int tokens,
                                     int input_stride, hipStream_t stream);
 void mul_mat_vec_q6k_dense_dispatch(const void* weights,
+                                    const block_q8_1* input, float* output,
+                                    int k, int rows, int tokens,
+                                    int input_stride, hipStream_t stream);
+// The down projection of moe_vector_projection's by_expert route over runs of
+// slots sharing an expert, each expert row decoded once per run. Returns
+// false when the shape keeps mul_mat_vec_moe_dispatch's per-slot kernel.
+// runs: 1 + slots ints of scratch.
+bool mul_mat_vec_moe_down_runs_dispatch(
+    const void* weights, ggml_type type, const block_q8_1* input,
+    const int32_t* sorted_ids, const int32_t* slot_of_rank, int32_t* runs,
+    float* output, int k, int rows, int slots, int input_stride,
+    hipStream_t stream, bool runs_ready = false);
+extern int g_moe_down_route;
+
+/// Inputs per launch of mul_mat_q6k_head_wmma_dispatch.
+constexpr int kQ6KHeadWmmaTokens = 32;
+void mul_mat_q6k_head_wmma_dispatch(const void* weights,
                                     const block_q8_1* input, float* output,
                                     int k, int rows, int tokens,
                                     int input_stride, hipStream_t stream);
@@ -72,7 +99,8 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
                            const block_q8_1* input, const int32_t* ids,
                            int32_t* groups, float* output, int k, int rows,
                            int tokens, int experts_used, int input_stride,
-                           hipStream_t stream, MoeDownQ8 down_q8 = {});
+                           hipStream_t stream, MoeDownQ8 down_q8 = {},
+                           bool groups_ready = false);
 
 // Rows over MMVQ_MAX_BATCH_SIZE: experts shared by 2..8 rows read their
 // weights once; experts a single row uses take one wave32 per four rows. Both

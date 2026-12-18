@@ -941,6 +941,14 @@ fn start_flash_next(
             .then(|| options.vision_model.clone().into()),
         enable_yarn: options.enable_yarn,
     })?;
+    if let Some(line) = runner.engine().dflash2_load_line() {
+        logging::info("gufo.dflash2", line);
+    }
+    match runner.engine().ngram_table_line() {
+        Some((true, line)) => logging::warn("loader", line),
+        Some((false, line)) => logging::info("loader", line),
+        None => {}
+    }
     let expanded = runner.engine().expanded_q8_0_tensors();
     if expanded != 0 {
         logging::warn(
@@ -1022,6 +1030,14 @@ fn start_qwen4(
             .then(|| options.vision_model.clone().into()),
         enable_yarn: options.enable_yarn,
     })?;
+    if let Some(line) = runner.engine().dflash2_load_line() {
+        logging::info("gufo.dflash2", line);
+    }
+    match runner.engine().ngram_table_line() {
+        Some((true, line)) => logging::warn("loader", line),
+        Some((false, line)) => logging::info("loader", line),
+        None => {}
+    }
     let expanded = runner.engine().expanded_q8_0_tensors();
     if expanded != 0 {
         logging::warn(

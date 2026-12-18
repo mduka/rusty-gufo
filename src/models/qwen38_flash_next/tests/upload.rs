@@ -134,4 +134,9 @@ fn the_artifact_uploads_with_its_mtp_block() {
         assert_eq!(embedding, source[..half]);
         assert_eq!(hidden, source[half..]);
     }
+    // The Q8_0 PLE key and value take no 12.25-bit copy (Gufo #2002 copies
+    // BF16 projections only).
+    let ple = device.layers.iter().find_map(|l| l.ple.as_ref()).unwrap();
+    assert_eq!(ple.key.format(), GgmlType::Q8_0);
+    assert!(ple.key.c12.is_none() && ple.value.c12.is_none());
 }

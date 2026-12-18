@@ -25,6 +25,8 @@ gufo-hip = { workspace = true, features = ["cache"] }
 # Session state declarations of the demand-mapped K/V.
 gufo-mem.workspace = true
 libc.workspace = true
+# The n-gram table's storage classification and resident load (Gufo #1901).
+rustix.workspace = true
 # The draft identity of the model file's own MTP block.
 sha2.workspace = true
 # The shared qwen4exp kernels; each model passes its operator table.

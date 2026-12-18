@@ -13,6 +13,7 @@
 
 pub mod batch;
 mod borrowed;
+pub mod c12;
 pub mod checkpoint;
 pub mod config;
 pub mod continuation;
@@ -35,6 +36,7 @@ pub mod runner;
 pub mod script_extension;
 pub mod snapshot;
 pub mod state;
+pub mod storage;
 pub mod weights;
 
 /// One whole-model load at a time among the library's GPU tests: `cargo test`

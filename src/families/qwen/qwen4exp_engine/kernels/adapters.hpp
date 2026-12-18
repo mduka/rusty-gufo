@@ -23,6 +23,15 @@ namespace gufo::models::qwen4exp::rocm {
 void NarrowToHalf(const float* x, __half* out, std::size_t count,
                   hipStream_t stream);
 
+/// SmallGemmC12 of a copy given as its rows and its escaped-block table of
+/// `side_bytes` (a BF16 copy with `bf16`). False, launching nothing, for a
+/// table under one block or a shape SmallGemmC12 does not take.
+[[nodiscard]] bool SmallGemmC12Rows(const void* rows, const void* side,
+                                    std::size_t side_bytes, bool bf16,
+                                    const float* x, float* out,
+                                    std::uint32_t n_tokens, std::uint32_t m,
+                                    std::uint32_t k, hipStream_t stream);
+
 /// PleConv with the rollback rows as a list: `snapshot_count` rows of
 /// [(kernel - 1) * dilation][channels], none for a plain forward. False,
 /// launching nothing, when the rows cannot hold every proper prefix.
@@ -168,25 +177,31 @@ void ExpandRes16Rows(const void* src, float* dst, std::size_t count,
 /// it brings no state rows, and its conv rows, if any, cover every proper
 /// prefix. The descriptors go to `items_slot` (eight of 232 bytes): memory
 /// the host addresses at its device address and that no queued work still
-/// reads.
+/// reads. Request i's output rows are `out`'s rows from `out_row[i]`
+/// (`out_rows` in all); with `out_q8`, every output row's unpadded Q8_1 row
+/// (quantize_q8_1's bytes) lands at the same row of it (Gufo #2018). With
+/// `fused_state` (`count` zeroed blocks of GdnFusedStateBytes(), left zero
+/// by every completed launch), the requests run in one launch with the same
+/// bytes (Gufo #2035).
 /// False, launching nothing, when a request brings rows without the full
-/// state, or too few rows.
+/// state, or too few rows, or rows past `out_rows`.
 [[nodiscard]] bool GatedDeltaNetBatchRows(
     void* items_slot, const float* const* qkv, std::uint32_t qkv_stride,
     const float* const* z, std::uint32_t z_stride,
     const float* const* alpha_beta, const float* conv_w, const float* a,
     const float* dt, const float* norm_w, float* const* conv_state,
     float* const* conv_scratch, float* const* qn, float* const* kn,
-    float* const* raw, float* const* state, float* const* out,
-    float* const* state_0, float* const* state_1, float* const* state_2,
-    float* const* state_3, float* const* state_4, float* const* state_5,
-    float* const* state_6, float* const* conv_0, float* const* conv_1,
-    float* const* conv_2, float* const* conv_3, float* const* conv_4,
-    float* const* conv_5, float* const* conv_6, float* const* ring,
-    const std::uint32_t* chain_start, const std::uint32_t* chain_rows,
-    const std::uint32_t* chain_flush, const std::uint32_t* n_tokens,
-    std::uint32_t count, std::uint32_t k_heads, std::uint32_t v_heads,
-    float eps, hipStream_t stream);
+    float* const* raw, float* const* state, float* out, float* const* state_0,
+    float* const* state_1, float* const* state_2, float* const* state_3,
+    float* const* state_4, float* const* state_5, float* const* state_6,
+    float* const* conv_0, float* const* conv_1, float* const* conv_2,
+    float* const* conv_3, float* const* conv_4, float* const* conv_5,
+    float* const* conv_6, float* const* ring, const std::uint32_t* chain_start,
+    const std::uint32_t* chain_rows, const std::uint32_t* chain_flush,
+    const std::uint32_t* n_tokens, std::uint32_t count, std::uint32_t k_heads,
+    std::uint32_t v_heads, float eps, const std::uint32_t* out_row,
+    std::uint32_t out_rows, void* out_q8, std::uint32_t* fused_state,
+    hipStream_t stream);
 
 /// RestoreGdnState from the first rollback row (the full state) and the
 /// `rest` rows after it; false unless 1 <= keep <= rest + 1.
@@ -211,10 +226,12 @@ void ExpandRes16Rows(const void* src, float* dst, std::size_t count,
     hipStream_t stream);
 
 /// PrefetchRangesKernelLaunch over the first `a_bytes` of `a` and, when
-/// given, the first `b_bytes` of `b`; a range of no bytes is skipped. False,
-/// with nothing queued, unless every range is 16-byte aligned.
+/// given, the first `b_bytes` of `b` and `c_bytes` of `c`; a range of no bytes
+/// is skipped. False, with nothing queued, unless every range is 16-byte
+/// aligned.
 [[nodiscard]] bool PrefetchRangesRows(const void* a, std::size_t a_bytes,
                                       const void* b, std::size_t b_bytes,
+                                      const void* c, std::size_t c_bytes,
                                       std::uint32_t blocks, hipStream_t stream);
 
 /// Argmax with its candidate scratch (n_tokens * kArgmaxParts candidates)
@@ -303,6 +320,12 @@ void MmqReleaseStream(hipStream_t stream);
 [[nodiscard]] bool MmqQ6KDenseVec(const void* w, const void* x_q8, float* out,
                                   std::uint32_t m, std::uint32_t n,
                                   std::uint32_t k, hipStream_t stream);
+
+/// The Q6_K output head on int8 WMMA over 1-32 pre-quantized rows
+/// (qwen4exp_mmq_q6_K_head_wmma_preq).
+[[nodiscard]] bool MmqQ6KHead(const void* w, const void* x_q8, float* out,
+                              std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                              hipStream_t stream);
 
 /// Routed vector projections (one or two weight sets) and the gated form.
 [[nodiscard]] bool MmqMoeVec(WeightType type, const void* w, const float* x,
@@ -493,6 +516,73 @@ inline constexpr std::size_t kGdnPendingTableWords =
                                    std::uint32_t* counters, std::uint32_t m,
                                    std::uint32_t k, float margin,
                                    hipStream_t stream);
+
+/// qwen4exp_mmq_q4_K_sketch_rows_preq (Gufo #2088): false, launching
+/// nothing, unless k is 2048 and the sketch keeps ten counter words.
+[[nodiscard]] bool MmqQ4KSketchRows(const void* codes, const void* scales,
+                                    const float* row_scales, const void* w,
+                                    const void* rows_q8, float* out,
+                                    std::uint32_t* counters, std::uint32_t m,
+                                    std::uint32_t n, std::uint32_t k,
+                                    std::uint32_t out_stride, float margin,
+                                    hipStream_t stream);
+
+// --- Gufo #2018: a decode batch's router and routed experts ---------------
+
+/// RouterBatch with its counters (`state_words` zeroed words, at least
+/// RouterBatchStateBytes()): false, launching nothing, for other shapes.
+[[nodiscard]] bool RouterBatchRows(
+    const void* w, WeightType type, const float* x, float* logits,
+    std::int32_t* ids, float* weights, std::uint32_t n_tokens, std::uint32_t m,
+    std::uint32_t k, std::uint32_t n_experts, std::uint32_t top_k,
+    std::uint32_t* state, std::size_t state_words, std::int32_t* groups,
+    std::int32_t* order, hipStream_t stream);
+
+/// qwen4exp_mmq_moe_gated_vec_routed over the caller's scratch (`x_q8`
+/// optional): false, launching nothing, when the tier declines.
+[[nodiscard]] bool MmqMoeGatedVecRouted(
+    WeightType type, const void* gate, const void* up, const float* x,
+    const void* x_q8, const std::int32_t* ids, std::int32_t* groups, float* out,
+    std::uint32_t m, std::uint32_t k, std::uint32_t n_tokens,
+    std::uint32_t n_experts, std::uint32_t n_used, void* scratch,
+    std::size_t scratch_bytes, hipStream_t stream);
+
+/// qwen4exp_mmq_moe_down_vec_routed over the caller's scratch.
+[[nodiscard]] bool MmqMoeDownVecRouted(
+    WeightType type, const void* w, const float* x, const std::int32_t* ids,
+    std::int32_t* order, float* out, std::uint32_t m, std::uint32_t k,
+    std::uint32_t slots, std::uint32_t n_experts, void* scratch,
+    std::size_t scratch_bytes, hipStream_t stream);
+
+/// A decode batch's attention for one layer in one launch per kernel (Gufo
+/// #2018, #2035, the executor's BatchAttention): the batch's tables
+/// (AttentionBatchTable: `rows` rows, then the `count` sessions' caches)
+/// written into `table_slot`, then PrepareAttentionBatch, the indexer key
+/// projection and StoreRowsBatch, and with `sparse` the indexer query,
+/// RopeBatch, PoolIndexerBlocksBatch and SelectBlocksBatch, then
+/// AttentionBatch (a dense sweep without `sparse`) and the output gate.
+/// False, launching nothing, unless every session's rows add up to `rows`
+/// (1-64, up to 8 sessions) and the geometry is the batched kernels'
+/// (256-wide heads, four indexer heads of 128, ratio 4, unquantized
+/// indexer projections whose K is a multiple of 512).
+[[nodiscard]] bool AttentionBatchRows(
+    void* table_slot, __half* const* k_cache, __half* const* v_cache,
+    float* const* ring, __half* const* blocks,
+    const std::uint32_t* const* start_pos, const std::uint32_t* start_bound,
+    const std::uint32_t* const* first_block, const std::uint32_t* first_bound,
+    const std::uint32_t* n_tokens, const std::uint32_t* pool_blocks,
+    std::uint32_t count, const float* qg, std::uint32_t stride,
+    const float* q_gamma, const float* k_gamma, float* q, float* gate,
+    const float* x, const void* wk, const void* wq, WeightType index_type,
+    float* ik, float* iq, const float* iq_gamma, const float* ik_gamma,
+    std::uint32_t* mask, float* scores, float* ctx, float* partials,
+    std::uint32_t* lists, std::uint32_t* counts, std::uint32_t rows,
+    std::uint32_t heads, std::uint32_t kv_heads, std::uint32_t d,
+    std::uint32_t rotary_dim, float theta, float eps, std::uint32_t hidden,
+    std::uint32_t ratio, std::uint32_t iheads, std::uint32_t idim,
+    std::uint32_t capacity, std::uint32_t pool_grid, std::uint32_t max_blocks,
+    std::uint32_t budget, std::uint32_t top_k, std::uint32_t mask_words,
+    bool sparse, hipStream_t stream);
 
 }  // namespace gufo::models::qwen4exp::rocm
 

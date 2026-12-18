@@ -26,7 +26,7 @@ path = "src/models/qwen4_35b_a3b/kernels/adapters.hip"
 name = "hc_mix_q8_fused"
 cpp = "HcMixQ8FusedRows"
 returns = "supported"
-doc = "A decode batch's (1..8 rows) hc_combine_q8_1, Q8_0 down projection, silu_scale_q8_1, Q8_0 up projection and mixer epilogue (with `inject_w`, writing the mixer's inject partials over the combine's in `inject`) in one launch, byte for byte their outputs; the up projection's gate rows are not stored. With `next` (Gufo #1459), blocks left idle once the down tiles are done load its first next_bytes into the cache (a hint: dropped unless 16-byte aligned and a multiple of 16 bytes). Only this model's geometry (4 x 2048 streams with rank 256): its Qwen4expOps entry is HcMixQ8Fused<G> at its own Geometry (Gufo #1628). `state` holds the counters and intermediates: zeroed once, every completed launch leaves its counters zero again, so graphs replay it; launches sharing it are stream-ordered."
+doc = "A decode batch's (1..12 rows: up to eight for a session, twelve for a multi-session batch, Gufo #2035) hc_combine_q8_1, Q8_0 down projection, silu_scale_q8_1, Q8_0 up projection and mixer epilogue (with `inject_w`, writing the mixer's inject partials over the combine's in `inject`) in one launch, byte for byte their outputs; the up projection's gate rows are not stored. With `next` (Gufo #1459), blocks left idle once the down tiles are done load its first next_bytes into the cache (a hint: dropped unless 16-byte aligned and a multiple of 16 bytes). Only this model's geometry (4 x 2048 streams with rank 256): its Qwen4expOps entry is HcMixQ8Fused<G> at its own Geometry (Gufo #1628). `state` holds the counters and intermediates: zeroed once, every completed launch leaves its counters zero again, so graphs replay it; launches sharing it are stream-ordered."
 params = [
   { name = "down", kind = "quant", rows = "rank", cols = "streams * hidden", formats = ["Q8_0"] },
   { name = "up", kind = "quant", rows = "streams * hidden", cols = "rank", formats = ["Q8_0"] },
@@ -62,10 +62,11 @@ params = [
 # is not part of the contract: the executor zeroes the buffer once and only
 # this launcher writes it (a nonzero counter skips work or spins, it does
 # not reach outside the declared buffers).
-requires = ["n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
+requires = ["n_tokens >= 1", "n_tokens <= 12", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
-  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2048, streams = 4, rank = 256, inject_parts = 8, inject_len = 32, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 0 },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2048, streams = 4, rank = 256, inject_parts = 2, inject_len = 256, lo_q8_cols = 256, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2048, streams = 4, rank = 256, inject_parts = 8, inject_len = 32, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2048, streams = 4, rank = 256, inject_parts = 2, inject_len = 256, lo_q8_cols = 256, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 12, hidden = 2048, streams = 4, rank = 256, inject_parts = 8, inject_len = 384, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 4096, with = ["inject_w", "next"] },
 ]
 
 [[launcher]]
@@ -114,8 +115,9 @@ params = [
 # is not part of the contract: the executor zeroes the buffer once and only
 # this launcher writes it (a nonzero counter skips work or spins, it does
 # not reach outside the declared buffers).
-requires = ["moe_k >= 1", "moe_k <= 10", "n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
+requires = ["moe_k >= 1", "moe_k <= 10", "n_tokens >= 1", "n_tokens <= 12", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
-  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2048, streams = 4, rank = 256, inject_parts = 8, inject_len = 256, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 5139, state = 0, next_bytes = 4096, moe_k = 8, moe_gate_stride = 257, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2048, streams = 4, rank = 256, inject_parts = 8, inject_len = 256, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 4096, moe_k = 8, moe_gate_stride = 257, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 11, hidden = 2048, streams = 4, rank = 256, inject_parts = 2, inject_len = 352, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0, moe_k = 8, moe_gate_stride = 257, with = ["inject_w"] },
 ]
 

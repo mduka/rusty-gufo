@@ -156,6 +156,15 @@ pub(crate) struct Route {
     /// The MoE left its F32 epilogue to the combine that follows
     /// (`moe_vec_pending_`).
     pub moe_vec_pending: bool,
+    /// Set during a multi-session decode batch: its mixers of up to
+    /// `FUSED_MIXER_ROWS` rows take the fused launch (`batch_mixer_rows_`,
+    /// Gufo #2035).
+    pub batch_mixer_rows: bool,
+    /// A decode batch's MoE already wrote this chunk's gated expert rows
+    /// (`gate_e`) and, with `down_ready`, their down projections (`down_e`)
+    /// (`gated_ready_`, `down_ready_`, Gufo #2035).
+    pub gated_ready: bool,
+    pub down_ready: bool,
     /// Set before an attention-side combine whose FFN combine fuses the MoE
     /// epilogue: that combine may then leave its residual update to the
     /// next one (`res_deferred`), which rereads `block_out` and
@@ -404,8 +413,9 @@ impl Ctx<'_> {
         same.then_some(q6k)
     }
 
-    /// The output head over its Q6_K rows, eight rows per launch
-    /// (`HeadQ6K`): every head row takes this one route at any width.
+    /// The output head over its Q6_K rows on int8 WMMA, 32 rows per weight
+    /// pass (`HeadQ6K`, Gufo #2018): every head row takes this one route at
+    /// any width.
     fn head_q6k(
         &mut self,
         w: &Matrix,
@@ -413,41 +423,51 @@ impl Ctx<'_> {
         mut out: DeviceSliceMut<'_, f32>,
         n: u32,
     ) -> Result<()> {
-        const ROWS: u32 = 8;
         let (m, kk) = (rows(w), cols(w));
         let mut r0 = 0;
         while r0 < n {
-            let count = ROWS.min(n - r0);
+            let count = k::Q6K_HEAD_ROWS.min(n - r0);
             let src = x.range(r0 as usize * kk..(r0 + count) as usize * kk);
-            let q = self.quantize(src, count, w.cols)?;
-            let slot = match q.slot {
-                Some(slot) => slot,
-                None => {
-                    // A prefill pass defers quantization to its tiled
-                    // kernels; these rows take the decode layout in one of
-                    // the alternating slots.
-                    let stream = self.stream;
-                    let (slot, rows_q8) = self.claim_q8(count, w.cols);
-                    launched(
-                        k::mmq_quantize_q8_1(stream, src, rows_q8, count, w.cols),
-                        "activation quantization failed",
-                    )?;
-                    slot
-                }
-            };
             let bytes = k::q8_1_bytes(count as usize, kk);
-            launched(
-                k::mmq_q6k_dense_vec(
+            let slot =
+                if count <= VEC_BATCH { self.quantize(src, count, w.cols)?.slot } else { None };
+            let dst = out.reborrow().range(r0 as usize * m..(r0 + count) as usize * m);
+            let launch = match slot {
+                Some(slot) => k::mmq_q6k_head(
                     self.stream,
                     w.view(),
                     self.stage.x_q8[slot].slice(0..bytes),
-                    out.reborrow().range(r0 as usize * m..(r0 + count) as usize * m),
+                    dst,
                     w.rows,
                     count,
                     w.cols,
                 ),
-                "Q6_K output head projection failed",
-            )?;
+                None => {
+                    // Wide rows and prefill passes (which defer quantization
+                    // to their tiled kernels) quantize into the head's own
+                    // buffer.
+                    launched(
+                        k::mmq_quantize_q8_1(
+                            self.stream,
+                            src,
+                            self.stage.head_q8.slice_mut(0..bytes),
+                            count,
+                            w.cols,
+                        ),
+                        "activation quantization failed",
+                    )?;
+                    k::mmq_q6k_head(
+                        self.stream,
+                        w.view(),
+                        self.stage.head_q8.slice(0..bytes),
+                        dst,
+                        w.rows,
+                        count,
+                        w.cols,
+                    )
+                }
+            };
+            launched(launch, "Q6_K output head projection failed")?;
             r0 += count;
         }
         Ok(())
@@ -574,8 +594,13 @@ impl Ctx<'_> {
             return Ok(());
         }
         let x = x.range(0..n as usize * kk);
-        let out = out.range(0..n as usize * m);
+        let mut out = out.range(0..n as usize * m);
         if !self.matrix_rows(n) {
+            // A BF16 projection's 12.25-bit copy: the same products from a
+            // quarter fewer bytes (Gufo #2002).
+            if self.small_gemm_c12(w, x, out.reborrow(), n)? {
+                return Ok(());
+            }
             return k::small_gemm(self.stream, w.view(), x, out, n, w.rows, w.cols)
                 .map_err(launch_error("small projection"));
         }
@@ -605,6 +630,36 @@ impl Ctx<'_> {
             self.stage.half_src = Some(key);
         }
         self.gemm_16(w, count, out, n, bf16)
+    }
+
+    /// `small_gemm` of `n` rows through `w`'s 12.25-bit copy
+    /// (`SmallGemmC12`): false, launching nothing, without a copy or for a
+    /// shape it does not take.
+    pub fn small_gemm_c12(
+        &self,
+        w: &Matrix,
+        x: DeviceSlice<'_, f32>,
+        out: DeviceSliceMut<'_, f32>,
+        n: u32,
+    ) -> Result<bool> {
+        let Some(c12) = &w.c12 else {
+            return Ok(false);
+        };
+        let side = c12.side();
+        let launch = k::small_gemm_c12(
+            self.stream,
+            c12.rows(),
+            side,
+            side.len(),
+            w.format() == GgmlType::Bf16,
+            x,
+            out,
+            n,
+            w.rows,
+            w.cols,
+        )
+        .map_err(launch_error("12.25-bit projection"))?;
+        Ok(launch == Launch::Launched)
     }
 
     /// Row-major `out[n][m] = input[n][k] . weights[m][k]^T` over F16/BF16

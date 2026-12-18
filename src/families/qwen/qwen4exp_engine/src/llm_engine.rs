@@ -1321,6 +1321,10 @@ pub struct Qwen4expEngine {
     /// Rows one verification writes past the frontier.
     max_verify: u32,
     expanded_q8_0: usize,
+    /// See [`Self::dflash2_load_line`].
+    dflash2_load: Option<String>,
+    /// See [`Self::ngram_table_line`].
+    ngram_table: Option<(bool, String)>,
     device_probe: DeviceProbe,
 }
 
@@ -1333,7 +1337,16 @@ impl Qwen4expEngine {
         options: &RunnerOptions,
     ) -> Result<Self> {
         let Loaded { model, use_mtp, component_identity } = load_model(traits, ops, options)?;
-        Self::with_model(model, use_mtp, options.max_context, component_identity)
+        let mut engine = Self::with_model(model, use_mtp, options.max_context, component_identity)?;
+        // The n-gram table may take host memory only beyond the free floor
+        // and what every session claims at full context, so residency never
+        // costs a session or a request (Gufo #1901).
+        let sessions = options.sessions.max(1) as u64;
+        let claimed = (engine.resources.state_bytes as u64).saturating_mul(sessions);
+        let fixed = gufo_mem::host_free_floor_bytes()
+            .saturating_add(engine.resources.deferred_scratch_bytes as u64);
+        engine.ngram_table = lock(&engine.model).place_ngram_table(claimed.saturating_add(fixed));
+        Ok(engine)
     }
 
     /// The engine of a loaded `model` with states of `context` rows, drafting
@@ -1473,6 +1486,8 @@ impl Qwen4expEngine {
             stop_token: stop_token as i32,
             max_verify: model.max_verify(),
             expanded_q8_0: model.expanded_q8_0_tensors(),
+            dflash2_load: model.dflash2_load_line().map(str::to_owned),
+            ngram_table: None,
             steps,
             batch_fallbacks: model.batch_fallback_log(),
             model: Arc::new(Mutex::new(model)),
@@ -1493,6 +1508,18 @@ impl Qwen4expEngine {
     /// ([`Model::expanded_q8_0_tensors`]).
     pub fn expanded_q8_0_tensors(&self) -> usize {
         self.expanded_q8_0
+    }
+
+    /// The DFlash2 drafter's load line ([`Model::dflash2_load_line`]).
+    pub fn dflash2_load_line(&self) -> Option<&str> {
+        self.dflash2_load.as_deref()
+    }
+
+    /// Where the n-gram table serves its rows from and why, and whether that
+    /// is a warning ([`Model::place_ngram_table`]); `None` for a model
+    /// without one or an engine made with [`Self::with_model`].
+    pub fn ngram_table_line(&self) -> Option<(bool, &str)> {
+        self.ngram_table.as_ref().map(|(warn, line)| (*warn, line.as_str()))
     }
 
     fn lock(&self) -> MutexGuard<'_, Model> {

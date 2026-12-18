@@ -26,14 +26,15 @@ pub static OPS: Qwen4expOps = Qwen4expOps {
 
 /// `u32` words of `hc_mix_q8_fused`'s state (`HcFusedState`, sized for the
 /// widest known geometry: its counters, the down projection's outputs and
-/// the epilogue's inject sums for up to eight rows of the 4 x 2560-stream,
-/// rank-320 mixer; `Ops().hc_mix_q8_fused_state_bytes() / 4`).
-pub const HC_MIX_Q8_FUSED_STATE_WORDS: usize = 9 + 2560 / 256 + 8 * 320 + 8 * 4 * (2560 / 32);
+/// the epilogue's inject sums for up to twelve rows of the 4 x 2560-stream,
+/// rank-320 mixer, `kFusedMaxTokens` since Gufo #2035;
+/// `Ops().hc_mix_q8_fused_state_bytes() / 4`).
+pub const HC_MIX_Q8_FUSED_STATE_WORDS: usize = 9 + 2560 / 256 + 12 * 320 + 12 * 4 * (2560 / 32);
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn the_state_matches_the_cpp_struct() {
-        assert_eq!(super::HC_MIX_Q8_FUSED_STATE_WORDS * 4, 20_556);
+        assert_eq!(super::HC_MIX_Q8_FUSED_STATE_WORDS * 4, 30_796);
     }
 }

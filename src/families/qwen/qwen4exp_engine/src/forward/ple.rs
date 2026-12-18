@@ -65,7 +65,10 @@ pub(crate) fn inject_weights(m: &Mixer) -> Option<DeviceSlice<'_, f32>> {
 impl Pass<'_> {
     /// The PLE injection into the residual (`Ple`). `embeddings_ready`: the
     /// n-gram rows are in `ple_emb` already; otherwise this waits for the
-    /// disk read and uploads them.
+    /// disk read and uploads them. `projected`: a decode batch projected,
+    /// normed and gated these rows with every session's at once
+    /// (`PleProjectRows`); this runs the convolution and injection only.
+    #[allow(clippy::too_many_arguments)]
     pub fn ple(
         &mut self,
         p: &Ple,
@@ -74,6 +77,7 @@ impl Pass<'_> {
         n: u32,
         speculative: bool,
         embeddings_ready: bool,
+        projected: bool,
     ) -> Result<()> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
@@ -92,50 +96,13 @@ impl Pass<'_> {
             }
         }
         let hc_dim = c.hc_dim();
-        let (streams, eps) = (c.hc_count, c.rms_eps);
-        let emb = at(&self.s.ple_emb, r * w.ple);
-        let q = self.ctx.quantize(emb, n, c.ple_embedding_dim())?;
-        self.ctx.dense_q(&p.key, &q, self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)))?;
-        self.ctx.dense_q(&p.value, &q, at_mut(&mut self.s.block_out, r * w.hidden))?;
-        let norm = |e| launch_error("PLE norm")(e);
-        k::rms_norm_rows_in_place(
-            stream,
-            p.norm_key.view(),
-            self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)),
-            n,
-            hc_dim,
-            streams,
-            eps,
-        )
-        .map_err(norm)?;
-        k::rms_norm_rows(
-            stream,
-            at(&self.s.res, r * w.hc),
-            p.norm_query.view(),
-            at_mut(&mut self.s.xn, r * w.hc),
-            n,
-            hc_dim,
-            streams,
-            eps,
-        )
-        .map_err(norm)?;
-        let ([key], [gated]) =
-            self.s.phase.views([self.s.hc_gate.at(r * w.hc)], [self.s.qkvz.at(r * w.qkvz)]);
-        k::ple_gate(
-            stream,
-            key,
-            at(&self.s.xn, r * w.hc),
-            at(&self.s.block_out, r * w.hidden),
-            gated,
-            n,
-            c.hidden_size,
-            streams,
-        )
-        .map_err(launch_error("PLE gate"))?;
-        let ([gated], [conv]) =
-            self.s.phase.views([self.s.qkvz.at(r * w.qkvz)], [self.s.hc_gate.at(r * w.hc)]);
-        k::rms_norm_rows(stream, gated, p.norm_conv.view(), conv, n, hc_dim, streams, eps)
-            .map_err(norm)?;
+        if !projected {
+            let emb = at(&self.s.ple_emb, r * w.ple);
+            let q = self.ctx.quantize(emb, n, c.ple_embedding_dim())?;
+            self.ctx.dense_q(&p.key, &q, self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)))?;
+            self.ctx.dense_q(&p.value, &q, at_mut(&mut self.s.block_out, r * w.hidden))?;
+            self.ple_gate_rows(p, n)?;
+        }
         // Rows for the proper prefixes of a speculative batch only.
         let saved = if speculative { n.saturating_sub(1) as usize } else { 0 };
         let mut snapshots: Vec<DeviceSliceMut<'_, f32>> = rows[..saved]
@@ -184,11 +151,63 @@ impl Pass<'_> {
         k::ple_inject(
             stream,
             at_mut(&mut self.s.res, r * w.hc).range(0..count),
-            self.s.phase.slice(self.s.qkvz.at(r * w.qkvz)).range(0..count),
+            self.s.phase.slice(self.s.qkvz.at(r * w.hc)).range(0..count),
             at(&self.s.xn, r * w.hc).range(0..count),
             count,
         )
         .map_err(launch_error("PLE inject"))
+    }
+
+    /// The PLE key and query norms, the gate and the convolution's input
+    /// norm over `n` rows from this pass's row: the key projection in
+    /// `hc_gate`, the value projection in `block_out`; the gated rows land
+    /// in `qkvz` at the rows' HC stride, the convolution's input in
+    /// `hc_gate`.
+    pub(crate) fn ple_gate_rows(&mut self, p: &Ple, n: u32) -> Result<()> {
+        let c = self.c().clone();
+        let (r, w) = (self.row, self.w);
+        let stream = self.ctx.stream;
+        let hc_dim = c.hc_dim();
+        let (streams, eps) = (c.hc_count, c.rms_eps);
+        let norm = |e| launch_error("PLE norm")(e);
+        k::rms_norm_rows_in_place(
+            stream,
+            p.norm_key.view(),
+            self.s.phase.slice_mut(self.s.hc_gate.at(r * w.hc)),
+            n,
+            hc_dim,
+            streams,
+            eps,
+        )
+        .map_err(norm)?;
+        k::rms_norm_rows(
+            stream,
+            at(&self.s.res, r * w.hc),
+            p.norm_query.view(),
+            at_mut(&mut self.s.xn, r * w.hc),
+            n,
+            hc_dim,
+            streams,
+            eps,
+        )
+        .map_err(norm)?;
+        let ([key], [gated]) =
+            self.s.phase.views([self.s.hc_gate.at(r * w.hc)], [self.s.qkvz.at(r * w.hc)]);
+        k::ple_gate(
+            stream,
+            key,
+            at(&self.s.xn, r * w.hc),
+            at(&self.s.block_out, r * w.hidden),
+            gated,
+            n,
+            c.hidden_size,
+            streams,
+        )
+        .map_err(launch_error("PLE gate"))?;
+        let ([gated], [conv]) =
+            self.s.phase.views([self.s.qkvz.at(r * w.hc)], [self.s.hc_gate.at(r * w.hc)]);
+        k::rms_norm_rows(stream, gated, p.norm_conv.view(), conv, n, hc_dim, streams, eps)
+            .map_err(norm)
     }
 
     /// Small-head draft logits of `mixed` row `row` into `logits` row
@@ -264,6 +283,48 @@ impl Pass<'_> {
             vocab,
             self.s.logits.slice_mut(at_row + prefix..at_row + small),
         )
+    }
+
+    /// The Q4_K draft prefix's logits of the first `rows` (1-8) rows of
+    /// `mixed`, greedy draft rows `prefix.rows` apart in `out`, through the
+    /// head's two-bit sketch (`DraftSketchLogits`, Gufo #2088): each row as
+    /// [`Self::draft_logits`]'s sketch route gives it. False, with nothing
+    /// launched, for a head without a sketch or rows other than 2,048 wide.
+    pub fn draft_sketch_rows(
+        &mut self,
+        draft: &DraftHead,
+        rows: u32,
+        out: DeviceSliceMut<'_, f32>,
+    ) -> Result<bool> {
+        let cols = draft.prefix.cols;
+        let Some(s) = draft.sketch.as_ref().filter(|_| draft.requantized()) else {
+            return Ok(false);
+        };
+        if cols != 2048 || rows == 0 || rows > k::Q4K_SKETCH_ROWS {
+            return Ok(false);
+        }
+        let q = self.ctx.quantize(at(&self.s.mixed, 0), rows, cols)?;
+        let slot = q.slot.ok_or("the draft head's input has no Q8_1 rows")?;
+        let bytes = k::q8_1_bytes(rows as usize, cols as usize);
+        launched(
+            k::mmq_q4k_sketch_rows(
+                self.ctx.stream,
+                s.codes.view(),
+                s.scales.view(),
+                s.row_scales.view(),
+                draft.prefix.view(),
+                self.ctx.stage.x_q8[slot].slice(0..bytes),
+                out,
+                self.s.draft_sketch_counters.as_mut_slice(),
+                draft.prefix.rows,
+                rows,
+                cols,
+                draft.prefix.rows,
+                DRAFT_SKETCH_MARGIN,
+            ),
+            "Q4_K draft head sketch failed",
+        )?;
+        Ok(true)
     }
 
     /// Waits for the n-gram rows (`WaitPle`).

@@ -312,7 +312,14 @@ impl Model {
             let (Some(st), Some(dflash)) = (s.d2.as_mut(), self.dflash.as_mut()) else {
                 return Err("DFlash2 proposal without the drafter".into());
             };
-            dflash.propose(self.executor.stream(), std::slice::from_mut(&mut rq), &mut [st])?;
+            // The verification that follows starts with the first layer.
+            let executor = &self.executor;
+            dflash.propose(
+                executor.stream(),
+                std::slice::from_mut(&mut rq),
+                &mut [st],
+                Some(&|| executor.prefetch_step()),
+            )?;
         }
         constrain_drafts(&mut rq, sampler);
         let (cal, rate) = if pending.sampled {
@@ -392,10 +399,10 @@ impl Model {
                 .map(|&i| slots[i].take().ok_or("DFlash2 session without state"))
                 .collect::<Result<Vec<_>, _>>()?;
             if first != 0 {
-                dflash.propose(stream, &mut rq[..first], &mut states[..first])?;
+                dflash.propose(stream, &mut rq[..first], &mut states[..first], None)?;
             }
             if first != n {
-                dflash.propose(stream, &mut rq[first..], &mut states[first..])?;
+                dflash.propose(stream, &mut rq[first..], &mut states[first..], None)?;
             }
         }
         for (g, &i) in who.iter().enumerate() {

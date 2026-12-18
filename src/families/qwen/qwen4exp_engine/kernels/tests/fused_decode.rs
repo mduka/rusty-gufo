@@ -12,7 +12,9 @@
 //!   (`CheckRouterFused`);
 //! - `indexer_decode_fused` against the separate indexer launches;
 //! - the sketched draft head (`sketch_q4k`, `mmq_q4k_sketch_vec`) against
-//!   `mmq_q4k_dense_vec` (`CheckQ4KSketch`):
+//!   `mmq_q4k_dense_vec` (`CheckQ4KSketch`), and its rows launch
+//!   (`mmq_q4k_sketch_rows`) against one-row launches (`CheckQ4KSketchRows`,
+//!   Gufo #2088):
 //!
 //! cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu --test fused_decode
 
@@ -1101,6 +1103,137 @@ fn sketched_draft_head_rescores_its_candidates_exactly() {
     }
     assert!((error / norm).sqrt() < 0.5, "sketch logit error {}", (error / norm).sqrt());
     assert!(candidates > 0);
+}
+
+/// `CheckQ4KSketchRows` (Gufo #2088): each row of a 1..8-row
+/// `mmq_q4k_sketch_rows` launch equals its one-row `mmq_q4k_sketch_vec`
+/// launch bit for bit, and every counter returns to zero.
+#[test]
+fn sketched_draft_head_rows_equal_their_one_row_launches() {
+    const ROWS_M: u32 = 4133;
+    const COLS: u32 = 2048;
+    const BLOCKS: u32 = COLS / 32;
+    const INPUTS: u32 = 8;
+    const STRIDE: u32 = ROWS_M + 7;
+    const MARGIN: f32 = 10.0;
+    let stream = Stream::new().unwrap();
+    let mut state = 0x2545_F491u32;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state >> 8
+    };
+    let groups = (ROWS_M * BLOCKS) as usize;
+    let mut q8 = vec![0u8; groups * 34];
+    for block in q8.chunks_mut(34) {
+        let d = 1.0e-4 * (1 + next() % 100) as f32;
+        block[..2].copy_from_slice(&F16::from_f32(d).0.to_le_bytes());
+        for code in &mut block[2..] {
+            *code = ((next() % 255) as i32 - 127) as i8 as u8;
+        }
+    }
+    let q4_bytes = (ROWS_M * (COLS / 256) * 144) as usize;
+    let device_q8 = upload(&stream, &q8);
+    let mut device_q4 = zeroed::<u8>(&stream, q4_bytes + TAIL);
+    k::quantize_q8_0_to_q4k(
+        &stream,
+        device_q8.as_slice(),
+        device_q4.slice_mut(0..q4_bytes),
+        ROWS_M as usize,
+        COLS,
+    )
+    .unwrap();
+    let mut codes = zeroed::<u8>(&stream, groups * 8);
+    let mut scales = zeroed::<u8>(&stream, groups);
+    let mut row_scales = zeroed::<f32>(&stream, ROWS_M as usize);
+    let launched = k::sketch_q4k(
+        &stream,
+        device_q4.slice(0..q4_bytes),
+        codes.as_mut_slice(),
+        scales.as_mut_slice(),
+        row_scales.as_mut_slice(),
+        ROWS_M,
+        COLS,
+    )
+    .unwrap();
+    assert_eq!(launched, Launch::Launched);
+    let mut counters = zeroed::<u32>(&stream, k::Q4K_SKETCH_COUNTERS);
+    let w = || QuantSlice::new(device_q4.as_slice(), GgmlType::Q4K);
+    let mut x = Vec::with_capacity((INPUTS * COLS) as usize);
+    for t in 0..INPUTS {
+        // Half the inputs have one dominant direction, as a confident
+        // draft has.
+        let spike = (next() % ROWS_M) as usize;
+        for i in 0..COLS as usize {
+            let mut value = ((next() % 2001) as i32 - 1000) as f32 / 400.0;
+            if t % 2 == 0 {
+                let b = (spike * BLOCKS as usize + i / 32) * 34 + 2 + i % 32;
+                value += 0.05 * f32::from(q8[b] as i8);
+            }
+            x.push(value);
+        }
+    }
+    let device_x = upload(&stream, &x);
+    let row_bytes = k::q8_1_bytes(1, COLS as usize);
+    let mut x_q8 = zeroed::<u8>(&stream, k::q8_1_bytes(INPUTS as usize, COLS as usize));
+    let launched =
+        k::mmq_quantize_q8_1(&stream, device_x.as_slice(), x_q8.as_mut_slice(), INPUTS, COLS)
+            .unwrap();
+    assert_eq!(launched, Launch::Launched);
+    let mut want = vec![0f32; (INPUTS * ROWS_M) as usize];
+    let mut single = zeroed::<f32>(&stream, ROWS_M as usize);
+    for (t, row) in want.chunks_mut(ROWS_M as usize).enumerate() {
+        let launched = k::mmq_q4k_sketch_vec(
+            &stream,
+            codes.as_slice(),
+            scales.as_slice(),
+            row_scales.as_slice(),
+            w(),
+            x_q8.slice(t * row_bytes..(t + 1) * row_bytes),
+            single.as_mut_slice(),
+            counters.as_mut_slice(),
+            ROWS_M,
+            COLS,
+            MARGIN,
+        )
+        .unwrap();
+        assert_eq!(launched, Launch::Launched);
+        stream.download(single.as_slice(), row).unwrap();
+    }
+    let mut batch = zeroed::<f32>(&stream, (INPUTS * STRIDE) as usize);
+    for n in 1..=INPUTS {
+        let launched = k::mmq_q4k_sketch_rows(
+            &stream,
+            codes.as_slice(),
+            scales.as_slice(),
+            row_scales.as_slice(),
+            w(),
+            x_q8.slice(0..n as usize * row_bytes),
+            batch.slice_mut(0..((n - 1) * STRIDE + ROWS_M) as usize),
+            counters.as_mut_slice(),
+            ROWS_M,
+            n,
+            COLS,
+            STRIDE,
+            MARGIN,
+        )
+        .unwrap();
+        assert_eq!(launched, Launch::Launched, "sketch rows, {n} rows");
+        let mut got = vec![0f32; (INPUTS * STRIDE) as usize];
+        stream.download(batch.as_slice(), &mut got).unwrap();
+        for t in 0..n as usize {
+            let (got, want) = (
+                &got[t * STRIDE as usize..t * STRIDE as usize + ROWS_M as usize],
+                &want[t * ROWS_M as usize..(t + 1) * ROWS_M as usize],
+            );
+            assert!(
+                got.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "sketch row {t} of {n} differs from its one-row launch"
+            );
+        }
+        let mut words = vec![1u32; k::Q4K_SKETCH_COUNTERS];
+        stream.download(counters.as_slice(), &mut words).unwrap();
+        assert!(words.iter().all(|&w| w == 0), "sketch counters not cleared");
+    }
 }
 
 /// A sparse decode pass's indexer as one launch against the key and query

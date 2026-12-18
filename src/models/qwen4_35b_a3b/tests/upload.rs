@@ -168,6 +168,17 @@ fn the_artifact_uploads_with_its_mtp_block() {
         assert_eq!(hidden, source[half..]);
     }
 
+    // The BF16 PLE key and value keep their 12.25-bit copies for decode
+    // rows (Gufo #2002: 31 MiB with the side tables' room); the BF16
+    // indexer projections are too narrow for one.
+    let ple = device.layers.iter().find_map(|l| l.ple.as_ref()).unwrap();
+    for w in [&ple.key, &ple.value] {
+        assert_eq!(w.format(), GgmlType::Bf16);
+        let c12 = w.c12.as_ref().expect("a 12.25-bit copy");
+        assert_eq!(c12.rows().len(), w.rows as usize * w.cols as usize / 32 * 49);
+    }
+    assert!(device_attention.indexer_q.c12.is_none() && device_attention.indexer_k.c12.is_none());
+
     // A DFlash2 drafter reads the Q8_0 embedding and head of the hidden
     // size (Gufo #1660).
     assert_eq!(dflash2_target(&device), Ok(()));

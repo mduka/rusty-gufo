@@ -113,17 +113,20 @@ defines = ["GGML_HIP_NO_VMM"]
 name = "prefetch_ranges"
 cpp = "PrefetchRangesRows"
 returns = "supported"
-doc = "Reads the first a_bytes of `a` and, when given, the first b_bytes of `b` with `blocks` blocks of 256 threads and discards the values, so that later reads of those bytes hit the last-level cache (MALL); nothing is written. Unsupported, launching nothing, for a range that is not 16-byte aligned."
+doc = "Reads the first a_bytes of `a` and, when given, the first b_bytes of `b` and c_bytes of `c` with `blocks` blocks of 256 threads and discards the values, so that later reads of those bytes hit the last-level cache (MALL); nothing is written. Unsupported, launching nothing, for a range that is not 16-byte aligned."
 params = [
   { name = "a", kind = "in", elem = "bytes", len = "a_bytes" },
   { name = "a_bytes", kind = "scalar", type = "usize" },
   { name = "b", kind = "in", elem = "bytes", optional = true, len = "b_bytes" },
   { name = "b_bytes", kind = "scalar", type = "usize" },
+  { name = "c", kind = "in", elem = "bytes", optional = true, len = "c_bytes" },
+  { name = "c_bytes", kind = "scalar", type = "usize" },
   { name = "blocks", kind = "scalar", type = "u32" },
 ]
 probes = [
-  { a_bytes = 65536, b_bytes = 4096, blocks = 16, with = ["b"] },
-  { a_bytes = 4096, b_bytes = 0, blocks = 40 },
+  { a_bytes = 65536, b_bytes = 4096, c_bytes = 0, blocks = 16, with = ["b"] },
+  { a_bytes = 4096, b_bytes = 0, c_bytes = 0, blocks = 40 },
+  { a_bytes = 8192, b_bytes = 4096, c_bytes = 16384, blocks = 80, with = ["b", "c"] },
 ]
 
 
@@ -383,6 +386,7 @@ params = [
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "stream", kind = "stream" },
   { name = "decode", kind = "scalar", type = "bool" },
+  { name = "steer", kind = "const", cpp_type = "const ::gufo::hip::SteeringTerm&", value = "{}" },
 ]
 requires = ["streams >= 1"]
 probes = [
@@ -986,6 +990,51 @@ probes = [
   { w = "F32", n_tokens = 8, m = 5, k = 3 },
 ]
 
+[[launcher]]
+name = "small_gemm_whole_rows"
+cpp = "SmallGemmWholeRows"
+returns = "supported"
+doc = "small_gemm over any number of rows through the whole-pass route a row of a 1-8 row call takes when w and x are 16-byte aligned and k is a multiple of 512 (Gufo #2018), so each row's outputs equal its own call's bit for bit; unsupported, launching nothing, for other shapes."
+params = [
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["F32", "BF16", "F16"] },
+  { name = "weight_type", kind = "format", of = "w" },
+  { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
+  { name = "out", kind = "out", elem = "f32", len = "n_tokens * m" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+]
+requires = ["n_tokens >= 1"]
+probes = [
+  { w = "BF16", n_tokens = 19, m = 7, k = 2048 },
+  { w = "F16", n_tokens = 64, m = 512, k = 2048 },
+  { w = "F32", n_tokens = 9, m = 257, k = 512 },
+]
+
+[[launcher]]
+name = "small_gemm_c12"
+cpp = "SmallGemmC12Rows"
+returns = "supported"
+doc = "small_gemm of a BF16 (`bf16`) or F16 projection's 12.25-bit copy (Gufo #2002, C12Weights in kernels.hpp): the copy's rows of 49 bytes per 32 weights and the table of its escaped blocks (32 values each, indexed by the rows), giving the same outputs as the 16-bit rows' SmallGemm at 1-8 rows. K a multiple of 2048 at 1-16 rows or 512 at 1-8; unsupported, launching nothing, for other shapes, a misaligned x or a table under one block. Trusted base: the escape indices in `rows` stay below side_bytes / 64."
+params = [
+  { name = "rows", kind = "in", elem = "bytes", len = "m * (k / 32) * 49" },
+  { name = "side", kind = "in", elem = "bytes", len = "side_bytes" },
+  { name = "side_bytes", kind = "scalar", type = "usize" },
+  { name = "bf16", kind = "scalar", type = "bool" },
+  { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
+  { name = "out", kind = "out", elem = "f32", len = "n_tokens * m" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+]
+requires = ["n_tokens >= 1", "n_tokens <= 16", "m >= 1", "k % 512 == 0"]
+probes = [
+  { n_tokens = 1, m = 1030, k = 2048, side_bytes = 64, bf16 = true },
+  { n_tokens = 8, m = 515, k = 4096, side_bytes = 128, bf16 = true },
+  { n_tokens = 13, m = 9, k = 2048, side_bytes = 64, bf16 = false },
+  { n_tokens = 3, m = 7, k = 512, side_bytes = 64, bf16 = false },
+]
+
 
 # --- Routed experts ------------------------------------------------------------
 
@@ -1034,6 +1083,37 @@ probes = [
   { w = "F16", n_tokens = 1, m = 513, k = 2560, n_experts = 512, top_k = 10, state_words = 2, state = 0 },
   { w = "BF16", n_tokens = 8, m = 513, k = 2560, n_experts = 512, top_k = 10, state_words = 2, state = 0 },
   { w = "F32", n_tokens = 3, m = 40, k = 512, n_experts = 33, top_k = 32, state_words = 2, state = 0 },
+]
+
+[[launcher]]
+name = "router_batch"
+cpp = "RouterBatchRows"
+returns = "supported"
+doc = "A 9-64-token decode batch's router in one launch (Gufo #2018, RouterBatch): the logits [t][m] as small_gemm_whole_rows writes them, ids and weights as router_top_k selects them over the first n_experts columns, the gate/up expert groups of mmq_moe_gated_vec_routed (`groups`) and the down projection's slot order and runs of mmq_moe_down_vec_routed (`order`), all from these ids. `state` holds the counters: zeroed once, every completed launch leaves them zero; launches sharing it are stream-ordered. Unsupported, launching nothing, for 8 rows or fewer, more than 64, unaligned operands, k not a multiple of 512, more than 512 experts, more than 1,024 slots or a state smaller than RouterBatchStateBytes()."
+params = [
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["F32", "BF16", "F16"] },
+  { name = "weight_type", kind = "format", of = "w" },
+  { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
+  { name = "logits", kind = "out", elem = "f32", len = "n_tokens * m" },
+  { name = "ids", kind = "indices_out", signed = true, padded = true, len = "n_tokens * top_k", below = "n_experts" },
+  { name = "weights", kind = "out", elem = "f32", len = "n_tokens * top_k" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "n_experts", kind = "scalar", type = "u32" },
+  { name = "top_k", kind = "scalar", type = "u32" },
+  { name = "state", kind = "inout", elem = "u32", len = "state_words" },
+  { name = "state_words", kind = "scalar", type = "usize" },
+  # moe_route.hpp: two counters and two lists of MoeBatchGroup (18 ints) per
+  # slot; the sorted ids, each rank's slot and the runs.
+  { name = "groups", kind = "out", elem = "i32", len = "2 + 2 * n_tokens * top_k * 18" },
+  { name = "order", kind = "out", elem = "i32", len = "3 * n_tokens * top_k + 1" },
+]
+requires = ["n_experts >= 1", "n_experts <= m", "top_k >= 1", "top_k <= 32", "top_k <= n_experts"]
+probes = [
+  { w = "F16", n_tokens = 9, m = 513, k = 2560, n_experts = 512, top_k = 10, state_words = 3, state = 0 },
+  { w = "BF16", n_tokens = 64, m = 257, k = 2048, n_experts = 256, top_k = 8, state_words = 3, state = 0 },
+  { w = "F32", n_tokens = 17, m = 40, k = 512, n_experts = 33, top_k = 4, state_words = 3, state = 0 },
 ]
 
 [[launcher]]
@@ -1943,7 +2023,7 @@ probes = [
 name = "gated_delta_net_batch"
 cpp = "GatedDeltaNetBatchRows"
 returns = "supported"
-doc = "gated_delta_net's decode arithmetic for 1-8 independent requests of 1-8 rows each (128-wide heads, four convolution taps) in one launch per stage; request i may bring rollback rows state_r / conv_r for r < n_tokens - 1 (state_0 the full state). A request with a `ring` chains its recurrent state as the fused decode route does (GdnChainWords chain_start, chain_rows, chain_flush, its history already in conv_state): it replays the chain's update rows, writes its own to the next ring slots, stores the state only on a flush and brings conv rows only. The kernels read the requests' descriptors from `items`, which the launcher writes from the host before it launches. Trusted: no queued work still reads or writes `items`, as one slot per layer is when the forward synchronises its stream before the next."
+doc = "gated_delta_net's decode arithmetic for 1-8 independent requests of 1-8 rows each (128-wide heads, four convolution taps) in one launch per stage; request i may bring rollback rows state_r / conv_r for r < n_tokens - 1 (state_0 the full state). A request with a `ring` chains its recurrent state as the fused decode route does (GdnChainWords chain_start, chain_rows, chain_flush, its history already in conv_state): it replays the chain's update rows, writes its own to the next ring slots, stores the state only on a flush and brings conv rows only. The kernels read the requests' descriptors from `items`, which the launcher writes from the host before it launches. Request i's output rows are `out`'s rows from `out_row[i]`; with `out_q8`, every output row's unpadded Q8_1 row (mmq_quantize_q8_1's bytes) lands at the same row of it (Gufo #2018). With `fused_state` (`count` blocks of GdnFusedStateBytes(), zeroed once and left zero by every completed launch; launches sharing it are stream-ordered), the requests run in one launch with the same bytes (Gufo #2035). Trusted: the requests' output rows do not overlap, and no queued work still reads or writes `items`, as one slot per layer is when the forward synchronises its stream before the next."
 params = [
   { name = "items", kind = "out", elem = "bytes", len = "8 * 232", host_visible = true },
   { name = "qkv", kind = "in", elem = "f32", list = "count", len = "(n_tokens - 1) * qkv_stride + (2 * k_heads * 128 + v_heads * 128)" },
@@ -1961,7 +2041,7 @@ params = [
   { name = "kn", kind = "out", elem = "f32", list = "count", len = "n_tokens * k_heads * 128" },
   { name = "raw_rows", kind = "out", elem = "f32", list = "count", len = "n_tokens * v_heads * 128" },
   { name = "state", kind = "inout", elem = "f32", list = "count", len = "v_heads * 128 * 128" },
-  { name = "out", kind = "out", elem = "f32", list = "count", len = "n_tokens * v_heads * 128" },
+  { name = "out", kind = "out", elem = "f32", len = "out_rows * v_heads * 128" },
   { name = "state_0", kind = "out", elem = "f32", list = "count", optional = true, len = "v_heads * 128 * 128" },
   { name = "state_1", kind = "out", elem = "f32", list = "count", optional = true, len = "k_heads * 128 + v_heads * 130" },
   { name = "state_2", kind = "out", elem = "f32", list = "count", optional = true, len = "k_heads * 128 + v_heads * 130" },
@@ -1985,13 +2065,19 @@ params = [
   { name = "k_heads", kind = "scalar", type = "u32" },
   { name = "v_heads", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
+  { name = "out_row", kind = "scalar", type = "u32", list = "count" },
+  { name = "out_rows", kind = "scalar", type = "u32" },
+  { name = "out_q8", kind = "out", elem = "bytes", optional = true, len = "out_rows * v_heads * 128 / 32 * 36" },
+  { name = "fused_state", kind = "inout", elem = "u32", optional = true, len = "count * (5 + 8 * 2 * 64)" },
 ]
 # The recurrence keeps its scales and decays in qn and kn.
-requires = ["count >= 1", "count <= 8", "n_tokens >= 1", "n_tokens <= 8", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "chain_start < 24", "chain_rows <= 16", "chain_flush <= 1"]
+requires = ["count >= 1", "count <= 8", "n_tokens >= 1", "n_tokens <= 8", "k_heads >= 1", "2 * v_heads <= k_heads * 128", "chain_start < 24", "chain_rows <= 16", "chain_flush <= 1", "out_row + n_tokens <= out_rows"]
 probes = [
-  { count = 3, n_tokens = [3, 1, 8], chain_start = 0, chain_rows = 0, chain_flush = 0, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, eps = 1e-6 },
-  { count = 2, n_tokens = [3, 2], chain_start = 0, chain_rows = 0, chain_flush = 0, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, eps = 1e-6, with = ["state_0", "conv_0", "state_1", "conv_1"] },
-  { count = 2, n_tokens = [3, 1], chain_start = [22, 5], chain_rows = [16, 3], chain_flush = [1, 0], qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, eps = 1e-6, with = ["ring", "conv_0", "conv_1"] },
+  { count = 3, n_tokens = [3, 1, 8], chain_start = 0, chain_rows = 0, chain_flush = 0, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, eps = 1e-6, out_row = [0, 3, 4], out_rows = 12 },
+  { count = 2, n_tokens = [3, 2], chain_start = 0, chain_rows = 0, chain_flush = 0, qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, eps = 1e-6, out_row = [0, 3], out_rows = 5, with = ["state_0", "conv_0", "state_1", "conv_1"] },
+  { count = 2, n_tokens = [3, 1], chain_start = [22, 5], chain_rows = [16, 3], chain_flush = [1, 0], qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, eps = 1e-6, out_row = [0, 3], out_rows = 4, with = ["ring", "conv_0", "conv_1"] },
+  { count = 3, n_tokens = [8, 3, 1], chain_start = 0, chain_rows = 0, chain_flush = 0, qkv_stride = 12288, z_stride = 12288, k_heads = 16, v_heads = 32, eps = 1e-6, out_row = [0, 8, 11], out_rows = 12, with = ["out_q8", "fused_state"] },
+  { count = 2, n_tokens = [3, 2], chain_start = [22, 5], chain_rows = [16, 3], chain_flush = [1, 0], qkv_stride = 16384, z_stride = 16384, k_heads = 16, v_heads = 48, eps = 1e-6, out_row = [0, 3], out_rows = 5, with = ["ring", "conv_0", "conv_1", "fused_state"] },
 ]
 
 
@@ -2346,6 +2432,70 @@ probes = [
   { n_tokens = 3, mask_words = 1, heads = 24, kv_heads = 2, d = 256, ratio = 4, dense_extent = 0, max_context = 40, with = ["mask"] },
   { n_tokens = 3, mask_words = 1, heads = 24, kv_heads = 2, d = 256, ratio = 4, dense_extent = 20, max_context = 40, with = ["mask"] },
   { n_tokens = 2, mask_words = 3, heads = 24, kv_heads = 2, d = 256, ratio = 4, dense_extent = 0, max_context = 300 },
+]
+
+[[launcher]]
+name = "attention_batch"
+cpp = "AttentionBatchRows"
+returns = "supported"
+doc = "A decode batch's attention for one layer (Gufo #2018, #2035, BatchAttention): every session's rows in one launch per kernel, each row with its session's caches and position as its own decode pass computes it (prepare_attention, the indexer key projection and store_rows; with `sparse` the indexer query, its norm and rotation, pool_indexer_blocks and select_blocks; then attention_split, densely without `sparse`, and the sigmoid output gate). The launcher writes the batch's tables (rows, then the sessions) into `table` before it launches. Unsupported, launching nothing, unless the sessions' n_tokens add up to `rows` and the geometry is the batched kernels' (256-wide heads, kv groups of four, four indexer heads of 128, ratio 4, unquantized indexer projections with K a multiple of 512, a power-of-two ring). Trusted: no queued work still reads `table`, as one slot per layer is when the forward synchronises its stream before the next; each start_pos holds a value below its start_bound and each first_block one below its first_bound, as a session's position and block indices do."
+params = [
+  { name = "table", kind = "out", elem = "bytes", len = "64 * 16 + 8 * 56", host_visible = true },
+  { name = "k_cache", kind = "inout", elem = "f16", list = "count", len = "max_context * kv_heads * d" },
+  { name = "v_cache", kind = "inout", elem = "f16", list = "count", len = "max_context * kv_heads * d" },
+  { name = "ring", kind = "inout", elem = "f32", list = "count", len = "capacity * idim" },
+  { name = "blocks", kind = "inout", elem = "f16", list = "count", len = "(max_context / ratio) * idim" },
+  { name = "start_pos", kind = "in", elem = "u32", list = "count", len = "1" },
+  { name = "start_bound", kind = "scalar", type = "u32", list = "count" },
+  { name = "first_block", kind = "in", elem = "u32", list = "count", len = "1" },
+  { name = "first_bound", kind = "scalar", type = "u32", list = "count" },
+  { name = "n_tokens", kind = "scalar", type = "u32", list = "count" },
+  { name = "pool_blocks", kind = "scalar", type = "u32", list = "count" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "qg", kind = "in", elem = "f32", len = "(rows - 1) * stride + 2 * (heads + kv_heads) * d" },
+  { name = "stride", kind = "scalar", type = "u32" },
+  { name = "q_gamma", kind = "in", elem = "f32", len = "d" },
+  { name = "k_gamma", kind = "in", elem = "f32", len = "d" },
+  { name = "q", kind = "out", elem = "f32", len = "rows * heads * d" },
+  { name = "gate", kind = "out", elem = "f32", len = "rows * heads * d" },
+  { name = "x", kind = "in", elem = "f32", len = "rows * hidden" },
+  { name = "wk", kind = "quant", rows = "idim", cols = "hidden", formats = ["F32", "BF16", "F16"] },
+  { name = "wq", kind = "quant", rows = "iheads * idim", cols = "hidden", formats = ["F32", "BF16", "F16"], same_format = "wk" },
+  { name = "index_type", kind = "format", of = "wk" },
+  { name = "ik", kind = "out", elem = "f32", len = "rows * idim" },
+  { name = "iq", kind = "out", elem = "f32", len = "rows * iheads * idim" },
+  { name = "iq_gamma", kind = "in", elem = "f32", len = "idim" },
+  { name = "ik_gamma", kind = "in", elem = "f32", len = "idim" },
+  { name = "mask", kind = "out", elem = "u32", len = "rows * mask_words" },
+  { name = "scores", kind = "out", elem = "f32", len = "rows * max_blocks + 128" },
+  { name = "ctx", kind = "out", elem = "f32", len = "rows * heads * d" },
+  { name = "partials", kind = "out", elem = "f32", len = "rows * heads * 8 * (d + 2)" },
+  { name = "lists", kind = "out", elem = "u32", len = "rows * budget" },
+  { name = "counts", kind = "out", elem = "u32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "kv_heads", kind = "scalar", type = "u32" },
+  { name = "d", kind = "scalar", type = "u32" },
+  { name = "rotary_dim", kind = "scalar", type = "u32" },
+  { name = "theta", kind = "scalar", type = "f32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "hidden", kind = "scalar", type = "u32" },
+  { name = "ratio", kind = "scalar", type = "u32" },
+  { name = "iheads", kind = "scalar", type = "u32" },
+  { name = "idim", kind = "scalar", type = "u32" },
+  { name = "capacity", kind = "scalar", type = "u32" },
+  { name = "pool_grid", kind = "scalar", type = "u32" },
+  { name = "max_blocks", kind = "scalar", type = "u32" },
+  { name = "budget", kind = "scalar", type = "u32" },
+  { name = "top_k", kind = "scalar", type = "u32" },
+  { name = "mask_words", kind = "scalar", type = "u32" },
+  { name = "sparse", kind = "scalar", type = "bool" },
+  { name = "max_context", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["count >= 1", "count <= 8", "rows >= 1", "rows <= 64", "n_tokens >= 1", "n_tokens <= 8", "n_tokens <= max_context", "start_bound <= max_context - n_tokens + 1", "first_bound <= max_context / ratio + 1", "pool_blocks <= pool_grid", "ratio >= 1", "max_context / ratio <= mask_words * 32", "max_context / ratio <= max_blocks", "budget * ratio <= top_k"]
+probes = [
+  { wk = "BF16", wq = "BF16", count = 2, n_tokens = [3, 2], start_bound = [38, 39], first_bound = [11, 11], pool_blocks = [1, 0], rows = 5, stride = 13312, heads = 24, kv_heads = 2, d = 256, rotary_dim = 64, theta = 1e7, eps = 1e-6, hidden = 512, ratio = 4, iheads = 4, idim = 128, capacity = 8, pool_grid = 1, max_blocks = 32, budget = 2, top_k = 8, mask_words = 1, sparse = true, max_context = 40 },
+  { wk = "F32", wq = "F32", count = 3, n_tokens = [1, 8, 2], start_bound = [40, 33, 39], first_bound = [11, 11, 11], pool_blocks = [0, 0, 0], rows = 11, stride = 9216, heads = 16, kv_heads = 2, d = 256, rotary_dim = 64, theta = 1e7, eps = 1e-6, hidden = 1024, ratio = 4, iheads = 4, idim = 128, capacity = 16, pool_grid = 0, max_blocks = 32, budget = 2, top_k = 8, mask_words = 1, sparse = false, max_context = 40 },
 ]
 
 [[launcher]]
@@ -2788,6 +2938,27 @@ probes = [
 ]
 
 [[launcher]]
+name = "mmq_q6k_head"
+cpp = "MmqQ6KHead"
+returns = "supported"
+doc = "The Q6_K output head on int8 WMMA (Gufo #2018): out[t][m] = W . x[t] over 1-32 Q8_1 rows in one weight pass, 32 head rows per workgroup; one or two inputs at K 2048 take the dp4a head's rate with the WMMA numbers. Every row gets its one-row logits at any width (the tile's last rows and inputs are clamped, not read past m or n)."
+params = [
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q6_K"], tail = "4096" },
+  { name = "rows_q8", kind = "in", elem = "bytes", len = "n * ((k + 511) / 512 * 512) / 32 * 36" },
+  { name = "out", kind = "out", elem = "f32", len = "n * m" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+]
+requires = ["n >= 1", "n <= 32"]
+probes = [
+  { w = "Q6_K", m = 1100, n = 1, k = 2048 },
+  { w = "Q6_K", m = 300, n = 2, k = 2048 },
+  { w = "Q6_K", m = 70, n = 13, k = 2048 },
+  { w = "Q6_K", m = 33, n = 32, k = 512 },
+]
+
+[[launcher]]
 name = "mmq_q4k_sketch_vec"
 cpp = "MmqQ4KSketchVec"
 returns = "supported"
@@ -2808,6 +2979,32 @@ requires = ["m >= 1"]
 probes = [
   { w = "Q4_K", m = 4133, k = 2560, margin = 10.0, counters = 0 },
   { w = "Q4_K", m = 33, k = 256, margin = 1e30, counters = 0 },
+]
+
+[[launcher]]
+name = "mmq_q4k_sketch_rows"
+cpp = "MmqQ4KSketchRows"
+returns = "supported"
+doc = "mmq_q4k_sketch_vec for each of n (1-8) Q8_1 rows at K 2048 in one launch (Gufo #2088, qwen4exp_mmq_q4_K_sketch_rows_preq): row t's logits, at out + t * out_stride, are its one-row launch's, bit for bit. `counters` are Q4K_SKETCH_COUNTERS words, zeroed once; every completed launch leaves them zero; launches sharing them are stream-ordered. Unsupported unless k is 2048."
+params = [
+  { name = "codes", kind = "in", elem = "bytes", len = "m * (k / 32) * 8" },
+  { name = "scales", kind = "in", elem = "bytes", len = "m * (k / 32)" },
+  { name = "row_scales", kind = "in", elem = "f32", len = "m" },
+  { name = "w", kind = "quant", rows = "m", cols = "k", formats = ["Q4_K"], tail = "4096" },
+  { name = "rows_q8", kind = "in", elem = "bytes", len = "n * (((k + 511) / 512 * 512) / 32 * 36)" },
+  { name = "out", kind = "out", elem = "f32", len = "(n - 1) * out_stride + m" },
+  { name = "counters", kind = "inout", elem = "u32", len = "10" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "n", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "out_stride", kind = "scalar", type = "u32" },
+  { name = "margin", kind = "scalar", type = "f32" },
+]
+requires = ["m >= 1", "n >= 1", "n <= 8", "out_stride >= m"]
+probes = [
+  { w = "Q4_K", m = 4133, n = 8, k = 2048, out_stride = 4140, margin = 10.0, counters = 0 },
+  { w = "Q4_K", m = 33, n = 1, k = 2048, out_stride = 33, margin = 1e30, counters = 0 },
+  { w = "Q4_K", m = 96, n = 3, k = 2048, out_stride = 100, margin = 0.0, counters = 0 },
 ]
 
 [[launcher]]
@@ -2839,6 +3036,7 @@ probes = [
   { w = "Q5_K", m = 2048, k = 512, n_tokens = 16, n_experts = 3, n_used = 1, scratch_bytes = 4194304 },
   { w = "Q6_K", m = 2048, k = 512, n_tokens = 16, n_experts = 3, n_used = 1, scratch_bytes = 4194304 },
   { w = "Q6_K", m = 2048, k = 512, n_tokens = 1, n_experts = 8, n_used = 8, scratch_bytes = 4194304 },
+  { w = "Q8_0", m = 2048, k = 512, n_tokens = 128, n_experts = 64, n_used = 1, scratch_bytes = 4194304 },
 ]
 
 [[launcher]]
@@ -2869,10 +3067,64 @@ probes = [
 ]
 
 [[launcher]]
+name = "mmq_moe_gated_vec_routed"
+cpp = "MmqMoeGatedVecRouted"
+returns = "supported"
+doc = "mmq_moe_gated_vec of 9-64 tokens over the expert groups router_batch wrote from these ids (Gufo #2018, qwen4exp_mmq_moe_gated_vec_routed), with the same results; `rows_q8`, when given, is x quantized as mmq_quantize_q8_1 does it. Trusted: `groups` is router_batch's from exactly these ids, n_tokens and n_used."
+params = [
+  { name = "weight_type", kind = "format", of = "gate" },
+  { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K"], tail = "4096" },
+  { name = "up", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K"], same_format = "gate", tail = "4096" },
+  { name = "x", kind = "in", elem = "f32", len = "n_tokens * k" },
+  { name = "rows_q8", kind = "in", elem = "bytes", optional = true, len = "n_tokens * ((k + 511) / 512 * 512) / 32 * 36" },
+  { name = "ids", kind = "indices", signed = true, padded = true, len = "n_tokens * n_used", below = "n_experts" },
+  { name = "groups", kind = "inout", elem = "i32", len = "2 + 2 * n_tokens * n_used * 18" },
+  { name = "out", kind = "out", elem = "f32", len = "n_tokens * n_used * m" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "n_experts", kind = "scalar", type = "u32" },
+  { name = "n_used", kind = "scalar", type = "u32" },
+  { name = "scratch", kind = "out", elem = "bytes", len = "scratch_bytes" },
+  { name = "scratch_bytes", kind = "scalar", type = "usize" },
+]
+requires = ["n_tokens >= 9", "n_tokens <= 64", "n_used >= 1", "n_used <= 32", "scratch_bytes >= (n_tokens * ((k + 511) / 512 * 512) / 32 * 36 + 255) / 256 * 256"]
+probes = [
+  { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 12, n_experts = 12, n_used = 10, scratch_bytes = 4194304 },
+  { gate = "Q5_K", up = "Q5_K", m = 512, k = 2048, n_tokens = 64, n_experts = 64, n_used = 8, scratch_bytes = 4194304, with = ["rows_q8"] },
+]
+
+[[launcher]]
+name = "mmq_moe_down_vec_routed"
+cpp = "MmqMoeDownVecRouted"
+returns = "supported"
+doc = "mmq_moe_vec's down projection of `slots` one-expert rows (n_used 1) with the slot order and runs router_batch wrote from these ids (Gufo #2018, qwen4exp_mmq_moe_down_vec_routed), with the same results. Trusted: `order` is router_batch's from exactly these ids."
+params = [
+  { name = "weight_type", kind = "format", of = "w" },
+  { name = "w", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q5_1", "Q6_K", "Q8_0"], tail = "4096" },
+  { name = "x", kind = "in", elem = "f32", len = "slots * k" },
+  { name = "ids", kind = "indices", signed = true, padded = true, len = "slots", below = "n_experts" },
+  { name = "order", kind = "inout", elem = "i32", len = "3 * slots + 1" },
+  { name = "out", kind = "out", elem = "f32", len = "slots * m" },
+  { name = "m", kind = "scalar", type = "u32" },
+  { name = "k", kind = "scalar", type = "u32" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "n_experts", kind = "scalar", type = "u32" },
+  { name = "scratch", kind = "out", elem = "bytes", len = "scratch_bytes" },
+  { name = "scratch_bytes", kind = "scalar", type = "usize" },
+]
+requires = ["slots >= 2", "slots <= 1024", "scratch_bytes >= (slots * ((k + 511) / 512 * 512) / 32 * 36 + 8 * slots + 255) / 256 * 256"]
+probes = [
+  { w = "Q5_K", m = 2048, k = 512, slots = 128, n_experts = 3, scratch_bytes = 4194304 },
+  { w = "Q5_1", m = 2560, k = 640, slots = 90, n_experts = 3, scratch_bytes = 4194304 },
+  { w = "Q6_K", m = 2048, k = 512, slots = 80, n_experts = 3, scratch_bytes = 4194304 },
+]
+
+[[launcher]]
 name = "mmq_moe_gated_vec"
 cpp = "MmqMoeGatedVec"
 returns = "supported"
-doc = "Routed gate/up projection with SwiGLU, out[t][s] = silu(gate . x[t]) * (up . x[t]), for 1-8 tokens (Q4_K and Q5_K: up to 64 rows; Q6_K since Gufo #1822)."
+doc = "Routed gate/up projection with SwiGLU, out[t][s] = silu(gate . x[t]) * (up . x[t]), for 1-8 tokens (Q4_K and Q5_K: up to 64 rows; Q8_0: up to 16 rows in one grouped launch whose slots keep their dot and reduction, Gufo #2035; Q6_K since Gufo #1822)."
 params = [
   { name = "weight_type", kind = "format", of = "gate" },
   { name = "gate", kind = "quant", rows = "n_experts * m", cols = "k", formats = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"], tail = "4096" },
@@ -2898,6 +3150,7 @@ probes = [
   { gate = "Q4_K", up = "Q4_K", m = 640, k = 2560, n_tokens = 12, n_experts = 12, n_used = 10, scratch_bytes = 58112 },
   { gate = "Q5_K", up = "Q5_K", m = 512, k = 2048, n_tokens = 32, n_experts = 64, n_used = 8, scratch_bytes = 4194304 },
   { gate = "Q8_0", up = "Q8_0", m = 640, k = 2560, n_tokens = 5, n_experts = 3, n_used = 2, scratch_bytes = 4194304 },
+  { gate = "Q8_0", up = "Q8_0", m = 512, k = 2048, n_tokens = 16, n_experts = 64, n_used = 8, scratch_bytes = 4194304 },
   { gate = "Q6_K", up = "Q6_K", m = 512, k = 2048, n_tokens = 1, n_experts = 4, n_used = 2, scratch_bytes = 4194304 },
   { gate = "Q6_K", up = "Q6_K", m = 640, k = 2560, n_tokens = 8, n_experts = 12, n_used = 8, scratch_bytes = 4194304 },
 ]

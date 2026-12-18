@@ -26,6 +26,8 @@ use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
 /// Rows the vector kernels take at most; wider batches take the tiled GEMMs.
 pub(crate) const VEC_BATCH: u32 = 8;
+/// Rows of a decode batch's fused HC mixer (`kFusedMixerRows`, Gufo #2035).
+pub(crate) const FUSED_MIXER_ROWS: u32 = 12;
 /// Verification rows the penalized argmax selects at once.
 pub(crate) const PENALTY_ROWS: usize = 7;
 /// Key-tile splits per row of a narrow attention batch.
@@ -256,6 +258,14 @@ pub(crate) struct Stage {
     pub q8_src: [Option<(usize, u32, u32)>; 2],
     pub x_q8t: DeviceBuffer<u8>,
     pub mmq: DeviceBuffer<u8>,
+    /// Q8_1 rows of one WMMA output-head launch ([`k::Q6K_HEAD_ROWS`] rows
+    /// of the widest Q8_0 K, `s_.head_q8`): the head's wide and prefill rows.
+    pub head_q8: DeviceBuffer<u8>,
+    /// The shared expert's down projection input in a batch's MoE while the
+    /// routed gate/up reads the Q8_1 rows of `mixed` from `x_q8t`
+    /// (`moe_side_q8_`, Gufo #2018): [`k::ROUTE_ROWS`] + 8 rows of the
+    /// widest Q8_0 K.
+    pub moe_side_q8: DeviceBuffer<u8>,
     /// The rows in `x_q8t` and their layout.
     pub q8t_src: Option<Q8tKey>,
     /// (device address, rows, cols, bf16) of the rows in `x_half`.
@@ -386,9 +396,16 @@ pub(crate) struct Scratch {
     /// The one-token gated expert launch's group counters, zeroed once
     /// alike (`moe_down_q8_state_`, `mmq_moe_gated_down_vec`, Gufo #1712).
     pub moe_down_q8_state: DeviceBuffer<u32>,
-    /// The two counters of the sketched draft head's launches
-    /// (`DraftSketch::counters`), zeroed once alike; this executor's own.
+    /// The counters of the sketched draft head's launches
+    /// (`DraftSketch::counters`, `Q4K_SKETCH_COUNTERS` words since Gufo
+    /// #2088), zeroed once alike; this executor's own.
     pub draft_sketch_counters: DeviceBuffer<u32>,
+    /// `router_batch`'s counters, zeroed once alike, and its routings for
+    /// the batched routed experts (`router_batch_state_`, `route_groups_`,
+    /// `route_order_`, Gufo #2018): [`k::ROUTE_ROWS`] rows at most.
+    pub router_batch_state: DeviceBuffer<u32>,
+    pub route_groups: DeviceBuffer<i32>,
+    pub route_order: DeviceBuffer<i32>,
     /// The fused decode mixer's Q8_1 rows of `lo`, which nothing reads
     /// back: the separate route's up projection reads them from an `x_q8`
     /// slot.
@@ -884,8 +901,20 @@ impl Scratch {
             router_fused_state: alloc::<u32>(stream, k::ROUTER_FUSED_STATE_WORDS)?,
             indexer_fused_state: alloc::<u32>(stream, k::INDEXER_FUSED_STATE_WORDS)?,
             moe_down_q8_state: alloc::<u32>(stream, k::MOE_DOWN_Q8_STATE_WORDS)?,
-            draft_sketch_counters: alloc::<u32>(stream, 2)?,
-            lo_q8: alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, c.hc_low_rank as usize))?,
+            draft_sketch_counters: alloc::<u32>(stream, k::Q4K_SKETCH_COUNTERS)?,
+            router_batch_state: alloc::<u32>(stream, k::ROUTER_BATCH_STATE_WORDS)?,
+            route_groups: alloc::<i32>(
+                stream,
+                k::route_groups_words(k::ROUTE_ROWS as usize * c.num_experts_used as usize),
+            )?,
+            route_order: alloc::<i32>(
+                stream,
+                k::route_order_words(k::ROUTE_ROWS as usize * c.num_experts_used as usize),
+            )?,
+            lo_q8: alloc::<u8>(
+                stream,
+                k::q8_1_bytes(FUSED_MIXER_ROWS as usize, c.hc_low_rank as usize),
+            )?,
             qkvz,
             alpha_beta,
             conv_scratch,
@@ -950,16 +979,26 @@ impl Scratch {
             mtp_ids: alloc::<u32>(stream, workspace)?,
             mtp_scratch_ids: alloc::<u32>(stream, workspace)?,
         };
+        // A decode batch's fused mixer of up to FUSED_MIXER_ROWS rows keeps
+        // its norm's Q8_1 rows in a slot (rank 256 only, `FusedMixer`).
+        let mixer_rows = if c.hc_low_rank <= 256 { FUSED_MIXER_ROWS } else { VEC_BATCH };
+        let x_q8_bytes = k::q8_1_bytes(VEC_BATCH as usize, model.max_q8_cols)
+            .max(k::q8_1_bytes(mixer_rows as usize, c.hc_dim() as usize));
         let stage = Stage {
             x_half,
-            x_q8: [
-                alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, model.max_q8_cols))?,
-                alloc::<u8>(stream, k::q8_1_bytes(VEC_BATCH as usize, model.max_q8_cols))?,
-            ],
+            x_q8: [alloc::<u8>(stream, x_q8_bytes)?, alloc::<u8>(stream, x_q8_bytes)?],
             q8_slot: 0,
             q8_src: [None; 2],
             x_q8t,
             mmq,
+            head_q8: alloc::<u8>(
+                stream,
+                k::q8_1_bytes(k::Q6K_HEAD_ROWS as usize, model.max_q8_cols),
+            )?,
+            moe_side_q8: alloc::<u8>(
+                stream,
+                k::q8_1_bytes((k::ROUTE_ROWS + VEC_BATCH) as usize, model.max_q8_cols),
+            )?,
             q8t_src: None,
             half_src: None,
             draft_head_ids: zeroed_indices(
