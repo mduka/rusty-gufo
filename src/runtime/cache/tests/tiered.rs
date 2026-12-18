@@ -9,13 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gufo_cache::disk::{
     CompatibilityDigest, DiskCatalog, DiskCatalogRankForTesting, DiskCatalogTokens, DiskComponent,
     DiskDescription, DiskEviction, DiskEvictionVisitor, DiskFileId, DiskManifest, DiskPayload,
-    DiskPublicationStep, DiskRetireResult, DiskStore, DiskTokenStorage, DiskWriteBuffer,
-    disk_checksum, disk_file_name, disk_metadata_allowance,
+    DiskPublicationStep, DiskRetireResult, DiskStore, DiskTokenStorage, DiskWallClock,
+    DiskWriteBuffer, disk_checksum, disk_file_name, disk_metadata_allowance,
 };
 use gufo_cache::prefix_index::{
     ComponentAvailability, IndexEntryId, LiveFrontier, PrefixIndex, PrefixQuery, SelectionReason,
@@ -985,6 +985,104 @@ fn disk_use_history_survives_catalog_restart() {
     assert!(f.open(first.id()) && !f.open(second.id()));
     assert!(recovered.evict_one(&mut f.index(), None).expect("evict").is_some());
     assert_eq!(f.disk.stats().managed_bytes, 0);
+}
+
+/// `--cache-disk-max-age`: a checkpoint retires once its last store or
+/// restore is older than the limit; the stamps survive a restart, and a
+/// reader pin defers retirement (Gufo #2061).
+#[test]
+fn disk_max_age_retires_by_last_store_or_restore() {
+    const HOUR: u64 = 60 * 60;
+    let mut f = Tiered::new();
+    let start = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let now = Arc::new(Mutex::new(start));
+    let set = |at: SystemTime| *lock(&now) = at;
+    let clock: DiskWallClock = {
+        let now = now.clone();
+        Arc::new(move || *lock(&now))
+    };
+    let max_age = Duration::from_secs(24 * HOUR);
+    let at = |offset: u64| 1_800_000_000 + offset as i64;
+    let open = |f: &Tiered| {
+        DiskCatalog::open(
+            &f.ledger,
+            f.disk.clone(),
+            &mut f.index(),
+            u64::MAX,
+            usize::MAX,
+            None,
+            Some(clock.clone()),
+        )
+        .expect("catalog")
+    };
+    let (stale, restored, stored);
+    {
+        let mut catalog = open(&f);
+        let publish = |f: &mut Tiered, catalog: &mut DiskCatalog, tokens: usize| {
+            f.append(tokens, tokens / 2);
+            let checkpoint = f.capture();
+            f.publish(&checkpoint, false, None);
+            catalog.track(checkpoint.id(), &mut f.index(), &mut |_| Ok(())).expect("track");
+            checkpoint.id()
+        };
+        stale = publish(&mut f, &mut catalog, 8);
+        restored = publish(&mut f, &mut catalog, 4);
+        // An unflushed record dates from its manifest: the real
+        // publication time.
+        let real = SystemTime::now().duration_since(UNIX_EPOCH).expect("epoch").as_secs() as i64;
+        let unflushed = f.disk.use_history(stale).used_at_seconds;
+        assert!(unflushed > real - 60 && unflushed <= real + 1, "{unflushed} near {real}");
+        set(start + Duration::from_secs(20 * HOUR));
+        stored = publish(&mut f, &mut catalog, 4);
+        catalog.touch(restored).expect("touch");
+        assert_eq!(
+            catalog.retire_unused_for(max_age, &mut f.index(), &mut |_| Ok(())).expect("retire"),
+            0
+        );
+        set(start + Duration::from_secs(30 * HOUR));
+        let mut retired = Vec::new();
+        let count = catalog
+            .retire_unused_for(max_age, &mut f.index(), &mut |eviction| {
+                retired.push(eviction.description.manifest().checkpoint);
+                Ok(())
+            })
+            .expect("retire");
+        assert_eq!(count, 1);
+        assert_eq!(retired, [stale]);
+        assert!(!f.open(stale) && f.open(restored) && f.open(stored));
+        // No limit retires nothing.
+        assert_eq!(
+            catalog
+                .retire_unused_for(Duration::ZERO, &mut f.index(), &mut |_| Ok(()))
+                .expect("retire"),
+            0
+        );
+        assert_eq!(catalog.flush_uses(), 0);
+        assert_eq!(f.disk.use_history(restored).used_at_seconds, at(20 * HOUR));
+        assert_eq!(f.disk.use_history(stored).used_at_seconds, at(20 * HOUR));
+    }
+    // A restart reads the stamps back: exactly the limit stays, past it
+    // goes, and a reader pin defers retirement to a later call.
+    set(start + Duration::from_secs(44 * HOUR));
+    let mut recovered = open(&f);
+    assert_eq!(recovered.size(), 2);
+    assert_eq!(
+        recovered.retire_unused_for(max_age, &mut f.index(), &mut |_| Ok(())).expect("retire"),
+        0
+    );
+    set(start + Duration::from_secs(44 * HOUR + 1));
+    let pin = f.disk.pin(stored, 0);
+    assert_eq!(
+        recovered.retire_unused_for(max_age, &mut f.index(), &mut |_| Ok(())).expect("retire"),
+        1
+    );
+    assert!(!f.open(restored) && f.open(stored));
+    drop(pin);
+    assert_eq!(
+        recovered.retire_unused_for(max_age, &mut f.index(), &mut |_| Ok(())).expect("retire"),
+        1
+    );
+    assert!(recovered.size() == 0 && f.disk.stats().managed_bytes == 0);
 }
 
 #[test]

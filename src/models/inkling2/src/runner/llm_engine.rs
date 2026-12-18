@@ -531,6 +531,7 @@ impl PromptFormat<Inkling2PromptContext> for Inkling2Runner {
             tokens,
             context: Some(Arc::new(context)),
             cache_prefix_tokens: prefix,
+            shared_prefix_tokens: 0,
         }))
     }
 

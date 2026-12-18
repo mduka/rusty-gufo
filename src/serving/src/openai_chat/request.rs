@@ -25,7 +25,8 @@ pub(super) fn parse_request(
     backend: &Arc<dyn TextGenerationBackend>,
     output: &mut ParsedChatRequest,
 ) -> Result<Option<HttpResponse>> {
-    let environment = chat_environment(backend);
+    let mut environment = chat_environment(backend);
+    environment.image_budget_bytes = request.image_budget_bytes;
     let decoded = match decode_chat_request(ChatApi::Chat, &request.body, &environment) {
         Ok(Decoded::Accepted(decoded)) => decoded,
         Ok(Decoded::Rejected(response)) => return Ok(Some(response)),

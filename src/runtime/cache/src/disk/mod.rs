@@ -18,7 +18,8 @@ use crate::types::{ComponentDescriptor, ComponentPosition, Token};
 #[cfg(feature = "testing")]
 pub use catalog::DiskCatalogRankForTesting;
 pub use catalog::{
-    DiskCatalog, DiskCatalogTokens, DiskEviction, DiskEvictionVisitor, disk_metadata_allowance,
+    DiskCatalog, DiskCatalogTokens, DiskEviction, DiskEvictionVisitor, DiskWallClock,
+    disk_metadata_allowance,
 };
 pub use format::{decode_manifest, disk_checksum, disk_file_name, encode_manifest};
 pub use store::DiskStore;
@@ -243,6 +244,9 @@ pub struct DiskUseHistory {
     pub last_used: u64,
     pub admitted_bytes: u64,
     pub reused_at: Option<u64>,
+    /// Wall-clock time of the last store or restore, in seconds since the
+    /// Unix epoch; 0 when unknown (Gufo #2061).
+    pub used_at_seconds: i64,
 }
 
 /// Host-buffer publication: the caller keeps the immutable buffers admitted

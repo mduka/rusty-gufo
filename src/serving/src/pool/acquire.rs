@@ -96,6 +96,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             context,
             reuse_prompt,
             cache_prefix_tokens,
+            shared_prefix_tokens,
             stop_at_eos,
             persist,
             capture,
@@ -145,6 +146,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             &sampling,
             context.clone(),
             cache_prefix_tokens,
+            shared_prefix_tokens,
             self.cache.capacity() > 1,
             is_cancelled,
         )?;

@@ -306,6 +306,7 @@ impl Gemma4Prompt {
             tokens,
             context: Some(Arc::new(ImageContext::new(prompt))),
             cache_prefix_tokens,
+            shared_prefix_tokens: 0,
         })
     }
 }
@@ -341,7 +342,12 @@ impl PromptFormat<ImageContext> for Gemma4Prompt {
                 cache_prefix_tokens = tokens.len() - suffix.len();
             }
         }
-        Ok(Some(TextPreparedPrompt { tokens, context: None, cache_prefix_tokens }))
+        Ok(Some(TextPreparedPrompt {
+            tokens,
+            context: None,
+            cache_prefix_tokens,
+            shared_prefix_tokens: 0,
+        }))
     }
 
     fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {

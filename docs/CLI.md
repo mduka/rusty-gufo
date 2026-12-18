@@ -120,6 +120,11 @@ of text, images, video and audio.
   across requests and restarts. In practice: repeated or shared prompts get
   much faster; costs disk space. One server owns a directory at a time.
 - `--cache-disk-bytes` — the maximum size of that cache on disk.
+- `--cache-disk-max-age` — remove disk checkpoints that haven't been stored
+  or restored for that long, at startup and while the server is idle: a whole
+  number followed by `s`, `m`, `h` or `d`, such as `24h`. By default
+  checkpoints stay until the space is needed. Checkpoints in RAM don't
+  expire.
 - `--cache-disk-staging-bytes` — ignored, with a warning: disk writes and
   restores stream every checkpoint through an internal 8 MiB buffer. Kept so
   existing command lines still start.
@@ -259,7 +264,6 @@ Use `gufo serve image --model DIR` for [Qwen-Image-2.1](models/qwen-image-2.1/RE
 - `--lora NAME=PATH` registers a LoRA adapter for the transformer at startup (repeatable); requests select it by name ([LoRA adapters](models/qwen-image-2.1/README.md#lora-adapters)). Names are 1 to 64 of `A-Z a-z 0-9 . _ -`; an adapter that does not fit the checkpoint stops startup
 - `--lora-default NAME:SCALE` applies a registered adapter to requests that omit `loras` (repeatable, in order)
 - `--steps-default N` sets the denoising steps of requests that omit `steps` (2 to 100; the checkpoint's own by default, Turbo accepts only 8)
-- `--max-request-bytes` defaults to 32 MiB here, so an edit can carry its 20 MiB of reference images; an explicit value is kept
 
 ```sh
 gufo serve image --model "$MODEL_DIR" --lora voxel=/models/loras/voxel.safetensors \
@@ -293,7 +297,7 @@ an idle server holds no model memory.
 
 The command takes the shared server options. The server runs one job at a time
 and queues one more, whatever `--sessions` says, and further requests get 429.
-Keyframes sent with a request count toward `--max-request-bytes`, 8 MiB by
+Keyframes sent with a request count toward `--max-request-bytes`, 128 MiB by
 default. The [server guide](SERVER.md#videos) lists the request fields, the
 job states and the errors.
 
@@ -330,10 +334,8 @@ These apply to every modality, before or after the subcommand:
   closed to admit a new client. A health poll (`GET /`, `/health`,
   `/v1/health`, `/healthz`) is still answered at the limit, so a supervisor
   does not read a busy server as a dead one.
-- `--max-request-bytes` — maximum request body size, 8 MiB by default and
-  32 MiB for `serve image`, whose edits carry up to 20 MiB of reference
-  images. In practice: matters mostly for ASR, since requests carry whole
-  audio files.
+- `--max-request-bytes` — maximum request body size, 128 MiB by default. The
+  images of a chat request may read 3/4 of it, at least 20 MiB.
 - `--api-key` — if set, requests require `Authorization: Bearer <key>` or, as
   llama-server accepts from Anthropic clients, `X-Api-Key: <key>`; a browser
   WebSocket may send it as the `openai-insecure-api-key.<key>` subprotocol.

@@ -9,7 +9,6 @@
 //! moves their components, which serving code accounts for but never
 //! inspects.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::json_constraint::{ConstraintVocabulary, ToolFormat, ToolSyntax};
@@ -17,6 +16,7 @@ use crate::sampling::{SamplingConfig, TokenLogprobs};
 
 use super::chat::ChatRequest;
 use super::error::{Error, Result};
+use super::host_budget::host_snapshot_ceiling_bytes;
 
 /// The component cache's resources for a runner whose state is the
 /// adapter's slot.
@@ -161,6 +161,10 @@ pub struct TextPreparedPrompt<C> {
     /// The snapshot boundary before mutable assistant framing; zero uses the
     /// complete prompt.
     pub cache_prefix_tokens: usize,
+    /// The end of the prefix new conversations are expected to repeat
+    /// verbatim, such as leading system turns, or zero for none. The prompt
+    /// cache may keep a checkpoint there for them (Gufo #1672).
+    pub shared_prefix_tokens: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -703,6 +707,7 @@ pub trait TextModelRunner: Send + Sync + 'static {
             tokens,
             context: None,
             cache_prefix_tokens: 0,
+            shared_prefix_tokens: 0,
         }))
     }
 
@@ -746,7 +751,11 @@ pub trait TextModelRunner: Send + Sync + 'static {
     /// For a runner that publishes [`Self::tool_format`] markup but whose
     /// model writes another call syntax: the syntax grammars constrain for
     /// `request` (`ToolGrammarSyntax`, Gufo #1303). `None` constrains the
-    /// published one.
+    /// published one. Parsing follows the published dialect, except that a
+    /// Qwen spelling whose values carry no framing newlines
+    /// (`parameter_open` "<parameter=", `raw_value_open` without a final
+    /// '\n', `value_close` "</parameter>") makes Qwen calls keep every byte
+    /// of a value up to its "</parameter>" (Gufo #2023).
     fn tool_grammar_syntax(&self, request: &ChatRequest) -> Option<ToolSyntax> {
         let _ = request;
         None
@@ -1040,215 +1049,6 @@ pub fn default_advance_batch<R: TextModelRunner + ?Sized>(
     advances.iter_mut().map(|a| runner.advance(a.state, a.token)).collect()
 }
 
-/// The value of a `/proc/meminfo` field in KiB, as the kernel prints it.
-fn meminfo_kib(meminfo: &str, name: &str) -> Option<u64> {
-    meminfo
-        .lines()
-        .find_map(|l| l.strip_prefix(name))
-        .and_then(|v| v.split_whitespace().next()?.parse::<u64>().ok())
-}
-
-/// KiB in bytes, saturating at the byte range.
-fn kib_to_bytes(kib: u64) -> u64 {
-    kib.saturating_mul(1024)
-}
-
-/// `MemAvailable` minus `CmaFree` from `/proc/meminfo` text, in bytes: free
-/// CMA pages count as available but only hold movable pages, not GPU
-/// allocations, and the kernel's KHO scratch area can make that several GiB.
-/// `None` without `MemAvailable`.
-pub fn meminfo_available_bytes(meminfo: &str) -> Option<u64> {
-    let available = meminfo_kib(meminfo, "MemAvailable:")?;
-    let cma_free = meminfo_kib(meminfo, "CmaFree:").unwrap_or(0);
-    // Both fields can exceed the byte range while their difference fits.
-    Some(kib_to_bytes(available.saturating_sub(cma_free)))
-}
-
-/// The host memory figures the snapshot budgets derive from, in bytes
-/// (`ext::HostMemorySample`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostMemorySample {
-    /// `MemAvailable`, or `MemFree` without it.
-    pub available: u64,
-    /// `CmaFree`: free CMA pages, KHO scratch included. `MemAvailable`
-    /// counts them, but they hold only movable pages (page cache, anonymous
-    /// memory), never pinned or GPU memory.
-    pub cma_free: u64,
-    /// Room left under the process's cgroup v2 limits; `u64::MAX` without
-    /// one.
-    pub cgroup_available: u64,
-    /// State promised to sessions but not yet committed.
-    pub outstanding: u64,
-}
-
-impl Default for HostMemorySample {
-    fn default() -> Self {
-        Self { available: 0, cma_free: 0, cgroup_available: u64::MAX, outstanding: 0 }
-    }
-}
-
-impl HostMemorySample {
-    /// RAM that pinned and GPU memory may still take: available less free
-    /// CMA pages, within the cgroup limit, less outstanding state
-    /// (`PinnableBytes`).
-    pub fn pinnable_bytes(&self) -> u64 {
-        self.available
-            .saturating_sub(self.cma_free)
-            .min(self.cgroup_available)
-            .saturating_sub(self.outstanding)
-    }
-
-    /// The automatic snapshot budget: half of [`Self::pinnable_bytes`], or
-    /// [`Self::snapshot_ceiling_bytes`] when `--cache-ram-reserve-bytes` set
-    /// the reserve (`SnapshotBudgetBytes`).
-    pub fn snapshot_budget_bytes(&self) -> u64 {
-        if gufo_mem::host_reserve_configured() {
-            return self.snapshot_ceiling_bytes();
-        }
-        self.pinnable_bytes() / 2
-    }
-
-    /// The most an explicit cache limit may pin: available less the larger
-    /// of free CMA pages and the host reserve
-    /// ([`gufo_mem::host_reserve_bytes`]), within the cgroup limit less the
-    /// reserve, less outstanding state (`SnapshotCeilingBytes`). The reserve
-    /// and free CMA pages overlap: the OS and other processes keep their
-    /// headroom in pages pins cannot use, so it is not subtracted twice
-    /// (#1198). Pins still never count CMA pages.
-    pub fn snapshot_ceiling_bytes(&self) -> u64 {
-        let reserve = gufo_mem::host_reserve_bytes();
-        let host = self.available.saturating_sub(self.cma_free.max(reserve));
-        let cgroup = self.cgroup_available.saturating_sub(reserve);
-        host.min(cgroup).saturating_sub(self.outstanding)
-    }
-
-    /// How far the host's available memory is below its reserve
-    /// (`HostReserveShortfallBytes`): max(`CmaFree`,
-    /// [`gufo_mem::host_reserve_bytes`]) minus `MemAvailable`, or 0. Memory
-    /// actually in use, not state promised to sessions: a page the RAM
-    /// cache borrowed from that promise and gives back raises the promise
-    /// as much as `MemAvailable`, so only real memory measures what a
-    /// release achieves. Gufo's own growth stops well above it, so a
-    /// shortfall means memory another process took (Gufo #932). The cgroup
-    /// limit is not used: state pages are not charged to it.
-    pub fn reserve_shortfall_bytes(&self) -> u64 {
-        self.cma_free.max(gufo_mem::host_reserve_bytes()).saturating_sub(self.available)
-    }
-
-    /// The sample and the ceiling it implies, as space-separated key=value
-    /// pairs for refusal logs (`DescribeHostMemory`).
-    pub fn describe(&self) -> String {
-        let mut text =
-            format!("host_available_bytes={} cma_free_bytes={}", self.available, self.cma_free);
-        if self.cgroup_available != u64::MAX {
-            text += &format!(" cgroup_available_bytes={}", self.cgroup_available);
-        }
-        text + &format!(
-            " outstanding_state_bytes={} host_reserve_bytes={} host_ceiling_bytes={}",
-            self.outstanding,
-            gufo_mem::host_reserve_bytes(),
-            self.snapshot_ceiling_bytes()
-        )
-    }
-}
-
-/// `MemAvailable` and `CmaFree` from `/proc/meminfo` text (`MeminfoSample`);
-/// `None` without `MemAvailable`. The cgroup and outstanding fields keep
-/// their defaults.
-pub fn meminfo_sample(meminfo: &str) -> Option<HostMemorySample> {
-    Some(HostMemorySample {
-        available: kib_to_bytes(meminfo_kib(meminfo, "MemAvailable:")?),
-        cma_free: kib_to_bytes(meminfo_kib(meminfo, "CmaFree:").unwrap_or(0)),
-        ..HostMemorySample::default()
-    })
-}
-
-/// `/proc/meminfo` alone, without the cgroup walk of [`sample_host_memory`]:
-/// enough for [`HostMemorySample::reserve_shortfall_bytes`], which ignores
-/// cgroup limits, on paths that sample per request.
-pub fn sample_host_meminfo() -> HostMemorySample {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    meminfo_sample(&meminfo).unwrap_or_else(|| HostMemorySample {
-        available: meminfo_kib(&meminfo, "MemFree:").map_or(0, kib_to_bytes),
-        ..HostMemorySample::default()
-    })
-}
-
-/// This host's sample now (`SampleHostMemory`): `/proc/meminfo`, the
-/// cgroup v2 limits of `/proc/self/cgroup`, and the state promised to
-/// sessions but not committed yet. Unified-memory device allocations draw
-/// from the same RAM, so HIP's device capacity is not used.
-pub fn sample_host_memory() -> HostMemorySample {
-    let mut sample = sample_host_meminfo();
-    let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    sample.cgroup_available =
-        cgroup_available_bytes(Path::new("/sys/fs/cgroup"), &membership, u64::MAX);
-    sample.outstanding = gufo_mem::StateLedger::process().outstanding_bytes() as u64;
-    sample
-}
-
-/// `host_available` bounded by every cgroup v2 memory limit from the
-/// process's cgroup (named in `membership`, the `/proc/self/cgroup` text) up
-/// to `root` (upstream `CgroupAvailableBytes`). A child cgroup may
-/// say "max" beneath a limited ancestor. `memory.current` includes page cache
-/// the kernel reclaims under pressure: inactive file pages count as free, the
-/// active ones may still be in use, and dirty and writeback pages cannot be
-/// dropped until written, so both stay charged. A malformed `memory.stat` is
-/// ignored.
-pub fn cgroup_available_bytes(root: &Path, membership: &str, host_available: u64) -> u64 {
-    let mut available = host_available;
-    // A rooted remainder or a parent step would leave `root` (Gufo #1489):
-    // such a line supplies no limit.
-    let Some(relative) = membership
-        .lines()
-        .filter_map(|l| l.strip_prefix("0::/"))
-        .find(|r| !Path::new(r).has_root() && !r.split('/').any(|part| part == ".."))
-    else {
-        return available;
-    };
-    let mut path = root.join(relative);
-    loop {
-        let read =
-            |name: &str| std::fs::read_to_string(path.join(name)).ok()?.trim().parse::<u64>().ok();
-        if let (Some(limit), Some(mut used)) = (read("memory.max"), read("memory.current")) {
-            if let Some(reclaimable) = std::fs::read_to_string(path.join("memory.stat"))
-                .ok()
-                .and_then(|stat| reclaimable_file_bytes(&stat))
-            {
-                used -= used.min(reclaimable);
-            }
-            available = available.min(limit.saturating_sub(used));
-        }
-        if path == root || !path.pop() {
-            break;
-        }
-    }
-    available
-}
-
-/// `inactive_file` minus dirty and writeback pages from a cgroup's
-/// `memory.stat`; `None` without `inactive_file` or with a malformed value.
-fn reclaimable_file_bytes(stat: &str) -> Option<u64> {
-    let mut words = stat.split_whitespace();
-    let (mut inactive, mut unreclaimable) = (None, 0u64);
-    while let Some(key) = words.next() {
-        let value = words.next()?.parse::<u64>().ok()?;
-        match key {
-            "inactive_file" => inactive = Some(value),
-            "file_dirty" | "file_writeback" => unreclaimable = unreclaimable.saturating_add(value),
-            _ => {}
-        }
-    }
-    Some(inactive?.saturating_sub(unreclaimable))
-}
-
-/// Host memory for snapshots: half of what pins may still take on the host
-/// and in every enclosing cgroup (`HostSnapshotBudgetBytes`). Retained
-/// snapshots and disk staging draw on it; nothing is reserved.
-pub fn host_snapshot_budget_bytes() -> usize {
-    usize::try_from(sample_host_memory().snapshot_budget_bytes()).unwrap_or(usize::MAX)
-}
-
 /// A line sink of the component cache's backing events.
 pub type CacheLog = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -1280,18 +1080,6 @@ pub fn component_cache_hooks() -> gufo_cache::resources::ComponentCacheHooks {
         Arc::new(|line: &str| cache_log(true, line)),
         Arc::new(|line: &str| cache_log(false, line)),
     )
-}
-
-/// Default RAM an explicit retained-snapshot limit leaves to the OS and
-/// other processes; `--cache-ram-reserve-bytes` replaces it
-/// ([`gufo_mem::host_reserve_bytes`]).
-pub const HOST_SNAPSHOT_HEADROOM_BYTES: u64 = 4 << 30;
-
-/// The most an explicit `--cache-ram-bytes` may claim on this host
-/// (`HostSnapshotCeilingBytes`): [`HostMemorySample::snapshot_ceiling_bytes`]
-/// of a fresh sample.
-pub fn host_snapshot_ceiling_bytes() -> usize {
-    usize::try_from(sample_host_memory().snapshot_ceiling_bytes()).unwrap_or(usize::MAX)
 }
 
 #[cfg(test)]

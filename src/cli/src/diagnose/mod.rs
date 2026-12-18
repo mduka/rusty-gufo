@@ -124,12 +124,17 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
         } else {
             "Host memory identified"
         };
-        report.add_check(
-            Check::new("memory", Status::Pass, memory)
-                .detail("totalBytes", inventory.memory.total_bytes)
-                .detail("availableBytes", inventory.memory.available_bytes)
-                .detail("memoryType", &inventory.memory.memory_type),
-        );
+        let mut check = Check::new("memory", Status::Pass, memory)
+            .detail("totalBytes", inventory.memory.total_bytes)
+            .detail("availableBytes", inventory.memory.available_bytes)
+            .detail("memoryType", &inventory.memory.memory_type);
+        // Under a container limit the host's RAM and the limit differ; both
+        // matter: the GTT limit is the host's, the RAM cache's room the
+        // limit's.
+        if inventory.memory.cgroup_limit_bytes != 0 {
+            check = check.detail("cgroupLimitBytes", inventory.memory.cgroup_limit_bytes);
+        }
+        report.add_check(check);
     }
     if matches!(section, "all" | "gpu" | "inventory") {
         let gpu = &inventory.gpu;

@@ -80,6 +80,10 @@ fn charge(ledger: &ResourceLedger, bytes: usize) -> Result<ResourceCharge> {
 
 /// New payloads are synchronized in batches by concurrent threads.
 const PAYLOAD_SYNC_BATCH: usize = 128;
+/// A `uses/` record: last use, admitted bytes, reuse flag and position, the
+/// wall-clock use time, then the checksum. Shorter records from earlier
+/// versions still read; they lack the later fields (Gufo #2061).
+const USE_RECORD_BYTES: usize = 48;
 /// An index slot also pays for its entry's shared manifest object: the
 /// `DiskManifest` header and the `Arc` counts beside it.
 const ENTRY_SLOT_BYTES: usize =
@@ -926,12 +930,26 @@ impl<'a> RecoveredClaims<'a> {
     }
 }
 
+/// Whether the durability of an earlier deletion or manifest rename is
+/// uncertain (`Recovery`, Gufo #1973).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Recovery {
+    #[default]
+    None,
+    /// Startup rejects, inconsistent claim counts or an interrupted sweep:
+    /// publication and retirement wait for explicit orphan recovery.
+    Explicit,
+    /// Only a failed durability barrier, which the next streamed
+    /// publication sweeps before it reads its sources.
+    BeforeStream,
+}
+
 #[derive(Default)]
 pub(crate) struct IoState {
     publication_stats: DiskPublicationStats,
     /// Durability of an earlier deletion or manifest rename is uncertain:
     /// publication and retirement wait for orphan recovery.
-    recovery_required: bool,
+    recovery: Recovery,
     /// Publications batch durability with one `syncfs` until it fails other
     /// than with a writeback error; from then on they fsync each payload
     /// (Gufo #1549).
@@ -1147,7 +1165,7 @@ impl StoreShared {
         let Some(mut st) = shared.try_lock_io() else {
             return false;
         };
-        if st.recovery_required {
+        if st.recovery != Recovery::None {
             return false;
         }
         let file = {
@@ -1174,22 +1192,26 @@ impl StoreShared {
         {
             let stats = lock(&shared.stats);
             let after_removal = stats.managed_bytes - stats.managed_bytes.min(released);
-            if after_removal > shared.budget_bytes || shared.budget_bytes - after_removal < 40 {
+            if after_removal > shared.budget_bytes
+                || shared.budget_bytes - after_removal < USE_RECORD_BYTES as u64
+            {
                 return false;
             }
         }
-        let mut bytes = [0u8; 40];
+        let mut bytes = [0u8; USE_RECORD_BYTES];
         let words = [
             history.last_used,
             history.admitted_bytes,
             u64::from(history.reused_at.is_some()),
             history.reused_at.unwrap_or(0),
+            history.used_at_seconds.max(0) as u64,
         ];
         for (i, word) in words.into_iter().enumerate() {
             bytes[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
         }
-        let checksum = disk_checksum(&bytes[..32], id.0);
-        bytes[32..].copy_from_slice(&checksum.to_le_bytes());
+        const PAYLOAD: usize = USE_RECORD_BYTES - 8;
+        let checksum = disk_checksum(&bytes[..PAYLOAD], id.0);
+        bytes[PAYLOAD..].copy_from_slice(&checksum.to_le_bytes());
         // Use history is advisory: unlinking the old record before its
         // replacement may lose recency on a crash, never restore
         // eligibility. A partial file stays an orphan that recovery
@@ -1204,6 +1226,53 @@ impl StoreShared {
             shared.sync(&mut st, &shared.uses)
         })()
         .is_ok()
+    }
+
+    /// The `uses/` record `name` of checkpoint `id`; zero when absent or
+    /// invalid (`ReadUseHistory`). Records of 16 and 40 bytes from earlier
+    /// versions still read; they lack the later fields.
+    fn read_use_history(&self, id: CheckpointId, name: &str) -> DiskUseHistory {
+        let Ok(mut file) = fsio::open_at(&self.uses, name, FileMode::Read) else {
+            return DiskUseHistory::default();
+        };
+        let mut bytes = [0u8; USE_RECORD_BYTES];
+        let size = match fsio::stat(&file) {
+            Ok(info)
+                if info.managed()
+                    && (info.size == 16
+                        || info.size == 40
+                        || info.size == USE_RECORD_BYTES as u64) =>
+            {
+                info.size as usize
+            }
+            _ => return DiskUseHistory::default(),
+        };
+        if std::io::Read::read_exact(&mut file, &mut bytes[..size]).is_err() {
+            return DiskUseHistory::default();
+        }
+        let word = |offset: usize| {
+            u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"))
+        };
+        let payload = size - 8;
+        if word(payload) != disk_checksum(&bytes[..payload], id.0) {
+            return DiskUseHistory::default();
+        }
+        if size == 16 {
+            return DiskUseHistory { last_used: word(0), ..DiskUseHistory::default() };
+        }
+        if word(16) > 1 || (word(16) != 0 && word(24) > word(8)) {
+            return DiskUseHistory::default();
+        }
+        let used_at = if size == USE_RECORD_BYTES { word(32) } else { 0 };
+        let Ok(used_at_seconds) = i64::try_from(used_at) else {
+            return DiskUseHistory::default();
+        };
+        DiskUseHistory {
+            last_used: word(0),
+            admitted_bytes: word(8),
+            reused_at: (word(16) != 0).then(|| word(24)),
+            used_at_seconds,
+        }
     }
 
     /// The I/O lock.
@@ -1419,7 +1488,7 @@ impl StoreShared {
     }
 
     fn require_recovered(st: &IoState) -> Result<()> {
-        if st.recovery_required {
+        if st.recovery != Recovery::None {
             return Err(Error::Runtime(
                 "cache durability outcome uncertain; run orphan recovery before publication or retirement"
                     .into(),
@@ -1443,8 +1512,11 @@ impl StoreShared {
     /// every managed directory (Gufo #1934).
     fn reclaim(&self, st: &mut IoState) -> Result<()> {
         // An incomplete cleanup must establish deletion durability before
-        // its released capacity can fund another publication.
-        st.recovery_required = true;
+        // its released capacity can fund another publication. A failed
+        // sweep before a stream keeps that barrier for the next job.
+        if st.recovery == Recovery::None {
+            st.recovery = Recovery::Explicit;
+        }
         if let Some(listed) = st.listed_orphans.take() {
             // The startup listing saw the cache and nothing has changed it
             // since: remove what it found. The managed bytes it counted stay
@@ -1461,7 +1533,7 @@ impl StoreShared {
                 }
                 self.sync(st, self.dir(area))?;
             }
-            st.recovery_required = false;
+            st.recovery = Recovery::None;
             return Ok(());
         }
         // One pass over the manifests, then every directory sweep below is a
@@ -1497,7 +1569,7 @@ impl StoreShared {
             self.sync(st, self.dir(area))?;
         }
         lock(&self.stats).managed_bytes = managed;
-        st.recovery_required = false;
+        st.recovery = Recovery::None;
         Ok(())
     }
 
@@ -2291,7 +2363,7 @@ impl StoreShared {
         if let Err(error) = written {
             let mut index = lock(&self.index);
             if manifest_attempted {
-                st.recovery_required = true;
+                st.recovery = Recovery::BeforeStream;
             }
             index.entries.pop();
             rollback_claims(&mut index.claims, &claims_registered);
@@ -2597,7 +2669,7 @@ impl StoreShared {
             // hands the store to recovery.
             let (gone, missing) = unlink_claims(&mut index.claims, &retired.manifest);
             if missing {
-                st.recovery_required = true;
+                st.recovery = Recovery::Explicit;
             }
             (retired, gone)
         };
@@ -2631,7 +2703,9 @@ impl StoreShared {
         if let Err(error) = removed {
             // Checkpoint identity and freed capacity stay uncertain until
             // every deletion crossed its directory durability barrier.
-            st.recovery_required = true;
+            if st.recovery == Recovery::None {
+                st.recovery = Recovery::BeforeStream;
+            }
             return Err(error);
         }
         Ok(DiskRetireResult::Retired)
@@ -2820,7 +2894,9 @@ impl DiskStore {
     }
 
     /// The advisory use history of `id`, independently checksummed and
-    /// budgeted: invalid or absent history reads as zero.
+    /// budgeted: invalid or absent history reads as zero, except
+    /// `used_at_seconds`: a record without it gives the manifest's
+    /// modification time, the publication's (Gufo #2061).
     pub fn use_history(&self, id: CheckpointId) -> DiskUseHistory {
         let shared = &self.shared;
         let _io = shared.lock_io();
@@ -2831,38 +2907,18 @@ impl DiskStore {
                 None => return DiskUseHistory::default(),
             }
         };
-        let Ok(mut file) = fsio::open_at(&shared.uses, &disk_file_name(file), FileMode::Read)
-        else {
-            return DiskUseHistory::default();
-        };
-        let mut bytes = [0u8; 40];
-        let size = match fsio::stat(&file) {
-            Ok(info) if info.managed() && (info.size == 16 || info.size == 40) => {
-                info.size as usize
+        let name = disk_file_name(file);
+        let mut history = shared.read_use_history(id, &name);
+        if history.used_at_seconds == 0 {
+            // Records written before the wall-clock field, or lost to a
+            // crash: the manifest was written once, at publication.
+            if let Ok(manifest) = fsio::stat_at(&shared.manifests, &name)
+                && manifest.managed()
+            {
+                history.used_at_seconds = (manifest.modified_ns / 1_000_000_000).max(1);
             }
-            _ => return DiskUseHistory::default(),
-        };
-        if std::io::Read::read_exact(&mut file, &mut bytes[..size]).is_err() {
-            return DiskUseHistory::default();
         }
-        let word = |offset: usize| {
-            u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"))
-        };
-        let payload = size - 8;
-        if word(payload) != disk_checksum(&bytes[..payload], id.0) {
-            return DiskUseHistory::default();
-        }
-        if size == 16 {
-            return DiskUseHistory { last_used: word(0), ..DiskUseHistory::default() };
-        }
-        if word(16) > 1 || (word(16) != 0 && word(24) > word(8)) {
-            return DiskUseHistory::default();
-        }
-        DiskUseHistory {
-            last_used: word(0),
-            admitted_bytes: word(8),
-            reused_at: (word(16) != 0).then(|| word(24)),
-        }
+        history
     }
 
     pub fn last_use(&self, id: CheckpointId) -> u64 {
@@ -2988,11 +3044,22 @@ impl DiskStore {
         };
         let before = st.publication_stats;
         st.publication_stats.io_lock_ns += nanoseconds(begin);
-        let result = if stop.stop_requested() {
-            Err(Error::Cancelled("cache publication cancelled"))
-        } else {
+        let result = (|| {
+            if stop.stop_requested() {
+                return Err(Error::Cancelled("cache publication cancelled"));
+            }
+            if st.recovery == Recovery::BeforeStream {
+                // The failed job may have consumed its sources. Sweep under
+                // the store lock before reading any of this new job's
+                // sources; a failed sweep leaves the barrier in place for
+                // the next job.
+                self.shared.reclaim(&mut st)?;
+                if stop.stop_requested() {
+                    return Err(Error::Cancelled("cache publication cancelled"));
+                }
+            }
             self.shared.publish(&mut st, manifest_file, manifest, &[], sources, staging, access)
-        };
+        })();
         let observed = difference(&st.publication_stats, &before);
         if let Some(observation) = observation {
             *observation = observed;
@@ -3524,7 +3591,9 @@ impl StoreShared {
         // dependencies and resurrect conflicting checkpoints on restart.
         {
             let mut st = self.lock_io();
-            st.recovery_required = stats.rejected_manifests != 0;
+            if stats.rejected_manifests != 0 {
+                st.recovery = Recovery::Explicit;
+            }
             st.listed_orphans = listed;
         }
         // A process abort can leave unsynced renames or deletions in any

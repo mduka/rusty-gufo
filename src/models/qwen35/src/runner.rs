@@ -255,11 +255,74 @@ fn wide_copy_bytes(config: &ModelConfig, rows: u32) -> usize {
     ssm_replay_bytes(config, ring) - ssm_replay_bytes(config, SSM_REPLAY_CAPACITY)
 }
 
+/// A copy width's session fit, and whether it shares from `full_sessions`
+/// alone: `full_sessions * session_bytes - sessions * fixed >= demand`,
+/// without dipping into the remainder beyond them (`VerifierRowFit`, Gufo
+/// #2114).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VerifierRowFit {
+    fit: gufo_mem::SessionFit,
+    from_held: bool,
+}
+
+/// [`gufo_mem::fit_sessions`] of one copy width (`FitVerifierRowWidth`).
+fn fit_verifier_row_width(
+    sessions: usize,
+    session_bytes: usize,
+    demand_bytes: usize,
+    capacity: usize,
+) -> VerifierRowFit {
+    let fit = gufo_mem::fit_sessions(sessions, session_bytes, demand_bytes, capacity);
+    let mut from_held = false;
+    if fit.kind == gufo_mem::FitKind::Shared {
+        let demand = demand_bytes.min(session_bytes);
+        let fixed = session_bytes - demand;
+        let held = fit.full_sessions * session_bytes;
+        let fixed_all = sessions * fixed;
+        from_held = held >= fixed_all && held - fixed_all >= demand;
+    }
+    VerifierRowFit { fit, from_held }
+}
+
+/// The widest halving width from `widest` down to `min_rows` that fits
+/// every session at full context, else the widest width that shares from
+/// `full_sessions` alone (`from_held`), else the widest width that shares
+/// one full context by dipping into the remainder; `None` when every width
+/// is refused (`SelectVerifierRows`, Gufo #2114).
+fn select_verifier_rows(
+    widest: u32,
+    min_rows: u32,
+    fit: impl Fn(u32) -> VerifierRowFit,
+) -> Option<u32> {
+    let (mut shared_held, mut shared_fallback) = (None, None);
+    let mut rows = widest;
+    while rows >= min_rows && rows > 0 {
+        let result = fit(rows);
+        match result.fit.kind {
+            gufo_mem::FitKind::Fits => return Some(rows),
+            gufo_mem::FitKind::Shared if result.from_held => {
+                shared_held.get_or_insert(rows);
+            }
+            gufo_mem::FitKind::Shared => {
+                shared_fallback.get_or_insert(rows);
+            }
+            gufo_mem::FitKind::Refused => {}
+        }
+        rows /= 2;
+    }
+    shared_held.or(shared_fallback)
+}
+
 /// The widest copy the configured sessions fit (`LimitCopyRows` in
-/// `CreateQwenTextRunner`): from [`MAX_WIDE_VERIFY_ROWS`] it halves while
-/// `sessions` states of `state_bytes` and `scratch_bytes`, the larger ring
-/// added, exceed the free device memory, down to an ordinary verification's
-/// rows. Without a free figure the width stays.
+/// `CreateQwenTextRunner`, `FitVerifierRows`): from
+/// [`MAX_WIDE_VERIFY_ROWS`] it halves down to an ordinary verification's
+/// rows until `sessions` states of `state_bytes` and `scratch_bytes`, the
+/// larger ring added, fit the free device memory at full context. When no
+/// width does, the sessions share their K/V ([`gufo_mem::fit_sessions`]):
+/// the widest width that shares from the sessions that fit at full context
+/// alone, else the widest that shares one full context; an ordinary
+/// verification's rows when every width is refused. Without a free figure
+/// the width stays.
 fn copy_rows_for(
     config: &ModelConfig,
     sessions: usize,
@@ -272,28 +335,15 @@ fn copy_rows_for(
     let Some(free) = free else {
         return widest;
     };
-    let fit = |rows: u32| {
-        gufo_mem::fit_sessions(
+    select_verifier_rows(widest, SSM_REPLAY_CAPACITY as u32, |rows| {
+        fit_verifier_row_width(
             sessions,
             state_bytes + scratch_bytes + wide_copy_bytes(config, rows),
             demand_bytes,
             free,
         )
-        .kind
-    };
-    let mut rows = widest;
-    while rows as usize > SSM_REPLAY_CAPACITY && fit(rows) != gufo_mem::FitKind::Fits {
-        rows /= 2;
-    }
-    // When no width fits every session at full context, the sessions share
-    // their K/V (`fit_sessions`): keep the widest width that allows it.
-    if fit(rows) != gufo_mem::FitKind::Fits {
-        rows = widest;
-        while rows as usize > SSM_REPLAY_CAPACITY && fit(rows) == gufo_mem::FitKind::Refused {
-            rows /= 2;
-        }
-    }
-    rows
+    })
+    .unwrap_or(SSM_REPLAY_CAPACITY as u32)
 }
 
 /// The draft side of a DFlash2 runner. The model is immutable after load,
@@ -637,5 +687,157 @@ mod tests {
         assert_eq!(copy_rows_for(&config, 4, 10 * wide, 24, 9 * wide, free), 64);
         // Without demand-mapped K/V nothing is shared: the narrowest width.
         assert_eq!(copy_rows_for(&config, 4, 10 * wide, 24, 0, free), SSM_REPLAY_CAPACITY as u32);
+    }
+
+    /// The fit before Gufo #2114, which refused a shared fit that dips into
+    /// the remainder beyond the sessions that fit at full context.
+    fn previous_fit_kind(
+        sessions: usize,
+        session_bytes: usize,
+        demand_bytes: usize,
+        capacity: usize,
+    ) -> gufo_mem::FitKind {
+        use gufo_mem::FitKind;
+        if session_bytes == 0 || sessions == 0 {
+            return FitKind::Fits;
+        }
+        let full = capacity / session_bytes;
+        if sessions <= full {
+            return FitKind::Fits;
+        }
+        let demand = demand_bytes.min(session_bytes);
+        let fixed = session_bytes - demand;
+        if demand == 0 || full == 0 || (fixed != 0 && sessions > capacity / fixed) {
+            return FitKind::Refused;
+        }
+        let held = full * session_bytes;
+        let fixed_all = sessions * fixed;
+        if held < fixed_all || held - fixed_all < demand {
+            return FitKind::Refused;
+        }
+        FitKind::Shared
+    }
+
+    /// A width that shares one full context only by dipping into the
+    /// remainder loses to a narrower one that shares from the sessions at
+    /// full context, and everything the previous fit admitted keeps its
+    /// width (`TestSelectVerifierRows`, Gufo #2114).
+    #[test]
+    fn verifier_rows_prefer_sharing_from_full_sessions() {
+        use gufo_mem::{FitKind, SessionFit};
+        const MIB: usize = 1 << 20;
+        const GIB: usize = 1 << 30;
+        const WIDEST: u32 = 64;
+        const MIN_ROWS: u32 = 16;
+        const BASE_STATE: usize = 10 * GIB;
+        const DEMAND: usize = 8 * GIB;
+        // A representative per-session replay ring above 16 rows.
+        let extra_replay =
+            |rows: u32| if rows > MIN_ROWS { (rows - MIN_ROWS) as usize * 2 * MIB } else { 0 };
+        let fit_at = |sessions: usize, capacity: usize| {
+            select_verifier_rows(WIDEST, MIN_ROWS, |rows| {
+                fit_verifier_row_width(sessions, BASE_STATE + extra_replay(rows), DEMAND, capacity)
+            })
+        };
+
+        // A full fit takes the widest fitting width.
+        assert_eq!(fit_at(2, 2 * (BASE_STATE + extra_replay(64))), Some(64));
+        assert_eq!(fit_at(2, 2 * (BASE_STATE + extra_replay(32))), Some(32));
+        // Four sessions: two fit at full context at 32 rows (from_held), only
+        // one at 64 rows; narrow to 32, not to 16.
+        assert_eq!(fit_at(4, 2 * (BASE_STATE + extra_replay(32)) + MIB), Some(32));
+        // When only 16 rows shares from the full sessions, narrow to 16.
+        assert_eq!(fit_at(4, 2 * BASE_STATE + MIB), Some(MIN_ROWS));
+        // When the widest width already shares from the full sessions, keep it.
+        let keep = select_verifier_rows(WIDEST, MIN_ROWS, |rows| {
+            fit_verifier_row_width(
+                4,
+                8 * GIB + 512 * MIB + extra_replay(rows),
+                DEMAND,
+                25 * GIB + 512 * MIB + MIB,
+            )
+        });
+        assert_eq!(keep, Some(64));
+        // Two sessions sharing one full context at every width keep 64.
+        assert_eq!(fit_at(2, 14 * GIB), Some(64));
+        // Below all fixed state plus one full context, every width refuses.
+        assert_eq!(fit_at(2, 11 * GIB), None);
+
+        // Refused, then shared, then fitting: the fitting width.
+        let kind = |kind| VerifierRowFit {
+            fit: SessionFit { kind, ..SessionFit::default() },
+            from_held: false,
+        };
+        assert_eq!(
+            select_verifier_rows(WIDEST, MIN_ROWS, |rows| match rows {
+                64 => kind(FitKind::Refused),
+                32 => VerifierRowFit {
+                    fit: SessionFit { kind: FitKind::Shared, full_sessions: 1, cap_bytes: DEMAND },
+                    from_held: false,
+                },
+                _ => kind(FitKind::Fits),
+            }),
+            Some(16)
+        );
+        // Termination: min_rows 0, widest 0 and widest below min_rows.
+        assert_eq!(
+            select_verifier_rows(8, 0, |rows| kind(if rows == 1 {
+                FitKind::Fits
+            } else {
+                FitKind::Refused
+            })),
+            Some(1)
+        );
+        assert_eq!(select_verifier_rows(8, 0, |_| kind(FitKind::Refused)), None);
+        assert_eq!(select_verifier_rows(0, 16, |_| kind(FitKind::Fits)), None);
+        assert_eq!(select_verifier_rows(8, 16, |_| kind(FitKind::Fits)), None);
+
+        // Exhaustively against the previous fit on small geometries.
+        for sessions in [1usize, 2, 3, 4, 6] {
+            for demand in [0usize, 4, 8, 12] {
+                for fixed in [0usize, 1, 2, 4] {
+                    let base = demand + fixed;
+                    if base == 0 {
+                        continue;
+                    }
+                    let extra = |rows: u32| match rows {
+                        64 => 3,
+                        32 => 1,
+                        _ => 0,
+                    };
+                    for capacity in 0..=sessions * (base + 3) + 4 {
+                        let (mut previous_fits, mut previous_shared, mut new_shared) =
+                            (None, None, None);
+                        let mut rows = 64u32;
+                        while rows >= 16 {
+                            let bytes = base + extra(rows);
+                            match previous_fit_kind(sessions, bytes, demand, capacity) {
+                                FitKind::Fits => {
+                                    previous_fits.get_or_insert(rows);
+                                }
+                                FitKind::Shared => {
+                                    previous_shared.get_or_insert(rows);
+                                }
+                                FitKind::Refused => {}
+                            }
+                            if gufo_mem::fit_sessions(sessions, bytes, demand, capacity).kind
+                                == FitKind::Shared
+                            {
+                                new_shared.get_or_insert(rows);
+                            }
+                            rows /= 2;
+                        }
+                        let actual = select_verifier_rows(64, 16, |rows| {
+                            fit_verifier_row_width(sessions, base + extra(rows), demand, capacity)
+                        });
+                        let expected = previous_fits.or(previous_shared).or(new_shared);
+                        assert_eq!(
+                            actual, expected,
+                            "sessions={sessions} demand={demand} fixed={fixed} capacity={capacity}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

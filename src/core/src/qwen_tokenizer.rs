@@ -285,10 +285,14 @@ impl QwenTokenizer {
         let mut bpe = BpeTokenizer::new(tokens, merges, &special)?;
         // Qwen4 keeps the Qwen3.5 vocabulary and split, but its reference
         // encoder (tiktoken) normalises nothing and takes a piece that is a
-        // vocabulary entry whole.
+        // vocabulary entry whole. llama.cpp names the Qwen3 split (letters
+        // only, no marks) "qwen2" in GGUF metadata; the Qwen3.5 split
+        // (letters and marks) is "qwen35". Both Qwen3 labels take the Qwen3
+        // split, matching their tokenizer.json (Gufo #1970).
         match gguf.string("tokenizer.ggml.pre") {
             Some(b"qwen35") => bpe = bpe.with_pre_tokenizer(PreTokenizer::Qwen35),
             Some(b"qwen4") => bpe = bpe.with_pre_tokenizer(PreTokenizer::Qwen4),
+            Some(b"qwen2" | b"qwen3") => bpe = bpe.with_pre_tokenizer(PreTokenizer::Qwen2),
             _ => {}
         }
         // The vocabulary names the stop tokens; fixed IDs of one Qwen
@@ -528,6 +532,62 @@ mod tests {
         assert_eq!(qwen4.encode("abc"), [4], "Qwen4 takes a whole vocabulary piece");
         assert_eq!(qwen4.encode("abca"), [3, 2, 0], "Qwen4 merges a piece that is not an entry");
         assert_eq!(with_pre(&tokens, "qwen35").encode("abc"), [3, 2], "Qwen3.5 merges every piece");
+    }
+
+    /// GGUF pre-tokenizer labels for the Qwen3 split: llama.cpp names the
+    /// letters-only split "qwen2", and "qwen3" selects the same one. Both
+    /// separate a combining mark from its letter and keep digits and words
+    /// apart, while qwen35 keeps marks with letters and an unknown or
+    /// missing label keeps no split (`TestGgufPreTokenizerQwen2MapsToQwen3`,
+    /// Gufo #1970).
+    #[test]
+    fn gguf_qwen2_and_qwen3_labels_take_the_qwen3_split() {
+        let tokens = [
+            "a",
+            "b",
+            "h",
+            "i",
+            "Ġ",
+            "Í",
+            "¡",
+            "hi",
+            "Ġhi",
+            "aÍ",
+            "aÍ¡",
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "<think>",
+            "</think>",
+            "1",
+            "11",
+            "[PAD18]",
+            "[PAD19]",
+        ];
+        let from_gguf = |pre: Option<&str>| {
+            let mut entries = vec![
+                ("tokenizer.ggml.model", 8, [&4u64.to_le_bytes()[..], b"gpt2"].concat()),
+                ("tokenizer.ggml.tokens", 9, string_array(&tokens)),
+                ("tokenizer.ggml.merges", 9, string_array(&["h i", "Ġ hi", "a Í", "aÍ ¡", "1 1"])),
+            ];
+            if let Some(pre) = pre {
+                let value = [&(pre.len() as u64).to_le_bytes()[..], pre.as_bytes()].concat();
+                entries.push(("tokenizer.ggml.pre", 8, value));
+            }
+            QwenTokenizer::from_gguf(&Gguf::parse(&image(&entries, &[], 0)).unwrap()).unwrap()
+        };
+        for pre in ["qwen2", "qwen3"] {
+            let tokenizer = from_gguf(Some(pre));
+            assert_eq!(tokenizer.encode("a\u{361}"), [0, 5, 6], "a mark leaves its letter: {pre}");
+            assert_eq!(tokenizer.encode("11"), [16, 16], "digits stay apart: {pre}");
+            assert_eq!(tokenizer.encode("hi hi"), [7, 8], "words stay apart: {pre}");
+        }
+        let qwen35 = from_gguf(Some("qwen35"));
+        assert_eq!(qwen35.encode("a\u{361}"), [10], "qwen35 keeps a mark with its letter");
+        assert_eq!(qwen35.encode("11"), [16, 16], "qwen35 keeps digits apart");
+        for pre in [None, Some("unknown")] {
+            assert_eq!(from_gguf(pre).encode("11"), [17], "{pre:?} keeps no split");
+        }
     }
 
     #[test]

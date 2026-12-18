@@ -27,12 +27,18 @@
 //! whose tokens are not yet released (or with the [`DiskCatalogTokens`] its
 //! recovery filled), and track a publication before
 //! [`DiskStore::release_tokens`].
+//!
+//! `track` and `touch` also stamp the record with the catalog's wall clock
+//! (the system clock unless [`DiskCatalog::open`] was given one);
+//! `flush_uses` persists the stamp and recovery reads it back, for
+//! [`DiskCatalog::retire_unused_for`] (Gufo #2061).
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::mem::size_of;
 use std::ops::Bound;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::checkpoint::{CheckpointId, CheckpointPurpose};
 use crate::error::{Error, Result};
@@ -359,6 +365,10 @@ type ReverseIndex = HashMap<ReverseKey, Bucket, BuildHasherDefault<WordHasher>>;
 /// (`DiskEvictionVisitor`).
 pub type DiskEvictionVisitor<'a> = dyn FnMut(&DiskEviction) -> Result<()> + 'a;
 
+/// The wall clock that stamps each checkpoint's last store or restore
+/// (`DiskWallClock`).
+pub type DiskWallClock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
 /// The store's availability record is private to it; this bounds its charge.
 const AVAILABILITY_BYTES: usize = 128;
 
@@ -449,6 +459,9 @@ struct Record {
     /// `reused_at` came from the restore this publication continued
     /// ([`DiskCatalog::lend_reuse`]), not from reading this checkpoint.
     lent: bool,
+    /// Wall-clock seconds of the last store or restore, for
+    /// [`DiskCatalog::retire_unused_for`].
+    used_at: i64,
     _metadata: ResourceCharge,
 }
 
@@ -522,6 +535,8 @@ pub struct DiskCatalog {
     /// release them, and the tries count their own.
     metadata_bytes: usize,
     metadata_allowance: usize,
+    /// `None` reads the system clock.
+    wall_clock: Option<DiskWallClock>,
     _metadata: ResourceCharge,
 }
 
@@ -604,7 +619,7 @@ impl DiskCatalog {
         turnover_bytes: u64,
         metadata_allowance_bytes: usize,
     ) -> Result<Self> {
-        Self::open(ledger, store, index, turnover_bytes, metadata_allowance_bytes, None)
+        Self::open(ledger, store, index, turnover_bytes, metadata_allowance_bytes, None, None)
     }
 
     /// As [`Self::new`], taking the tries `recovered` filled while the
@@ -617,16 +632,28 @@ impl DiskCatalog {
         metadata_allowance_bytes: usize,
         recovered: &mut DiskCatalogTokens,
     ) -> Result<Self> {
-        Self::open(ledger, store, index, turnover_bytes, metadata_allowance_bytes, Some(recovered))
+        Self::open(
+            ledger,
+            store,
+            index,
+            turnover_bytes,
+            metadata_allowance_bytes,
+            Some(recovered),
+            None,
+        )
     }
 
-    fn open(
+    /// As [`Self::new`], or [`Self::with_recovered_tokens`] when
+    /// `recovered` is given, stamping each record's last store or restore
+    /// with `wall_clock` in place of the system clock when one is given.
+    pub fn open(
         ledger: &ResourceLedger,
         store: Arc<DiskStore>,
         index: &mut PrefixIndex,
         turnover_bytes: u64,
         metadata_allowance_bytes: usize,
         recovered: Option<&mut DiskCatalogTokens>,
+        wall_clock: Option<DiskWallClock>,
     ) -> Result<Self> {
         let metadata = charge(ledger, size_of::<Self>())?;
         let mut catalog = Self {
@@ -642,6 +669,7 @@ impl DiskCatalog {
             turnover_bytes,
             metadata_bytes: 0,
             metadata_allowance: metadata_allowance_bytes,
+            wall_clock,
             _metadata: metadata,
         };
         if let Some(recovered) = recovered {
@@ -709,6 +737,7 @@ impl DiskCatalog {
                 last_used: record.used,
                 admitted_bytes,
                 reused_at: record.reused_at,
+                used_at_seconds: record.used_at,
             }) {
                 record.use_dirty = false;
             } else {
@@ -916,6 +945,15 @@ impl DiskCatalog {
         ])
     }
 
+    /// The wall clock in seconds since the Unix epoch.
+    fn now(&self) -> i64 {
+        let now = self.wall_clock.as_ref().map_or_else(SystemTime::now, |clock| clock());
+        match now.duration_since(UNIX_EPOCH) {
+            Ok(since) => i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+            Err(before) => i64::try_from(before.duration().as_secs()).map_or(i64::MIN, |s| -s),
+        }
+    }
+
     fn tick(&mut self) -> Result<u64> {
         if self.clock == u64::MAX {
             return Err(Error::Overflow("disk LRU clock exhausted"));
@@ -1111,6 +1149,13 @@ impl DiskCatalog {
         let used = if loading { history.last_used } else { self.tick()? };
         self.admitted_bytes = self.admitted_bytes.max(history.admitted_bytes);
         self.clock = self.clock.max(used);
+        // A record without a readable stamp counts from now: never older
+        // than it can show.
+        let used_at = if loading && history.used_at_seconds != 0 {
+            history.used_at_seconds
+        } else {
+            self.now()
+        };
         let metadata = charge(&self.ledger, RECORD_BYTES)?;
         let held = description.clone();
         let manifest = held.manifest();
@@ -1131,6 +1176,7 @@ impl DiskCatalog {
                 node: None,
                 tokens: held.token_count(),
                 lent: false,
+                used_at,
                 _metadata: metadata,
             },
         );
@@ -1240,8 +1286,10 @@ impl DiskCatalog {
         self.lru.remove(&(old, id.0));
         self.lru.insert((used, id.0), id.0);
         let admitted_bytes = self.admitted_bytes;
+        let now = self.now();
         if let Some(record) = self.records.get_mut(&id.0) {
             record.used = used;
+            record.used_at = now;
             record.reused_at = Some(admitted_bytes);
             record.lent = false;
             record.use_dirty = true;
@@ -1434,6 +1482,62 @@ impl DiskCatalog {
             }
         }
         Ok(retired)
+    }
+
+    /// Retires every unpinned checkpoint whose last store or restore is
+    /// more than `max_age` before the wall clock; `retired` sees each.
+    /// Pinned ones stay for a later call; a busy store ends the pass after
+    /// one wait for reclamation. Returns the number retired. Same caller
+    /// rules as [`Self::evict_one`] (`RetireUnusedFor`, Gufo #2061).
+    pub fn retire_unused_for(
+        &mut self,
+        max_age: Duration,
+        index: &mut PrefixIndex,
+        retired: &mut DiskEvictionVisitor<'_>,
+    ) -> Result<usize> {
+        let now = self.now();
+        let max_age = i64::try_from(max_age.as_secs()).unwrap_or(i64::MAX);
+        if max_age <= 0 || now < max_age {
+            return Ok(0);
+        }
+        let cutoff = now - max_age;
+        // Quarantined records leave through `reclaim_invalid`.
+        self.reconcile(index);
+        let aged: Vec<u64> = self
+            .records
+            .iter()
+            .filter(|(_, record)| !record.invalid && record.used_at < cutoff)
+            .map(|(&id, _)| id)
+            .collect();
+        let mut count = 0;
+        let mut waited = false;
+        for id in aged {
+            let Some(record) = self.records.get(&id) else {
+                continue;
+            };
+            let description = record.description.clone();
+            let reused = record.reused_at.is_some();
+            let checkpoint = description.manifest().checkpoint;
+            let mut result = self.store.try_retire(checkpoint, description.epoch())?;
+            if result == DiskRetireResult::Busy && !waited {
+                waited = true;
+                let _ = self.store.wait_for_reclamation();
+                result = self.store.try_retire(checkpoint, description.epoch())?;
+            }
+            match result {
+                DiskRetireResult::Busy => break,
+                DiskRetireResult::Pinned => continue,
+                DiskRetireResult::Retired | DiskRetireResult::Missing => {
+                    index.remove_durable(&description, false);
+                    self.erase(id);
+                    if result == DiskRetireResult::Retired {
+                        count += 1;
+                        retired(&DiskEviction { description, superseded: false, reused })?;
+                    }
+                }
+            }
+        }
+        Ok(count)
     }
 
     fn fits(&self, incoming: usize) -> bool {

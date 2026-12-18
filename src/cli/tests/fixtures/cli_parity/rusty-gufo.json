@@ -26,8 +26,8 @@
         "reason": "DeepSeek V4 Flash, which Gufo 0.41.0 removed (Gufo #1715), stays with Gufo 0.40.0's wording (docs/development/PARITY.md, Command lines)"
       },
       {
-        "old": "      --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)\n",
-        "new": "      --cache-disk-staging-bytes <N>  Flash-Next: pinned disk transfer buffer allocated at startup within the RAM ceiling, not a checkpoint size limit (default: 0 = 8 MiB). Other models: RAM limit for queued snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8 available RAM)\n      --cache-ram-warm-bytes <N>      Free RAM-cache memory committed before the server is ready and kept when idle, within the RAM-cache budget, so the first requests and those after a pause find it ready (default: the model's, 536870912 unless it sets one; 0 commits it as prefills need it and returns it after 30 s idle)\n",
+        "old": "      --cache-disk-max-age <DURATION>  Retire a disk checkpoint not stored or restored for DURATION: a whole number followed by s, m, h or d, such as 24h (default: no limit)\n",
+        "new": "      --cache-disk-max-age <DURATION>  Retire a disk checkpoint not stored or restored for DURATION: a whole number followed by s, m, h or d, such as 24h (default: no limit)\n      --cache-ram-warm-bytes <N>       Free RAM-cache memory committed before the server is ready and kept when idle, within the RAM-cache budget, so the first requests and those after a pause find it ready (default: the model's, 536870912 unless it sets one; 0 commits it as prefills need it and returns it after 30 s idle)\n",
         "reason": "rusty-gufo's --cache-ram-warm-bytes (docs/development/PARITY.md, Only in rusty-gufo)"
       },
       {

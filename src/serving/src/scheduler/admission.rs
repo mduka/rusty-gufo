@@ -411,7 +411,8 @@ impl<R: TextModelRunner> Worker<R> {
                     }
                 }
             }
-            let resident = prefilling.len() + decoding.len() + capturing.len();
+            // Decoders paused for shared state keep their sessions too.
+            let resident = prefilling.len() + decoding.len() + capturing.len() + paused;
             if let Err(failure) =
                 self.acquire(&mut work, resident, beside_after, decoding, capturing)
             {
@@ -485,6 +486,7 @@ impl<R: TextModelRunner> Worker<R> {
                 persist: work.cache_persist,
                 capture: work.cache_capture,
                 cache_prefix_tokens: work.cache_prefix_tokens,
+                shared_prefix_tokens: work.shared_prefix_tokens,
                 stop_at_eos: work.stop_at_eos,
                 // What the session does not claim returns to the budget.
                 state: work.state_ticket.take(),

@@ -376,6 +376,41 @@ fn expect_continue() {
     );
 }
 
+/// The images of a request share 3/4 of the body limit, at least 20 MiB
+/// (Gufo #2021): two 11 MiB images fit a 32 MiB body in every chat API
+/// (`TestImageBudgetFollowsBodyLimit`).
+#[test]
+fn image_budget_follows_body_limit() {
+    let server = RunningServer::new(HttpServerOptions {
+        max_request_body_bytes: 32 << 20,
+        ..HttpServerOptions::default()
+    });
+    server.backend.image_support.store(true, Ordering::SeqCst);
+    let url = format!("data:image/png;base64,{}", "A".repeat((11 << 20) / 3 * 4));
+    let chat_image = format!(r#"{{"type":"image_url","image_url":{{"url":"{url}"}}}}"#);
+    expect_status(
+        &server.post(
+            "/v1/chat/completions",
+            &format!(
+                r#"{{"model":"test","messages":[{{"role":"user","content":[{chat_image},{chat_image}]}}]}}"#
+            ),
+        ),
+        200,
+    );
+    assert_eq!(server.backend.last_call().chat.messages.last().expect("message").images.len(), 2);
+    let input_image = format!(r#"{{"type":"input_image","image_url":"{url}"}}"#);
+    expect_status(
+        &server.post(
+            "/v1/responses",
+            &format!(
+                r#"{{"model":"test","input":[{{"role":"user","content":[{input_image},{input_image}]}}]}}"#
+            ),
+        ),
+        200,
+    );
+    assert_eq!(server.backend.last_call().chat.messages.last().expect("message").images.len(), 2);
+}
+
 /// The server reads image URLs on its request threads, where the HTTP client
 /// runs its own runtime. Loopback destinations are refused before connecting,
 /// with the ordinary message rather than an internal failure
@@ -3301,7 +3336,13 @@ fn llama_slots_and_metrics() {
         assert_eq!(field("is_processing").as_bool(!processing), processing);
         assert_eq!(field("state").as_double(-1.0), f64::from(u8::from(processing)));
         assert_eq!(field("task_id").as_double(0.0), field("id_task").as_double(1.0));
-        for key in ["n_prompt_tokens", "n_prompt_tokens_cache", "n_prompt_tokens_processed"] {
+        for key in [
+            "n_prompt_tokens",
+            "n_prompt_tokens_cache",
+            "n_prompt_tokens_processed",
+            "prompt_ms",
+            "predicted_ms",
+        ] {
             assert!(field(key).is_number(), "{key}");
         }
         assert!(field("prompt").is_string() && slot.member_str("prompt", "x").is_empty());
@@ -3339,6 +3380,8 @@ fn llama_slots_and_metrics() {
             processed_prompt_tokens: 2,
             generated_tokens: 3,
             remaining_tokens: 5,
+            prefill_ms: 12.5,
+            decode_ms: 30.25,
         },
     ];
     let slots = json::parse_str(&get("/v1/slots")).expect("slots");
@@ -3352,7 +3395,10 @@ fn llama_slots_and_metrics() {
             && busy.member_size("n_prompt_tokens", 0) == 10
             && busy.member_size("n_prompt_tokens_cache", 0) == 8
             && busy.member_size("n_prompt_tokens_processed", 0) == 2
+            && busy.member_double("prompt_ms", 0.0) == 12.5
+            && busy.member_double("predicted_ms", 0.0) == 30.25
     );
+    assert_eq!(slots.items()[0].member_double("predicted_ms", -1.0), 0.0);
     let token = &busy.find("next_token").expect("next").items()[0];
     assert!(token.member_size("n_remain", 0) == 5 && token.member_size("n_decoded", 0) == 3);
 

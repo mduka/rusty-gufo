@@ -63,6 +63,11 @@ pub struct CapturePlanRequest<'a> {
     pub already_retained: &'a [Rows],
     /// Keeps the shallowest eligible grid points, including retained ones.
     pub grid_limit: usize,
+    /// Boundaries other prompts are expected to share, such as the end of a
+    /// leading system message, planned like learned points. Unlike `common`,
+    /// one may lie close to the prompt's end: a short question still
+    /// diverges there.
+    pub branch_points: &'a [Rows],
 }
 
 impl Default for CapturePlanRequest<'_> {
@@ -76,6 +81,7 @@ impl Default for CapturePlanRequest<'_> {
             learn: true,
             already_retained: &[],
             grid_limit: 4,
+            branch_points: &[],
         }
     }
 }
@@ -89,14 +95,18 @@ pub fn grid_limit(ram_bytes: usize, private_bytes: usize) -> usize {
 
 /// Plans the captures of one prefill, querying the adapter once. Required
 /// stable/prompt/reused boundaries stay exact. Optional grids reuse a
-/// preceding pass end within 128 tokens; learned points coalesce with a
-/// planned capture within the existing 64-token slack.
+/// preceding pass end within 128 tokens; learned points and branch points
+/// coalesce with a planned capture within the existing 64-token slack.
 pub fn plan_captures<A: Adapter + ?Sized>(
     adapter: &A,
     slot: &A::Slot,
     r: &CapturePlanRequest<'_>,
 ) -> Result<Vec<CaptureCandidate>> {
-    if r.reused > r.prompt || r.stable > r.prompt || r.common > r.prompt {
+    if r.reused > r.prompt
+        || r.stable > r.prompt
+        || r.common > r.prompt
+        || r.branch_points.iter().any(|&position| position > r.prompt)
+    {
         return Err(Error::InvalidArgument("capture boundary outside prompt"));
     }
     let passes = adapter.plan_prefill(slot, r.reused, r.prompt);
@@ -157,8 +167,10 @@ pub fn plan_captures<A: Adapter + ?Sized>(
             i += 1;
         }
     }
-    if r.learn && r.common >= r.reused && r.common - r.reused >= 512 && r.prompt - r.common > 64 {
-        let mut position = r.common;
+    let learned = |mut position: Rows, result: &mut Vec<CaptureCandidate>| {
+        if position < r.reused || position - r.reused < 512 {
+            return;
+        }
         let planned = result
             .iter()
             .filter(|c| c.boundary > r.reused && c.boundary <= position)
@@ -168,7 +180,15 @@ pub fn plan_captures<A: Adapter + ?Sized>(
         if planned != 0 && position - planned <= 64 {
             position = planned;
         }
-        add(position, CheckpointPurpose::Learned, false, &mut result);
+        add(position, CheckpointPurpose::Learned, false, result);
+    };
+    for &position in r.branch_points {
+        if position < r.prompt {
+            learned(position, &mut result);
+        }
+    }
+    if r.learn && r.common >= r.reused && r.prompt - r.common > 64 {
+        learned(r.common, &mut result);
     }
     result.sort_by_key(|c| c.boundary);
     Ok(result)

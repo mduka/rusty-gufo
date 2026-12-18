@@ -1257,6 +1257,7 @@ impl PromptFormat<Qwen4expPrompt> for Qwen4expText {
             tokens: prepared.tokens,
             context: context.map(|context| Arc::new(Qwen4expPrompt(context))),
             cache_prefix_tokens: prepared.cache_prefix_tokens,
+            shared_prefix_tokens: prepared.shared_prefix_tokens,
         }))
     }
 

@@ -52,6 +52,8 @@ pub(super) struct Worker<R: TextModelRunner> {
     /// states, snapshots and workers until process exit: resetting, freeing
     /// or joining on the dead context can block or crash first.
     pub(super) retained: RefCell<Vec<PoolRequest<R>>>,
+    /// Each session's `/metrics` series (`slot_metrics`).
+    pub(super) slot_metrics: Vec<SlotMetrics>,
 }
 
 /// Decoded tokens between two progress lines.
@@ -187,6 +189,7 @@ impl<R: TextModelRunner> Worker<R> {
             if let Some(free) = sessions.iter().position(Option::is_none) {
                 sessions[free] = Some(work.shared.clone());
                 work.session = Some(free);
+                work.slot_metrics = self.slot_metrics.get(free).cloned();
             }
         }
         if !client.requests.is_empty() {
@@ -250,6 +253,7 @@ impl<R: TextModelRunner> Worker<R> {
         match self.finalize_result(work, FinishReason::Cancelled) {
             Ok(()) => {
                 self.log_decode_progress(work, true);
+                work.record_session_time();
                 metrics::record_request_metrics(&work.result);
                 work.publish_terminal(None, true);
             }
@@ -321,6 +325,7 @@ impl<R: TextModelRunner> Worker<R> {
         }
         work.result.completion_tokens = work.result.tokens.len();
         self.log_decode_progress(work, true);
+        work.record_session_time();
         work.publish_terminal(Some(failure), true);
     }
 
@@ -442,6 +447,7 @@ impl<R: TextModelRunner> Worker<R> {
         self.log_decode_progress(work, true);
         // Recorded here rather than by the HTTP adapter, so a client that
         // leaves before reading the result still counts.
+        work.record_session_time();
         metrics::record_request_metrics(&work.result);
         let m = metrics::metrics();
         let result = &work.result;
@@ -785,7 +791,8 @@ impl<R: TextModelRunner> Worker<R> {
                 let wake = |queue: &Queue<R>| {
                     self.stop_requested()
                         || queue.stopping
-                        || (queue.count != 0 && capturing.len() + waiting.len() < capacity)
+                        || (queue.count != 0
+                            && capturing.len() + waiting.len() + paused.len() < capacity)
                 };
                 if capturing.is_empty() && waiting.is_empty() {
                     // Idle: the pool returns memory only running work holds,
@@ -881,7 +888,13 @@ impl<R: TextModelRunner> Worker<R> {
                 capturing: !capturing.is_empty(),
                 forming_batch: preparing_multi_token_batch,
                 after_decode: self.consecutive_active_prefill_chunks == 0,
-                admission_open: prefilling.len() + decoding.len() + capturing.len() + waiting.len()
+                // Parked followers and decoders paused for shared state
+                // reserve sessions too.
+                admission_open: prefilling.len()
+                    + decoding.len()
+                    + capturing.len()
+                    + waiting.len()
+                    + paused.len()
                     < self.pool.capacity(),
             };
             match self.policy.next(&queues, self.publication_estimate.rate()) {

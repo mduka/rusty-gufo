@@ -41,12 +41,16 @@ impl<'a> Compiler<'a> {
     }
 
     pub(super) fn range(&mut self, first: u8, last: u8) -> u32 {
-        let bytes: Vec<u8> = (first..=last).collect();
-        self.class(&bytes)
+        let mut bits = ByteClass::default();
+        for b in first..=last {
+            bits.set(b);
+        }
+        self.grammar.classes.push(bits);
+        TERMINAL | (self.grammar.classes.len() as u32 - 1)
     }
 
     pub(super) fn literal(&mut self, value: &[u8]) -> Result<u32, SchemaError> {
-        let mut chunks = Vec::new();
+        let mut chunks = Vec::with_capacity(value.len().div_ceil(64));
         for chunk in value.chunks(64) {
             chunks.push(self.seq(chunk.iter().copied().map(byte).collect())?);
         }

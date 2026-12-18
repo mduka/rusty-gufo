@@ -24,7 +24,7 @@ use gufo_core::text::{
 use gufo_serve::backend::{self, FinishReason, TextGenerationBackend, TokenPiece};
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::sched::PREFILL_UNIT_TOKENS;
-use gufo_serve::scheduled_backend::ScheduledBackend;
+use gufo_serve::scheduled_backend::{self, ScheduledBackend};
 use gufo_serve::scheduler::TextSchedulerPolicy;
 
 use fake_cache::{
@@ -742,6 +742,37 @@ fn a_grammar_syntax_spells_the_calls() {
         grammar,
         r#"<tool_call>{"name":"record","arguments":{"text":"hi"}}</tool_call>"#
     ));
+}
+
+/// A Qwen spelling without framing newlines (MiMo's) makes every byte of a
+/// value data for the response parsers; Qwen's own spelling and other
+/// dialects keep the framing (Gufo #2023, upstream's `RawRunner` checks).
+#[test]
+fn qwen_verbatim_values_follow_the_grammar_spelling() {
+    let request = chat("go");
+    let raw = EchoRunner { grammar_syntax: Some(raw_syntax()), ..EchoRunner::default() };
+    assert!(
+        !scheduled_backend::qwen_verbatim_values(&raw, &request),
+        "a non-Qwen grammar spelling keeps Qwen framing"
+    );
+    let mut qwen = ToolFormat::Qwen.syntax().expect("Qwen syntax").clone();
+    let raw = EchoRunner { grammar_syntax: Some(qwen.clone()), ..EchoRunner::default() };
+    assert!(
+        !scheduled_backend::qwen_verbatim_values(&raw, &request),
+        "Qwen's own spelling frames values with newlines"
+    );
+    qwen.name_prefix = "<function=".into();
+    qwen.name_suffix = ">".into();
+    qwen.close = "</function></tool_call>".into();
+    let tagged = qwen.tagged.as_mut().expect("tagged");
+    tagged.raw_value_open = ">".into();
+    tagged.typed_value_open = ">".into();
+    tagged.value_close = "</parameter>".into();
+    let raw = EchoRunner { grammar_syntax: Some(qwen), ..EchoRunner::default() };
+    assert!(
+        scheduled_backend::qwen_verbatim_values(&raw, &request),
+        "a compact Qwen spelling writes values verbatim"
+    );
 }
 
 /// The call syntax of upstream's `RawRunner`.

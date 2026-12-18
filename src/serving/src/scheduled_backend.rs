@@ -26,6 +26,9 @@ use crate::pool::TextRunnerPool;
 use crate::scheduler::{
     RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextSchedulerPolicy,
 };
+use crate::tool_dialects::qwen::{
+    PARAMETER_CLOSE as QWEN_PARAMETER_CLOSE, PARAMETER_OPEN as QWEN_PARAMETER_OPEN,
+};
 
 #[derive(Clone)]
 struct Settings {
@@ -136,8 +139,25 @@ struct ScheduledGenerationRequest {
     /// Decodes a token when the scheduler recorded no exact pieces.
     decode: DecodeToken,
     tool_format: Option<ToolFormat>,
+    qwen_verbatim_values: bool,
     reasoning_markup: ReasoningMarkup,
     reasoning_repeats: bool,
+}
+
+/// Whether `runner`'s model writes Qwen tool values without framing
+/// newlines for `request` (`QwenVerbatimValues`, Gufo #2023): its tool
+/// grammar syntax spells them `<parameter=K>V</parameter>`, as MiMo's
+/// template does, rather than Qwen's `<parameter=K>\nV\n</parameter>`.
+pub fn qwen_verbatim_values<R: TextModelRunner + ?Sized>(
+    runner: &R,
+    request: &ChatRequest,
+) -> bool {
+    let Some(tagged) = runner.tool_grammar_syntax(request).and_then(|syntax| syntax.tagged) else {
+        return false;
+    };
+    tagged.parameter_open == QWEN_PARAMETER_OPEN
+        && tagged.value_close == QWEN_PARAMETER_CLOSE
+        && !tagged.raw_value_open.ends_with('\n')
 }
 
 impl GenerationRequest for ScheduledGenerationRequest {
@@ -158,6 +178,10 @@ impl GenerationRequest for ScheduledGenerationRequest {
 
     fn tool_format(&self) -> Option<ToolFormat> {
         self.tool_format
+    }
+
+    fn qwen_verbatim_values(&self) -> bool {
+        self.qwen_verbatim_values
     }
 
     fn reasoning_markup(&self) -> ReasoningMarkup {
@@ -673,6 +697,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         cache_persist: bool,
         cache_capture: bool,
         cache_prefix_tokens: usize,
+        shared_prefix_tokens: usize,
         stop_sequences: &[String],
     ) -> Result<GenerationResult> {
         let mut result = GenerationResult {
@@ -702,6 +727,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                 cache_persist,
                 cache_capture,
                 cache_prefix_tokens,
+                shared_prefix_tokens,
                 stop_sequences: stop_sequences.to_vec(),
                 stop_at_eos: true,
                 return_progress: false,
@@ -800,6 +826,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             cache_persist,
             cache_capture,
             0,
+            0,
             stop_sequences,
         )
     }
@@ -840,6 +867,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             request.cache_persist,
             request.cache_capture,
             prompt.cache_prefix_tokens,
+            prompt.shared_prefix_tokens,
             &request.stop_sequences,
         )?;
         result.reasoning_tokens = count_reasoning(
@@ -893,6 +921,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 cache_persist: request.cache_persist,
                 cache_capture: request.cache_capture,
                 cache_prefix_tokens: prompt.cache_prefix_tokens,
+                shared_prefix_tokens: prompt.shared_prefix_tokens,
                 stop_sequences: request.stop_sequences.clone(),
                 stop_at_eos: true,
                 return_progress: request.return_progress,
@@ -906,6 +935,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             // Parsing needs the model's dialect even without tool
             // constraints, e.g. Qwen's separator after `</think>`.
             tool_format: Some(self.scheduler.runner().tool_format()),
+            qwen_verbatim_values: qwen_verbatim_values(self.scheduler.runner().as_ref(), request),
             reasoning_markup: self.scheduler.runner().reasoning_markup(),
             reasoning_repeats: self.scheduler.runner().reasoning_repeats(),
         })))
@@ -947,6 +977,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 cache_persist,
                 cache_capture,
                 cache_prefix_tokens: 0,
+                shared_prefix_tokens: 0,
                 stop_sequences: stop_sequences.to_vec(),
                 stop_at_eos: !ignore_eos,
                 return_progress,
@@ -958,6 +989,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             initial: InitialOutputState::Content,
             decode: self.token_decoder(),
             tool_format: None,
+            qwen_verbatim_values: false,
             reasoning_markup: self.scheduler.runner().reasoning_markup(),
             reasoning_repeats: self.scheduler.runner().reasoning_repeats(),
         })))

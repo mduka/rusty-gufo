@@ -306,6 +306,7 @@ fn decode_compatibility_chat(
             Err(response) => return Ok(Err(response)),
         };
     let mut environment = chat_environment(backend);
+    environment.image_budget_bytes = request.image_budget_bytes;
     environment.compatibility = Some(Box::new(|api, body: &Value, thinking| {
         if api == ChatApi::Responses {
             return read_compatibility_options(

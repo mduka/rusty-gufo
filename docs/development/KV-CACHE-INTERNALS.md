@@ -464,7 +464,9 @@ of recovered manifests once inside the budget (`owned_manifest_bytes`,
 generated history first, then conversations not reused within one disk
 budget of admitted bytes, by descendant recency and the admission of a
 prefix no other branch shares (Gufo #1284); use history persists in
-40-byte checksummed records under `v2/uses` (Gufo #1183). Tracking a
+48-byte checksummed records under `v2/uses` (Gufo #1183; the wall-clock
+stamp `DiskCatalog::retire_unused_for` reads for `--cache-disk-max-age`
+grew them from 40 bytes, Gufo #2061). Tracking a
 publication lends it the reuse of its nearest tracked prefix
 (`DiskCatalog::lend_reuse`, Gufo #1605) when the prefix shares its input or
 lineage and no other conversation's checkpoint (generated frontiers aside)

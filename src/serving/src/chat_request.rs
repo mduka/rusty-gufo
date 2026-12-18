@@ -17,7 +17,7 @@ use gufo_core::text::{
 
 use crate::backend::{SamplingDefaults, TextGenerationBackend};
 use crate::http::HttpResponse;
-use crate::image_url::{ImageReadBudget, read_image_url};
+use crate::image_url::{ImageReadBudget, MAX_ENCODED_IMAGE_BYTES, read_image_url};
 use crate::logprobs::{parse_logprobs, parse_responses_logprobs};
 use crate::response_format::parse_response_format;
 use crate::sampling_request::parse_sampling_config;
@@ -56,6 +56,8 @@ pub struct ChatDecodeEnvironment<'a> {
     /// Chat: the name a request without "model" selects when one is optional.
     pub model_id: String,
     pub accepts_images: bool,
+    /// Encoded bytes all images of the request may read.
+    pub image_budget_bytes: usize,
     /// Chat merges these after parsing; Responses and Messages start from
     /// them.
     pub reasoning_defaults: ReasoningOptions,
@@ -113,6 +115,7 @@ pub fn chat_environment(backend: &Arc<dyn TextGenerationBackend>) -> ChatDecodeE
     ChatDecodeEnvironment {
         model_id: backend.model_id(),
         accepts_images: backend.supports_images(),
+        image_budget_bytes: MAX_ENCODED_IMAGE_BYTES,
         reasoning_defaults: backend.reasoning_defaults(),
         sampling_defaults: backend.sampling_defaults(),
         serves_model: Box::new(move |name| backend.serves_model(name)),
@@ -128,6 +131,7 @@ fn fragment_environment() -> ChatDecodeEnvironment<'static> {
     ChatDecodeEnvironment {
         model_id: String::new(),
         accepts_images: true,
+        image_budget_bytes: MAX_ENCODED_IMAGE_BYTES,
         reasoning_defaults: ReasoningOptions::default(),
         sampling_defaults: SamplingDefaults::default(),
         serves_model: Box::new(|_| false),
@@ -509,6 +513,7 @@ pub fn decode_chat_request(
 ) -> Result<Decoded<DecodedChatRequest>, DecodeFailed> {
     let mut budget = ImageReadBudget {
         accepts_images: environment.accepts_images,
+        remaining_bytes: environment.image_budget_bytes,
         ..ImageReadBudget::default()
     };
     let mut decoder = Decoder::new(environment, &mut budget);

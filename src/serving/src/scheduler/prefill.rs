@@ -107,9 +107,13 @@ impl<R: TextModelRunner> Worker<R> {
         result.prefill_tokens += step.consumed_tokens;
         work.shared.live_prefill_tokens.store(result.prefill_tokens, Ordering::Relaxed);
         metrics::metrics().prompt_tokens.add(step.consumed_tokens as u64);
+        if let Some(slot) = &work.slot_metrics {
+            slot.prompt_tokens.add(step.consumed_tokens as u64);
+        }
         self.prefilled_tokens += step.consumed_tokens;
         result.prefill_chunks += 1;
         result.max_prefill_chunk_tokens = result.max_prefill_chunk_tokens.max(step.consumed_tokens);
+        work.record_session_time();
         self.log_prefill_progress(work, step.consumed_tokens, step_ms);
         work.publish_prompt_progress();
         let result = &mut work.result;
@@ -235,6 +239,9 @@ impl<R: TextModelRunner> Worker<R> {
         }
         work.shared.live_generated_tokens.store(work.result.tokens.len(), Ordering::Relaxed);
         metrics::metrics().gen_tokens.add(1);
+        if let Some(slot) = &work.slot_metrics {
+            slot.generated_tokens.add(1);
+        }
         let piece = if work.stop_filter.enabled() {
             work.stop_filter.push(&selection.piece)
         } else {
@@ -317,6 +324,7 @@ impl<R: TextModelRunner> Worker<R> {
 
     pub(super) fn finish_advanced(&self, work: &mut Work<R>, decode_start: Instant) -> Result<()> {
         work.result.decode_ms += elapsed_ms(decode_start);
+        work.record_session_time();
         self.log_decode_progress(work, false);
         if self.complete_if_stopped(work) {
             return Ok(());

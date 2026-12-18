@@ -66,7 +66,7 @@ impl Default for ServerOptions {
             port: 8080,
             session_count: 1,
             max_connections: 16,
-            max_request_body_bytes: 8 * 1024 * 1024,
+            max_request_body_bytes: 128 * 1024 * 1024,
             api_key: String::new(),
             sse_ping_interval: 15,
             verbose: false,
@@ -192,6 +192,23 @@ pub struct LlmOptions {
     pub cache_disk_directory: PathBuf,
     pub cache_disk_bytes: usize,
     pub cache_disk_staging_bytes: usize,
+    /// `--cache-disk-max-age`: retire a disk checkpoint not stored or
+    /// restored for this long. `None` keeps checkpoints until their space
+    /// is needed.
+    pub cache_disk_max_age: Option<Duration>,
+}
+
+impl LlmOptions {
+    /// The disk cache the `--cache-disk*` options describe.
+    pub fn disk_cache(&self) -> TextRunnerDiskCacheOptions {
+        TextRunnerDiskCacheOptions {
+            directory: self.cache_disk_directory.clone(),
+            capacity_bytes: self.cache_disk_bytes,
+            staging_capacity_bytes: self.cache_disk_staging_bytes,
+            max_age: self.cache_disk_max_age,
+            ..TextRunnerDiskCacheOptions::default()
+        }
+    }
 }
 
 /// `serve tts` and `serve asr` (`SpeechOptions`); the voice fields are
@@ -309,6 +326,7 @@ struct LlmCli {
     cache_disk_directory: PathBuf,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
+    cache_disk_max_age: Option<Duration>,
     log_progress: bool,
 }
 
@@ -355,6 +373,7 @@ impl LlmCli {
             cache_disk_bytes: TextRunnerDiskCacheOptions::DEFAULT_CAPACITY_BYTES,
             // Zero: automatic, see `ContinuationDiskStoreOptions`.
             cache_disk_staging_bytes: 0,
+            cache_disk_max_age: None,
             log_progress: false,
         }
     }
@@ -573,6 +592,8 @@ fn llm_cli_of(config: &cli::text::Config, tokens: &[Vec<u8>]) -> Result<LlmCli, 
     cli.cache_disk_bytes = config.cache_disk_bytes.map_or(cli.cache_disk_bytes, size);
     cli.cache_disk_staging_bytes =
         config.cache_disk_staging_bytes.map_or(cli.cache_disk_staging_bytes, size);
+    // The parser checked the value.
+    cli.cache_disk_max_age = config.cache_disk_max_age_seconds.map(Duration::from_secs);
     cli.log_progress = config.log_progress;
     Ok(cli)
 }
@@ -830,6 +851,7 @@ fn resolve_llm(mut cli: LlmCli) -> Result<LlmOptions, String> {
         cache_disk_directory: cli.cache_disk_directory,
         cache_disk_bytes: cli.cache_disk_bytes,
         cache_disk_staging_bytes: cli.cache_disk_staging_bytes,
+        cache_disk_max_age: cli.cache_disk_max_age,
     })
 }
 
@@ -1166,6 +1188,8 @@ mod tests {
                 "17179869184",
                 "--cache-disk",
                 "cache",
+                "--cache-disk-max-age",
+                "24h",
                 "-j",
                 "4",
                 "--api-key=k",
@@ -1215,6 +1239,8 @@ mod tests {
         assert_eq!(options.cache_disk_directory, PathBuf::from("cache"));
         assert_eq!(options.cache_disk_bytes, 8 << 30);
         assert_eq!(options.cache_disk_staging_bytes, 0, "no staging option");
+        assert_eq!(options.cache_disk_max_age, Some(Duration::from_secs(86400)));
+        assert_eq!(options.disk_cache().max_age, Some(Duration::from_secs(86400)));
         assert_eq!(options.cache_ram_reserve_bytes, Some(16 << 30));
         // The warm backing stays set whatever the budget option's position.
         assert_eq!(
@@ -1248,6 +1274,7 @@ mod tests {
             }
         );
         assert!(!options.prefill_chunk_supplied);
+        assert_eq!(options.cache_disk_max_age, None, "no age limit by default");
         assert_eq!(options.reasoning, ReasoningOptions::default());
         assert_eq!(options.sampling, SamplingConfig::default());
         // Unset: the model's default, and the default host reserve.
@@ -1533,16 +1560,16 @@ mod tests {
                 steps_default: 0,
             }
         );
-        // Image edits carry up to 20 MiB of references: 32 MiB requests by
-        // default, an explicit limit before or after the modality kept.
-        assert_eq!(request.server.max_request_body_bytes, 32 << 20);
+        // Every modality takes the 128 MiB default (Gufo #2021); an explicit
+        // limit before or after the modality is kept.
+        assert_eq!(request.server.max_request_body_bytes, 128 << 20);
         for args in [
             &["--max-request-bytes", "1000", "image", "-m", "img"][..],
             &["image", "-m", "img", "--max-request-bytes", "1000"],
         ] {
             assert_eq!(run_request(args, &[]).server.max_request_body_bytes, 1000);
         }
-        assert_eq!(run_request(&["tts", "-m", "x"], &[]).server.max_request_body_bytes, 8 << 20);
+        assert_eq!(run_request(&["tts", "-m", "x"], &[]).server.max_request_body_bytes, 128 << 20);
         // Every modality takes aliases after the primary ID, each once: the
         // parser refuses a repeated one.
         for modality in ["image", "tts", "asr", "embedding"] {

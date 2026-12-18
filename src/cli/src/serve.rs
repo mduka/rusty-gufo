@@ -706,6 +706,10 @@ fn start_text(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
+    // Under a cgroup limit, the first sample is the baseline from which the
+    // host budget tells whether this kernel charges GTT to the cgroup; take
+    // it before weights and session state allocate (Gufo #2066).
+    let _ = gufo_core::text::sample_host_memory();
     report_load_stage(0.05, "Loading weights");
     let model = Path::new(&options.model);
     if gufo_loom::probe(model) {
@@ -779,12 +783,7 @@ fn start_text(
             .then(|| options.vision_model.clone().into()),
     })?;
     prepare_vision(runner.engine().vision_encoder())?;
-    let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
-        directory: options.cache_disk_directory.clone(),
-        capacity_bytes: options.cache_disk_bytes,
-        staging_capacity_bytes: options.cache_disk_staging_bytes,
-        ..TextRunnerDiskCacheOptions::default()
-    });
+    let disk_cache = disk_cache.then(|| options.disk_cache());
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
@@ -841,12 +840,7 @@ fn start_qwen35moe(
     ) -> Result<Arc<dyn TextGenerationBackend>> {
         let runner = gufo_qwen35moe::runner::load::<D>(runner_options)?;
         prepare_vision(runner.engine().vision_encoder())?;
-        let disk_cache = runner_options.persistence.then(|| TextRunnerDiskCacheOptions {
-            directory: options.cache_disk_directory.clone(),
-            capacity_bytes: options.cache_disk_bytes,
-            staging_capacity_bytes: options.cache_disk_staging_bytes,
-            ..TextRunnerDiskCacheOptions::default()
-        });
+        let disk_cache = runner_options.persistence.then(|| options.disk_cache());
         Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
     }
     if runner_options.mtp.is_some() {
@@ -967,12 +961,7 @@ fn start_flash_next(
         }
     }
     prepare_vision(runner.engine().vision_encoder())?;
-    let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
-        directory: options.cache_disk_directory.clone(),
-        capacity_bytes: options.cache_disk_bytes,
-        staging_capacity_bytes: options.cache_disk_staging_bytes,
-        ..TextRunnerDiskCacheOptions::default()
-    });
+    let disk_cache = disk_cache.then(|| options.disk_cache());
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
@@ -1052,12 +1041,7 @@ fn start_qwen4(
         }
     }
     prepare_vision(runner.engine().vision_encoder())?;
-    let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
-        directory: options.cache_disk_directory.clone(),
-        capacity_bytes: options.cache_disk_bytes,
-        staging_capacity_bytes: options.cache_disk_staging_bytes,
-        ..TextRunnerDiskCacheOptions::default()
-    });
+    let disk_cache = disk_cache.then(|| options.disk_cache());
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
@@ -1108,12 +1092,7 @@ fn start_deepseek(
         max_draft_tokens: options.max_draft_tokens,
         sessions: session_count,
     })?;
-    let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
-        directory: options.cache_disk_directory.clone(),
-        capacity_bytes: options.cache_disk_bytes,
-        staging_capacity_bytes: options.cache_disk_staging_bytes,
-        ..TextRunnerDiskCacheOptions::default()
-    });
+    let disk_cache = disk_cache.then(|| options.disk_cache());
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
@@ -1158,12 +1137,7 @@ fn start_nemotron(
             ),
         );
     }
-    let disk_cache = disk_cache.then(|| TextRunnerDiskCacheOptions {
-        directory: options.cache_disk_directory.clone(),
-        capacity_bytes: options.cache_disk_bytes,
-        staging_capacity_bytes: options.cache_disk_staging_bytes,
-        ..TextRunnerDiskCacheOptions::default()
-    });
+    let disk_cache = disk_cache.then(|| options.disk_cache());
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
@@ -1184,12 +1158,7 @@ fn start_inkling2(
         options.max_draft_tokens,
         &options.vision_model,
     )?)?;
-    let disk_cache = persistence.then(|| TextRunnerDiskCacheOptions {
-        directory: options.cache_disk_directory.clone(),
-        capacity_bytes: options.cache_disk_bytes,
-        staging_capacity_bytes: options.cache_disk_staging_bytes,
-        ..TextRunnerDiskCacheOptions::default()
-    });
+    let disk_cache = persistence.then(|| options.disk_cache());
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
@@ -1304,12 +1273,7 @@ fn start_gemma4(
             ),
         );
     }
-    let disk_cache = persistence.then(|| TextRunnerDiskCacheOptions {
-        directory: options.cache_disk_directory.clone(),
-        capacity_bytes: options.cache_disk_bytes,
-        staging_capacity_bytes: options.cache_disk_staging_bytes,
-        ..TextRunnerDiskCacheOptions::default()
-    });
+    let disk_cache = persistence.then(|| options.disk_cache());
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }
 
@@ -1339,14 +1303,8 @@ fn start_loom(
         draft_model: (!options.draft_model_path.is_empty())
             .then(|| options.draft_model_path.clone().into()),
     })?;
-    let disk_cache = (!options.cache_disk_directory.as_os_str().is_empty()).then(|| {
-        TextRunnerDiskCacheOptions {
-            directory: options.cache_disk_directory.clone(),
-            capacity_bytes: options.cache_disk_bytes,
-            staging_capacity_bytes: options.cache_disk_staging_bytes,
-            ..TextRunnerDiskCacheOptions::default()
-        }
-    });
+    let disk_cache =
+        (!options.cache_disk_directory.as_os_str().is_empty()).then(|| options.disk_cache());
     report_load_stage(0.9, "Preparing sessions and cache");
     Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
 }

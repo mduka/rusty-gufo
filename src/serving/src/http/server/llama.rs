@@ -286,6 +286,8 @@ pub(super) fn llama_slots(
                 .with("n_prompt_tokens", session.prompt_tokens)
                 .with("n_prompt_tokens_cache", session.cached_prompt_tokens)
                 .with("n_prompt_tokens_processed", session.processed_prompt_tokens)
+                .with("prompt_ms", session.prefill_ms)
+                .with("predicted_ms", session.decode_ms)
                 .with("prompt", "")
                 .with("next_token", Value::from(vec![next_token]))
                 .with("model", model.as_str())

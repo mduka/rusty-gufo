@@ -41,7 +41,7 @@ use crate::continuation_types::InputIdentity;
 use crate::gpu_share::GpuShare;
 use crate::logging::{self, LogLevel};
 use crate::logprobs::{DecodedLogprobs, LogprobDecoder};
-use crate::metrics;
+use crate::metrics::{self, FloatCounter, SlotMetrics};
 use crate::pool::{
     AcquireOptions, PoolRequest, SHARED_PREFIX_MIN_TOKENS, StateTicket, TextRunnerPool,
 };
@@ -215,6 +215,9 @@ pub struct RequestMetadata<C> {
     /// retaining a live frontier.
     pub cache_capture: bool,
     pub cache_prefix_tokens: usize,
+    /// Ends the prefix new prompts are expected to repeat
+    /// (`TextPreparedPrompt::shared_prefix_tokens`), or 0.
+    pub shared_prefix_tokens: usize,
     /// Output sequences that end the request; they require exact
     /// incremental text.
     pub stop_sequences: Vec<String>,
@@ -239,6 +242,7 @@ impl<C> Default for RequestMetadata<C> {
             cache_persist: true,
             cache_capture: true,
             cache_prefix_tokens: 0,
+            shared_prefix_tokens: 0,
             stop_sequences: Vec::new(),
             stop_at_eos: true,
             return_progress: false,
@@ -304,6 +308,11 @@ struct RequestShared {
     live_cached_prompt_tokens: AtomicUsize,
     live_prefill_tokens: AtomicUsize,
     live_generated_tokens: AtomicUsize,
+    /// The `f64` bits of the timed prefill and decode work already added to
+    /// the session's counters; `/slots` reads them too. Only the scheduler
+    /// thread writes them.
+    live_prefill_ms: AtomicU64,
+    live_decode_ms: AtomicU64,
 }
 
 /// The requests holding each execution session, for `/slots`. No other lock
@@ -343,6 +352,9 @@ struct Work<R: TextModelRunner> {
     cache_persist: bool,
     cache_capture: bool,
     cache_prefix_tokens: usize,
+    /// Tokens of the shared instructions (the leading system turns) the
+    /// runner may checkpoint for other conversations (Gufo #1672).
+    shared_prefix_tokens: usize,
     /// Align the prompt to a live frontier when admitted (#1154); the value
     /// says whether a chat template trimmed reply whitespace.
     align_frontier: Option<bool>,
@@ -404,6 +416,8 @@ struct Work<R: TextModelRunner> {
     counted_processing: bool,
     session: Option<usize>,
     sessions: Arc<SessionTable>,
+    /// The held session's `/metrics` series, set with `session`.
+    slot_metrics: Option<SlotMetrics>,
     /// When prompt processing started, for published progress.
     prefill_start: Option<Instant>,
 }
@@ -411,6 +425,37 @@ struct Work<R: TextModelRunner> {
 impl<R: TextModelRunner> Work<R> {
     fn is_terminal(&self) -> bool {
         self.shared.is_terminal()
+    }
+
+    /// Adds the timed prefill and decode work in the result since the last
+    /// call to the session's series and to the copies `/slots` reads
+    /// (`RecordSessionTime`). By the end of a successful or cancelled
+    /// request the series hold the `prefill_ms` and `decode_ms` that
+    /// [`metrics::record_request_metrics`] then adds to the aggregate
+    /// counters; a failed request keeps the time it already recorded, as
+    /// its tokens stay in both token counters.
+    fn record_session_time(&self) {
+        let record = |recorded: &AtomicU64, total: f64, counter: Option<&FloatCounter>| {
+            let delta = total - f64::from_bits(recorded.load(Ordering::Relaxed));
+            if delta <= 0.0 {
+                return;
+            }
+            if let Some(counter) = counter {
+                counter.add(delta / 1e3);
+            }
+            recorded.store(total.to_bits(), Ordering::Relaxed);
+        };
+        let slot = self.slot_metrics.as_ref();
+        record(
+            &self.shared.live_prefill_ms,
+            self.result.prefill_ms,
+            slot.map(|slot| &slot.prefill_seconds),
+        );
+        record(
+            &self.shared.live_decode_ms,
+            self.result.decode_ms,
+            slot.map(|slot| &slot.decode_seconds),
+        );
     }
 
     fn runner(&mut self) -> Result<&mut PoolRequest<R>> {

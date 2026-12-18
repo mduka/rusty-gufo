@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use super::{Encoder, IMAGE_TOKEN, ImageCache, RESIZE_FACTOR, resize_image};
 use crate::chat_template::{
-    ChatTemplateOptions, PreparedPrompt, render, render_and_tokenize, request_options,
-    request_tools, stable_prefix_tokens,
+    ChatTemplateOptions, PreparedPrompt, leading_system_tokens, render, render_and_tokenize,
+    request_options, request_tools, stable_prefix_tokens,
 };
 
 /// An image's language-token grid.
@@ -146,6 +146,8 @@ pub struct Prompt {
     /// The tokens an interrupted assistant followed by a user turn leaves
     /// unchanged.
     pub stable_prefix_tokens: usize,
+    /// The end of the leading system turns new conversations repeat, or 0.
+    pub shared_prefix_tokens: usize,
     pub rope: RopeLayout,
     pub images: Vec<Arc<PreparedImage>>,
     /// SHA-256 over the decoded pixels, their grids, the preprocessing
@@ -259,6 +261,7 @@ pub fn prepare(
     }
     append(&mut prompt, cursor, text.len())?;
     prompt.stable_prefix_tokens = stable_prefix_tokens(tokenizer, &rendered, &prompt.tokens)?;
+    prompt.shared_prefix_tokens = leading_system_tokens(tokenizer, &prompt.tokens);
     prompt.rope.validate(max_context)?;
     if !prompt.images.is_empty() {
         prompt.cache_identity = identity.finalize().to_vec();
@@ -286,6 +289,11 @@ pub fn realign(
     let mut out = Prompt {
         tokens: tokens.to_vec(),
         stable_prefix_tokens: shift(prompt.stable_prefix_tokens),
+        shared_prefix_tokens: if prompt.shared_prefix_tokens < seam {
+            prompt.shared_prefix_tokens
+        } else {
+            0
+        },
         encoder_identity: prompt.encoder_identity.clone(),
         ..Prompt::default()
     };
@@ -417,10 +425,11 @@ pub fn prepare_request_with(
         request.cache_prompt.then_some(image_cache),
     )?;
     let cache_prefix_tokens = prompt.stable_prefix_tokens;
+    let shared_prefix_tokens = prompt.shared_prefix_tokens;
     let tokens = prompt.tokens.clone();
     let context =
         (!prompt.images.is_empty()).then(|| Arc::new(ImageContext::new(Arc::new(prompt))));
-    Ok((PreparedPrompt { tokens, cache_prefix_tokens }, context))
+    Ok((PreparedPrompt { tokens, cache_prefix_tokens, shared_prefix_tokens }, context))
 }
 
 /// `CountQwenPromptTokens`: the prompt

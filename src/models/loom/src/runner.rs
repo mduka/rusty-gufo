@@ -391,6 +391,7 @@ impl<E: TextEmbed> LoomRunner<E> {
             tokens: tokens.into_iter().map(to_token).collect(),
             context: Some(Arc::new(context)),
             cache_prefix_tokens: if stable < count { stable } else { 0 },
+            shared_prefix_tokens: 0,
         })
     }
 

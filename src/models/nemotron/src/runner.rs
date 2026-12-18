@@ -362,6 +362,7 @@ impl NemotronPrompt {
             tokens: prompt.tokens.clone(),
             context: Some(Arc::new(VisionContext { prompt, spans, cache_prefixes })),
             cache_prefix_tokens,
+            shared_prefix_tokens: 0,
         })
     }
 }
@@ -391,7 +392,12 @@ impl PromptFormat<VisionContext> for NemotronPrompt {
         // Zero keeps the complete prompt as the stable checkpoint rather
         // than as an optional retry copy.
         let cache_prefix_tokens = if common == tokens.len() { 0 } else { common };
-        Ok(Some(TextPreparedPrompt { tokens, context: None, cache_prefix_tokens }))
+        Ok(Some(TextPreparedPrompt {
+            tokens,
+            context: None,
+            cache_prefix_tokens,
+            shared_prefix_tokens: 0,
+        }))
     }
 
     fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {

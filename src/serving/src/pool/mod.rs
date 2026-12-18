@@ -60,6 +60,10 @@ pub struct TextRunnerDiskCacheOptions {
     /// between two checkpoints are cheaper to prefill again than the
     /// rewrite. Zero disables the gate.
     pub min_checkpoint_step_tokens: usize,
+    /// `--cache-disk-max-age`: retire a checkpoint whose last store or
+    /// restore is older than this, at startup and while idle. `None` keeps
+    /// it until its space is needed.
+    pub max_age: Option<Duration>,
 }
 
 impl TextRunnerDiskCacheOptions {
@@ -75,6 +79,7 @@ impl Default for TextRunnerDiskCacheOptions {
             shared_prefix_min_tokens: 128,
             shared_prefix_max_boundaries: 4,
             min_checkpoint_step_tokens: 2048,
+            max_age: None,
         }
     }
 }
@@ -161,6 +166,11 @@ pub struct AcquireOptions<C> {
     /// The stable prompt boundary before mutable assistant framing; zero
     /// means the whole prompt.
     pub cache_prefix_tokens: usize,
+    /// The end of the prefix new prompts are expected to repeat, such as a
+    /// leading system message
+    /// ([`TextPreparedPrompt`](gufo_core::text::TextPreparedPrompt)), or 0
+    /// (Gufo #1672).
+    pub shared_prefix_tokens: usize,
     /// False (`ignore_eos`) generates through the model's stop tokens.
     pub stop_at_eos: bool,
     /// False (`cache_persist: false`) keeps this request's checkpoints out of
@@ -191,6 +201,7 @@ impl<C> Default for AcquireOptions<C> {
             context: None,
             reuse_prompt: true,
             cache_prefix_tokens: 0,
+            shared_prefix_tokens: 0,
             stop_at_eos: true,
             persist: true,
             capture: true,
@@ -413,10 +424,14 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     /// it stays idle, to return memory only running work holds
     /// ([`TextModelRunner::idle`]) and, when other processes leave the host
     /// short of its reserve, RAM-cache memory
-    /// ([`ComponentTextCache::relieve_host_pressure`]).
+    /// ([`ComponentTextCache::relieve_host_pressure`]), and to retire disk
+    /// checkpoints past `--cache-disk-max-age`
+    /// ([`ComponentTextCache::retire_aged_disk`]).
     pub fn idle(&self) {
         self.validated.runner.idle();
         self.cache.relieve_host_pressure(&self.host_sample(sample_host_memory));
+        // A failed retirement retries on the next idle tick.
+        let _ = self.cache.retire_aged_disk();
     }
 
     /// The host's shortfall below its reserve when it is too short to admit

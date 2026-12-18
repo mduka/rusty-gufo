@@ -130,6 +130,7 @@ fn plan(
         learn,
         already_retained: retained,
         grid_limit: limit,
+        branch_points: &[],
     }
 }
 
@@ -154,6 +155,37 @@ fn planning() {
     assert!(result.len() == 3 && result[1].boundary == 4500 && result[1].required);
     let result = captures(plan(6000, 4000, 4500, 4600, true, &[], 4));
     assert!(result.len() == 4 && result[2].purpose == CheckpointPurpose::Learned);
+    // A branch point may lie close to the prompt's end, unlike a learned one.
+    let branched = |prompt, reused, stable, branch: &[Rows]| {
+        captures(CapturePlanRequest {
+            branch_points: branch,
+            ..plan(prompt, reused, stable, 0, false, &[], 4)
+        })
+    };
+    let result = branched(6000, 4000, 4500, &[5980]);
+    assert!(
+        result.len() == 4
+            && result[2].boundary == 5980
+            && !result[2].required
+            && result[2].purpose == CheckpointPurpose::Learned
+    );
+    // Less than 512 improvement over the reused prefix.
+    assert_eq!(branched(6000, 4000, 4500, &[4400]).len(), 3);
+    // Coalesces with the grid point 4 tokens before it.
+    let result = branched(10000, 0, 1500, &[4100]);
+    assert!(
+        result.len() == 6
+            && result[2].boundary == 4096
+            && result[2].purpose == CheckpointPurpose::Learned
+    );
+    assert!(
+        plan_captures(
+            &adapter,
+            &slot,
+            &CapturePlanRequest { branch_points: &[6001], ..plan(6000, 0, 0, 0, false, &[], 4) }
+        )
+        .is_err()
+    );
     adapter.set_prefill_pass_rows(2000).expect("pass");
     let result = captures(plan(10000, 0, 1501, 0, true, &[], 4));
     assert!(result[0].boundary == 1501 && result[0].required && result[0].splits_pass);

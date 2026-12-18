@@ -75,6 +75,7 @@ impl<R: TextModelRunner> Worker<R> {
             }
         }
         work.result.decode_ms += elapsed_ms(decode_start);
+        work.record_session_time();
         self.log_decode_progress(work, false);
         if work.stop_filter.stopped() {
             return self.complete_success(work, FinishReason::StopSequence);
@@ -104,6 +105,7 @@ impl<R: TextModelRunner> Worker<R> {
             }
             work.preview_stops = preview.is_some_and(|p| p.stop);
             work.result.decode_ms += elapsed_ms(preview_start);
+            work.record_session_time();
             self.log_decode_progress(work, false);
         }
         if work.stop_filter.stopped() {
@@ -382,6 +384,7 @@ impl<R: TextModelRunner> Worker<R> {
                 }
             }
             work.result.decode_ms += elapsed_ms(decode_start);
+            work.record_session_time();
             self.log_decode_progress(work, false);
             if !published || work.is_terminal() {
                 continue;

@@ -145,6 +145,15 @@ pub(crate) fn stream_failure(failure: &Error) -> (String, &'static str) {
     (message, code)
 }
 
+/// The markup of the dialect `generation` was admitted with
+/// (`RequestMarkup`).
+fn request_markup(generation: &dyn GenerationRequest) -> GenerationMarkup {
+    GenerationMarkup {
+        qwen_verbatim_values: generation.qwen_verbatim_values(),
+        ..select_generation_markup(generation.tool_format())
+    }
+}
+
 /// The encoders' finish reason (`CFinishReason`).
 fn finish_reason(reason: FinishReason) -> ChatFinish {
     match reason {
@@ -531,7 +540,7 @@ fn create_compatibility_response(
         request.is_cancelled.clone(),
         stream || count.is_some(),
     )?;
-    let markup = select_generation_markup(generation.tool_format());
+    let markup = request_markup(generation.as_ref());
     let reasoning = generation.reasoning_markup();
     let model =
         if requested_model.is_empty() { backend.model_id() } else { requested_model.to_owned() };
@@ -641,7 +650,7 @@ fn non_streaming_response(
         initial,
         generation.reasoning_markup(),
         generation.reasoning_repeats(),
-        select_generation_markup(generation.tool_format()),
+        request_markup(generation.as_ref()),
     );
     let generated =
         parse_generated_text(&setup, &result.text, result.finish_reason == FinishReason::Stop)?;
@@ -690,7 +699,7 @@ fn streaming_response(
 ) -> HttpResponse {
     let id = random_id("chatcmpl-", 20);
     let created = created();
-    let markup = select_generation_markup(generation.tool_format());
+    let markup = request_markup(generation.as_ref());
     let reasoning = generation.reasoning_markup();
     let repeats = generation.reasoning_repeats();
     let stream_log = Arc::new(Mutex::new(StreamLog::default()));

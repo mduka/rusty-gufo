@@ -99,7 +99,8 @@ pub fn fetch_media_url(
         body: &[],
         connect_timeout: Duration::from_millis(remaining_ms.min(5000)),
         total_timeout: Some(Duration::from_millis(remaining_ms)),
-        max_body_bytes: budget.remaining_bytes as u64,
+        // One fetched image stays within the per-image bound.
+        max_body_bytes: budget.remaining_bytes.min(MAX_ENCODED_IMAGE_BYTES) as u64,
         // A proxy would hide the destination address from the filter.
         https_only: true,
         direct: true,

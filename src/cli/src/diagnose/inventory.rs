@@ -28,9 +28,13 @@ pub struct CpuInventory {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryInventory {
+    /// Host physical memory. In a container whose `/proc/meminfo` reports
+    /// its cgroup limit (LXCFS), the NUMA node total.
     pub total_bytes: u64,
     pub available_bytes: u64,
     pub free_bytes: u64,
+    /// The process's cgroup v2 memory limit; 0 without one.
+    pub cgroup_limit_bytes: u64,
     pub memory_type: String,
     pub is_unified: bool,
     pub source: String,
@@ -94,6 +98,7 @@ impl Default for SystemInventory {
                 total_bytes: 0,
                 available_bytes: 0,
                 free_bytes: 0,
+                cgroup_limit_bytes: 0,
                 memory_type: UNKNOWN.into(),
                 is_unified: false,
                 source: "/proc/meminfo".into(),
@@ -192,6 +197,15 @@ pub fn collect(sysfs: &LinuxSysfs) -> SystemInventory {
         inventory.memory.total_bytes = memory.total_bytes;
         inventory.memory.available_bytes = memory.available_bytes;
         inventory.memory.free_bytes = memory.free_bytes;
+        // LXCFS reports the container's limit as MemTotal; the node files
+        // still count the host's RAM, which the GTT limit is measured
+        // against.
+        if let Some(nodes) = sysfs.query_node_mem_total()
+            && nodes > inventory.memory.total_bytes
+        {
+            inventory.memory.total_bytes = nodes;
+        }
+        inventory.memory.cgroup_limit_bytes = sysfs.query_cgroup_memory_limit().unwrap_or(0);
     }
     inventory.toolchain.kernel_release = sysfs.kernel_release().unwrap_or_else(|| "unknown".into());
     inventory.toolchain.amdgpu_status = sysfs.module_state("amdgpu");
@@ -310,11 +324,16 @@ impl SystemInventory {
         let _ = write!(
             out,
             "  \"memory\": {{\n    \"totalBytes\": {},\n    \"availableBytes\": {},\n    \
-             \"freeBytes\": {},\n    \"memoryType\": \"{}\",\n    \"isUnified\": {},\n    \
+             \"freeBytes\": {},\n{}    \"memoryType\": \"{}\",\n    \"isUnified\": {},\n    \
              \"source\": \"{}\"\n  }},\n",
             memory.total_bytes,
             memory.available_bytes,
             memory.free_bytes,
+            if memory.cgroup_limit_bytes != 0 {
+                format!("    \"cgroupLimitBytes\": {},\n", memory.cgroup_limit_bytes)
+            } else {
+                String::new()
+            },
             escape(&memory.memory_type),
             memory.is_unified,
             escape(&memory.source)
@@ -369,17 +388,24 @@ impl SystemInventory {
     }
 
     pub fn to_human(&self) -> String {
+        const GIB: u64 = 1 << 30;
+        let limit = match self.memory.cgroup_limit_bytes {
+            0 => String::new(),
+            bytes if bytes < GIB => format!("Memory Limit        : {} MiB (cgroup)\n", bytes >> 20),
+            bytes => format!("Memory Limit        : {} GiB (cgroup)\n", bytes / GIB),
+        };
         format!(
             "=== Hardware and Software Inventory ===\n\n\
              CPU Model           : {} ({} threads, {})\n\
              System Memory       : {} GiB ({})\n\
+             {limit}\
              GPU Model           : {} [{}, {} CUs] ({})\n\
              Linux Kernel        : {}\n\
              ROCm Version        : {}\n",
             self.cpu.model_name,
             self.cpu.logical_cores,
             self.cpu.architecture,
-            self.memory.total_bytes / (1024 * 1024 * 1024),
+            self.memory.total_bytes / GIB,
             self.memory.memory_type,
             self.gpu.name,
             self.gpu.architecture,
@@ -399,6 +425,73 @@ mod tests {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
         std::fs::write(path, content).expect("write");
+    }
+
+    /// An LXC container (Gufo #2030, #2066): `/proc/meminfo` is LXCFS's view
+    /// of the 92 GiB `memory.max`, the NUMA node file still counts the
+    /// host's 188 GiB, and the limit sits on the container's cgroup above a
+    /// service that says "max". `collect` would open the HIP runtime, so the
+    /// sysfs queries and the reports are checked apart.
+    #[test]
+    fn a_container_reports_host_memory_and_its_limit() {
+        const GIB: u64 = 1 << 30;
+        let root = tempfile::tempdir().expect("tempdir");
+        let lxc = root.path();
+        write(
+            lxc,
+            "proc/meminfo",
+            "MemTotal:       96468992 kB\nMemFree:        90000000 kB\n\
+             MemAvailable:   93032328 kB\n",
+        );
+        write(
+            lxc,
+            "sys/devices/system/node/node0/meminfo",
+            "Node 0 MemTotal:       197132288 kB\nNode 0 MemFree:         20000000 kB\n",
+        );
+        write(lxc, "proc/self/cgroup", "0::/system.slice/gufo.service\n");
+        write(lxc, "sys/fs/cgroup/memory.max", &format!("{}\n", 92 * GIB));
+        write(lxc, "sys/fs/cgroup/system.slice/gufo.service/memory.max", "max\n");
+        let container = LinuxSysfs::new(&lxc.join("sys"), &lxc.join("proc"));
+        assert_eq!(
+            container.query_node_mem_total(),
+            Some(197_132_288 * 1024),
+            "the node files report the host's memory"
+        );
+        assert_eq!(
+            container.query_cgroup_memory_limit(),
+            Some(92 * GIB),
+            "the limit of a limited ancestor is found"
+        );
+        let mut inventory = SystemInventory::default();
+        inventory.memory.total_bytes = 197_132_288 * 1024;
+        inventory.memory.cgroup_limit_bytes = 92 * GIB;
+        assert!(
+            inventory.to_human().contains("Memory Limit        : 92 GiB (cgroup)\n"),
+            "the human report names the limit"
+        );
+        assert!(
+            inventory.to_json().contains(&format!("\"cgroupLimitBytes\": {},\n", 92 * GIB)),
+            "the JSON report names the limit"
+        );
+        inventory.memory.cgroup_limit_bytes = 512 << 20;
+        assert!(inventory.to_human().contains("Memory Limit        : 512 MiB (cgroup)\n"));
+        inventory.memory.cgroup_limit_bytes = 0;
+        assert!(
+            !inventory.to_human().contains("Memory Limit")
+                && !inventory.to_json().contains("cgroupLimitBytes"),
+            "no limit, no line"
+        );
+        write(lxc, "sys/fs/cgroup/memory.max", "max\n");
+        assert_eq!(
+            container.query_cgroup_memory_limit(),
+            None,
+            "unlimited cgroups report no limit"
+        );
+        assert_eq!(
+            LinuxSysfs::new(&lxc.join("none"), &lxc.join("none")).query_node_mem_total(),
+            None,
+            "without node files there is no node total"
+        );
     }
 
     /// A laptop with a discrete AMD GPU enumerated first: the RDNA 3.5 card

@@ -2254,8 +2254,8 @@ fn lowered_disk_budget_evicts_oldest_at_startup() {
     second[0] = 999;
     for prompt in [&first, &second] {
         // Startup orphan reclamation holds the store lock on a worker, and
-        // the catalog writes each checkpoint's 40-byte use history at
-        // teardown only when it gets that lock. A pool torn down during
+        // the catalog writes each checkpoint's use history at teardown only
+        // when it gets that lock. A pool torn down during
         // reclamation would leave a smaller directory and a recency that
         // depend on timing, so join reclamation before any write (Gufo
         // #1482). The allowance is the default one, far above these
@@ -2287,6 +2287,146 @@ fn lowered_disk_budget_evicts_oldest_at_startup() {
     let mut evicted = request(&pool, &first, options(true, 0));
     assert!(!evicted.cache_hit());
     evicted.invalidate();
+}
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gufo_serve::component_text_cache::DiskClockTesting;
+
+/// A wall clock tests set, from a whole second near the real time: a stamp
+/// lost to a busy flush falls back to a manifest time close to it.
+struct TestClock {
+    start: SystemTime,
+    now: Arc<Mutex<SystemTime>>,
+}
+
+impl TestClock {
+    fn new() -> (Self, DiskClockTesting) {
+        let real = SystemTime::now().duration_since(UNIX_EPOCH).expect("epoch");
+        let start = UNIX_EPOCH + Duration::from_secs(real.as_secs());
+        let now = Arc::new(Mutex::new(start));
+        let installed = {
+            let now = now.clone();
+            DiskClockTesting::new(Arc::new(move || *lock(&now)))
+        };
+        (Self { start, now }, installed)
+    }
+
+    /// Sets the clock `hours` and `seconds` after the start.
+    fn set(&self, hours: u64, seconds: u64) {
+        *lock(&self.now) = self.start + Duration::from_secs(hours * 3600 + seconds);
+    }
+}
+
+/// Runs `body` on a disk pool whose startup orphan reclamation has ended:
+/// teardown writes each checkpoint's use history only when it gets the
+/// store lock, which that reclamation holds on a worker.
+fn with_disk_pool(
+    disk: &TextRunnerDiskCacheOptions,
+    allowance: usize,
+    body: impl FnOnce(&TextRunnerPool<FakeRunner>),
+) {
+    let store: Rc<RefCell<Option<Arc<DiskStore>>>> = Rc::default();
+    let hook = {
+        let store = store.clone();
+        move |recovered: &Arc<DiskStore>| *store.borrow_mut() = Some(recovered.clone())
+    };
+    let _allowance = DiskMetadataTesting::new(allowance, Some(Box::new(hook)));
+    let runner = Arc::new(FakeRunner::default());
+    let pool = disk_pool(&runner, 1, disk);
+    store.borrow_mut().take().expect("disk store").wait_for_reclamation().expect("reclamation");
+    body(&pool);
+}
+
+fn publish_conversation(pool: &TextRunnerPool<FakeRunner>, prompt: &[Token]) {
+    let mut request = request(pool, prompt, options(true, 0));
+    prefill(&mut request);
+    let _ = generate(&mut request);
+    assert!(request.commit().expect("commit").disk_queued_bytes > 0);
+    pool.flush_disk();
+}
+
+/// `--cache-disk-max-age` retires a disk checkpoint whose last store or
+/// restore is older than the limit, at startup and on each idle tick (Gufo
+/// #2061).
+#[test]
+fn disk_max_age_retires_at_startup_and_while_idle() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let mut disk = disk_options(temp.path(), 7, 2048);
+    let first = iota(9, 10);
+    let mut second = first.clone();
+    second[0] = 999;
+    let (clock, _installed) = TestClock::new();
+    with_disk_pool(&disk, 1 << 24, |pool| publish_conversation(pool, &first));
+    clock.set(20, 0);
+    with_disk_pool(&disk, 1 << 24, |pool| publish_conversation(pool, &second));
+    let stored = managed_bytes(temp.path());
+    clock.set(30, 0);
+    // Without the limit nothing changes.
+    let unlimited = capture_logs(|| with_disk_pool(&disk, 1 << 24, |_| {}));
+    assert!(!unlimited.contains("reason=max_age"), "{unlimited}");
+    assert_eq!(managed_bytes(temp.path()), stored);
+    disk.max_age = Some(Duration::from_secs(24 * 3600));
+    // Each conversation stored its prompt (9 tokens) and its generated
+    // frontier (10). At startup both of the conversation stored 30 h ago
+    // leave; the one stored 10 h ago stays, and its restore counts as a
+    // use.
+    let startup = capture_logs(|| {
+        with_disk_pool(&disk, 1 << 24, |pool| {
+            let mut evicted = request(pool, &first, options(true, 0));
+            assert!(!evicted.cache_hit());
+            evicted.invalidate();
+            let mut retained = request(pool, &second, options(true, 0));
+            assert!(retained.cache_disk_hit());
+            retained.invalidate();
+        });
+    });
+    assert_eq!(log_lines(&startup, "event=disk_entry_evicted reason=max_age").len(), 2);
+    assert!(
+        startup.contains("event=disk_evicted reason=max_age entries=2 max_age_s=86400"),
+        "{startup}"
+    );
+    // While idle, 30 h after the store: the restored prompt stays, 20 h
+    // after its restore, and the unrestored frontier leaves. Past 24 h
+    // after the restore, the prompt leaves too.
+    let idle = |hours: u64, seconds: u64| {
+        capture_logs(|| {
+            with_disk_pool(&disk, 1 << 24, |pool| {
+                clock.set(hours, seconds);
+                pool.idle();
+            });
+        })
+    };
+    let frontier = idle(50, 0);
+    assert!(frontier.contains("reason=max_age tokens=10 "), "{frontier}");
+    assert!(!frontier.contains("reason=max_age tokens=9 "), "{frontier}");
+    assert!(managed_bytes(temp.path()) > 0);
+    let prompt = idle(54, 1);
+    assert!(prompt.contains("reason=max_age tokens=9 "), "{prompt}");
+    assert_eq!(managed_bytes(temp.path()), 0);
+}
+
+/// At startup, checkpoints past the age limit leave before the metadata
+/// allowance ranks what is left, so the trim never spends a younger
+/// checkpoint on room that age retirement frees anyway (Gufo #2061).
+#[test]
+fn disk_max_age_retires_before_the_metadata_trim() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let mut disk = disk_options(temp.path(), 7, 2048);
+    let first = iota(9, 10);
+    let mut second = first.clone();
+    second[0] = 999;
+    let (clock, _installed) = TestClock::new();
+    with_disk_pool(&disk, 1 << 24, |pool| publish_conversation(pool, &first));
+    clock.set(20, 0);
+    with_disk_pool(&disk, 1 << 24, |pool| publish_conversation(pool, &second));
+    clock.set(30, 0);
+    disk.max_age = Some(Duration::from_secs(24 * 3600));
+    // An allowance of one byte fits nothing: the conversation stored 30 h
+    // ago leaves for its age, and only the recent one for the allowance.
+    let log = capture_logs(|| with_disk_pool(&disk, 1, |_| {}));
+    assert!(log.contains("event=disk_evicted reason=max_age entries=2 "), "{log}");
+    assert!(log.contains("event=disk_evicted reason=metadata entries=2 "), "{log}");
 }
 
 #[test]
@@ -3273,8 +3413,12 @@ impl Hooks for RefusingRunner {
             Ok(CaptureBuffer::new(region, Box::new(RefusedStorage(buffer))))
         });
         // A backing that cannot grow: the refusal names it (Gufo #1903).
+        // Part of it was given back to the host, below a capacity of 8192
+        // bytes (Gufo #1995).
         resources.backing_metrics = Some(Arc::new(|| BackingMetrics {
             committed_bytes: 4096,
+            surrendered_bytes: 1024,
+            capacity_bytes: 8192,
             ..BackingMetrics::default()
         }));
         let refusals = self.0.clone();
@@ -3460,7 +3604,10 @@ fn ram_refusal_names_ram_or_disk_step() {
             "{log}"
         );
         assert!(
-            refused[0].contains(" backing_committed_bytes=4096 backing_limited=host_reserve"),
+            refused[0].contains(
+                " backing_committed_bytes=4096 backing_surrendered_bytes=1024 \
+                 backing_capacity_bytes=8192 backing_limited=host_reserve"
+            ),
             "{log}"
         );
     }
@@ -3579,6 +3726,46 @@ fn over_budget_capture_reclaims_for_its_metadata() {
     // 2176 tokens past the restored 256 cost 4.25 MiB, more than the budget.
     let prompt = iota(2432, 10);
     let other = iota(128, 90000);
+    // A retained prefix makes the disk-step lookup reserve metadata before
+    // the job itself does. Pressure at commit only refuses persistence
+    // (Gufo #1973).
+    {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = TextRunnerDiskCacheOptions {
+            capacity_bytes: 1 << 26,
+            ..disk_options(temp.path(), 0, 1)
+        };
+        let runner = make_runner();
+        let log = capture_logs(|| {
+            let cache =
+                ComponentTextCache::new(runner.clone(), 2, RAM, Some(&disk), false, 0, true)
+                    .expect("cache");
+            let prefix = &prompt[..64];
+            {
+                let mut first = cache
+                    .acquire(prefix, None, None, true, 0, true, false)
+                    .expect("acquire")
+                    .expect("not cancelled");
+                append(&runner, &mut first, prefix);
+                publish(&mut first, prefix);
+                first.commit(Vec::new(), None, prefix.to_vec()).expect("commit");
+            }
+            let mut lease = acquire(&cache, &prompt, true);
+            assert_eq!(lease.cached_tokens(), prefix.len());
+            append(&runner, &mut lease, &prompt[prefix.len()..]);
+            assert!(reserve(&mut lease, &prompt) > RAM);
+            let snapshot = lease.capture().expect("capture");
+            let _full = hold(&runner, 0);
+            assert_eq!(
+                lease
+                    .commit(prompt.clone(), Some(Arc::new(snapshot)), prompt.clone())
+                    .expect("commit"),
+                0
+            );
+            assert_eq!(lease.metrics().disk_queued_bytes, 0);
+        });
+        assert!(log.contains("event=persistence_refused reason=allocation"), "{log}");
+    }
     // The bytes the capture's metadata asks for, from a cache that has no
     // RAM checkpoint to reclaim.
     let requested = {
@@ -3715,7 +3902,7 @@ fn ram_cache_off_commits_no_backing_and_keeps_live_frontiers() {
         for turn in 0..2 {
             let mut lease = acquire(&cache, &conversation, true);
             if !enabled {
-                assert!(lease.planned_captures(conversation.len()).is_empty());
+                assert!(lease.planned_captures(conversation.len(), &[]).is_empty());
                 // Off is a policy, independent of a payload estimate.
                 for purpose in [
                     SnapshotPurpose::Continuation,

@@ -251,6 +251,7 @@ pub(super) fn dispatch_request(
         is_cancelled: Some(Arc::new(move || gufo_http_server::cancel_is_cancelled(&cancel))),
         request_id: format!("r{}", shared.next_request.fetch_add(1, Ordering::Relaxed) + 1),
         client_id: if view.client_addr.is_empty() { "anonymous".into() } else { view.client_addr },
+        image_budget_bytes: request_image_budget_bytes(shared.options.max_request_body_bytes),
     };
     // Successful health, metrics and video status polling stay quiet at the
     // default level; debug shows them, to tell whether anything arrives.

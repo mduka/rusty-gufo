@@ -85,6 +85,10 @@ pub struct GenerationMarkup {
     pub dialect: Option<Dialect>,
     /// The host parses calls opened by the Qwen marker.
     pub qwen_calls: bool,
+    /// The model writes Qwen values without framing newlines, so every byte
+    /// of a value is data (`scan_qwen_tool_call`'s `verbatim_values`, Gufo
+    /// #2023).
+    pub qwen_verbatim_values: bool,
     /// A native grammar frames arguments before a value completes, so
     /// partial calls stream.
     pub native: bool,
@@ -100,6 +104,7 @@ impl Default for GenerationMarkup {
             closers: &[],
             dialect: None,
             qwen_calls: false,
+            qwen_verbatim_values: false,
             native: false,
             reasoning_separator: "\r\n",
         }
@@ -133,6 +138,7 @@ pub fn select_generation_markup(format: Option<ToolFormat>) -> GenerationMarkup 
             closers: &QWEN_CLOSERS,
             dialect: None,
             qwen_calls: true,
+            qwen_verbatim_values: false,
             native: true,
             // Qwen's llama.cpp PEG uses `reasoning << content`: `<<`
             // consumes space().
@@ -259,6 +265,7 @@ impl GenerationSetup<'_> {
     fn host(&self) -> ParseHost {
         ParseHost {
             dialect: self.markup.dialect,
+            qwen_verbatim_values: self.markup.qwen_verbatim_values,
             schemas: self.chat.tools.iter().map(|tool| tool.parameters_json.clone()).collect(),
             grammars: vec![None; self.chat.tools.len()],
         }
@@ -269,6 +276,7 @@ impl GenerationSetup<'_> {
 /// dialect's scanner and the tool grammars, each compiled once.
 struct ParseHost {
     dialect: Option<Dialect>,
+    qwen_verbatim_values: bool,
     schemas: Vec<String>,
     /// Each tool's non-strict grammar once compiled; `Some(None)` when its
     /// schema does not compile.
@@ -287,7 +295,7 @@ impl ParseHost {
 
 impl Host for ParseHost {
     fn qwen_scan(&mut self, text: &[u8]) -> std::result::Result<QwenScan, generation::Error> {
-        Ok(qwen::scan_qwen_tool_call(text))
+        Ok(qwen::scan_qwen_tool_call(text, self.qwen_verbatim_values))
     }
 
     fn dialect_scan(

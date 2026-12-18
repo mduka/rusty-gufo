@@ -67,6 +67,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             restore_beside_rounds: policy.restore_beside_rounds,
             last_decode_unit: (Duration::ZERO, 0),
             retained: RefCell::new(Vec::new()),
+            slot_metrics: metrics::metrics().slots(pool.capacity()),
         };
         let failure = shared.clone();
         let worker = std::thread::Builder::new()
@@ -159,6 +160,8 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                         let limit = request.token_limit.load(Ordering::Relaxed);
                         limit - generated.min(limit)
                     },
+                    prefill_ms: f64::from_bits(request.live_prefill_ms.load(Ordering::Relaxed)),
+                    decode_ms: f64::from_bits(request.live_decode_ms.load(Ordering::Relaxed)),
                 }
             })
             .collect()
@@ -289,6 +292,8 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             live_cached_prompt_tokens: AtomicUsize::new(0),
             live_prefill_tokens: AtomicUsize::new(0),
             live_generated_tokens: AtomicUsize::new(0),
+            live_prefill_ms: AtomicU64::new(0),
+            live_decode_ms: AtomicU64::new(0),
         });
         let capacity = self.pool.capacity();
         let result = GenerationResult {
@@ -316,6 +321,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             cache_persist: metadata.cache_persist,
             cache_capture: metadata.cache_capture,
             cache_prefix_tokens: metadata.cache_prefix_tokens,
+            shared_prefix_tokens: metadata.shared_prefix_tokens,
             align_frontier,
             stop_at_eos: metadata.stop_at_eos,
             requested_max_tokens: max_tokens,
@@ -354,6 +360,7 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             counted_processing: false,
             session: None,
             sessions: self.shared.sessions.clone(),
+            slot_metrics: None,
             prefill_start: None,
         });
         let prompt_tokens = work.prompt.len();

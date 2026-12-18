@@ -43,6 +43,7 @@ pub trait PromptFormat<C: PromptContext>: Send + Sync {
             tokens,
             context: None,
             cache_prefix_tokens: 0,
+            shared_prefix_tokens: 0,
         }))
     }
 

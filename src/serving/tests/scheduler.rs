@@ -3966,6 +3966,35 @@ fn shared_state_randomized_property() {
     );
 }
 
+/// Two nine-page claims fit in 28 pages, but only one can grow to 16. A
+/// one-page arrival fits the spare memory while the other decoder is
+/// paused; it still waits for a free session
+/// (`TestPausedDecoderRetainsSession`, Gufo #1974).
+#[test]
+fn paused_decoder_retains_session() {
+    let _serial = shared_state_serial();
+    let control = FakeControl::with_gate(
+        Config { max_context: 28 * 1024, shared_full_sessions: Some(1), ..Config::default() },
+        |g| g.block_prefill_label = Some(40),
+    );
+    let scheduler = scheduler(&control, 2);
+    let mut first = submit(&scheduler, &labeled_prompt(40, 1000), 15000);
+    control.wait_for_prefill(40);
+    let mut second = submit(&scheduler, &labeled_prompt(41, 1000), 15000);
+    let mut small = submit(&scheduler, &labeled_prompt(42, 8), 8);
+    control.release_prefill();
+
+    assert_eq!(wait(&mut small).tokens.len(), 8, "the queued request runs once a session is free");
+    for request in [&mut first, &mut second] {
+        assert_eq!(wait(request).tokens.len(), 15000, "both decoders finish despite pressure");
+    }
+    let after = scheduler.shared_state_snapshot().expect("shared state");
+    assert!(
+        after.pauses > 0 && after.preemptions == 0,
+        "the paused decoder resumes without preemption"
+    );
+}
+
 /// Two requests that each decode to the end of the context need more than
 /// the shared state: one pauses until the other cannot grow either, then
 /// the most recently admitted is stopped with memory_pressure and the older
@@ -4035,6 +4064,73 @@ fn shared_state_pauses_then_preempts() {
     );
     control.accounts.lock().expect("accounts").clear();
     assert_eq!(gufo_mem::StateLedger::process().charged_bytes(), 0);
+}
+
+/// Two sessions with fixed state share one full context's demand-mapped
+/// state when the capacity holds both fixed reservations and one full
+/// context, and are refused below that without leaving a cap behind (Gufo
+/// #2057, #2114, `TestSharedStateTwoSessionsWithFixedState`).
+#[test]
+fn shared_state_two_sessions_with_fixed_state() {
+    let _serial = shared_state_serial();
+    const PAGE: usize = gufo_mem::PAGE_BYTES;
+    let config = |capacity_pages: usize| Config {
+        // 16 pages demand-mapped, 18 per session.
+        max_context: 16384,
+        shared_fixed_bytes: 2 * PAGE,
+        shared_full_sessions: Some(1),
+        shared_capacity_bytes: Some(capacity_pages * PAGE),
+        ..Config::default()
+    };
+    {
+        // 19 pages leave 15 after 2 * 2 fixed: a page short of a full
+        // context.
+        let control = FakeControl::new(config(19));
+        let runner = Arc::new(FakeRunner::new(control.clone()));
+        assert!(
+            TextRunnerPool::new(runner, 2, None).is_err(),
+            "two sessions short of their fixed state and one full context are refused"
+        );
+        let ledger = gufo_mem::StateLedger::process();
+        assert!(
+            ledger.promise_cap() == 0 && ledger.charged_bytes() == 0,
+            "a refused load leaves the process state ledger untouched"
+        );
+    }
+    // 30 pages sit between 18 + 2 = 20 and 2 * 18 = 36: the sessions share
+    // one 16-page context rather than all 26 free pages.
+    let control = FakeControl::with_gate(config(30), |g| g.block_prefill_label = Some(1));
+    let scheduler = scheduler(&control, 2);
+    let shared = scheduler.shared_state_snapshot().expect("shared state");
+    assert!(
+        shared.shared_bytes == 16 * PAGE && shared.max_prompt_tokens == 16383,
+        "two sessions with fixed state share one full context"
+    );
+    let mut hold = submit(&scheduler, &[1, 2], 1);
+    control.wait_for_prefill(1);
+    // Two 10-page prompts do not fit the 16-page shared state at once.
+    let mut first = submit(&scheduler, &labeled_prompt(50, 10000), 1);
+    let mut second = submit(&scheduler, &labeled_prompt(51, 10000), 1);
+    control.release_prefill();
+    for request in [&mut hold, &mut first, &mut second] {
+        let result = wait(request);
+        assert!(!result.cancelled && result.tokens.len() == 1, "every request completes");
+    }
+    let events = control.events();
+    assert!(
+        event_index(&events, EventKind::Prefill, 51, 0)
+            > event_index(&events, EventKind::Advance, 50, 0),
+        "the second over-half-cap prompt waits until the first finishes"
+    );
+    let after = scheduler.shared_state_snapshot().expect("shared state");
+    assert!(after.waits >= 1 && after.preemptions == 0, "contention waits without preemption");
+    drop(scheduler);
+    control.accounts.lock().expect("accounts").clear();
+    let ledger = gufo_mem::StateLedger::process();
+    assert!(
+        ledger.charged_bytes() == 0 && ledger.promise_cap() == 0,
+        "the test leaves the process state ledger clean"
+    );
 }
 
 /// Text a runner holds back until a later token shows what it is (Inkling's

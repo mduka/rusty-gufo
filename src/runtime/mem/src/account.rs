@@ -104,10 +104,13 @@ pub struct SessionFit {
     /// Sessions that fit at full context; zero when none does.
     pub full_sessions: usize,
     /// With [`FitKind::Shared`]: what the demand-mapped state of all
-    /// sessions may take together. The fixed state of all sessions plus this
-    /// equals the memory `full_sessions` sessions at full context take, so
-    /// every other budget (the RAM cache, snapshots, scratch) sees what it
-    /// would with only them.
+    /// sessions may take together. Normally the memory `full_sessions`
+    /// sessions at full context take less the fixed state of all sessions,
+    /// so every other budget (the RAM cache, snapshots, scratch) sees what
+    /// it would with only them; when that falls short of one full context's
+    /// demand-mapped state (such as `full_sessions == 1` with nonzero fixed
+    /// state), it floors at `demand_bytes` provided `capacity` holds that
+    /// plus all fixed state (Gufo #2114).
     pub cap_bytes: usize,
 }
 
@@ -133,13 +136,14 @@ pub fn fit_sessions(
         return fit;
     }
     // Both products are at most `capacity`: the checks above bound them.
-    let held = fit.full_sessions * session_bytes;
     let fixed_all = sessions * fixed;
-    if held < fixed_all || held - fixed_all < demand_bytes {
+    if capacity - fixed_all < demand_bytes {
         return fit;
     }
+    let held = fit.full_sessions * session_bytes;
+    let from_held = held.saturating_sub(fixed_all);
     fit.kind = FitKind::Shared;
-    fit.cap_bytes = held - fixed_all;
+    fit.cap_bytes = from_held.max(demand_bytes);
     fit
 }
 

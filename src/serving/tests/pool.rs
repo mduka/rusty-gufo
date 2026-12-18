@@ -18,7 +18,9 @@ use gufo_core::text::{
 };
 use gufo_serve::component_text_cache::component_cache_json;
 use gufo_serve::logging::{self, LogLevel};
-use gufo_serve::pool::{AcquireOptions, TextRunnerPool, parse_ram_cache_option};
+use gufo_serve::pool::{
+    AcquireOptions, TextRunnerPool, TextRunnerRamCacheOptions, parse_ram_cache_option,
+};
 use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 
 use fake_cache::{
@@ -409,6 +411,69 @@ fn bounded_prefill_decode_and_prefix_reuse() {
         vec![90, 91],
         "runner receives one decode advance per emitted token"
     );
+}
+
+/// A long leading system message gets a branch point at its end, so the
+/// next conversation repeating it resumes there. A read-only request and a
+/// disabled cache plan none, so their first prefill pass is not split
+/// (`TestSharedPrefixCheckpoint`, Gufo #1672).
+#[test]
+fn shared_prefix_checkpoint() {
+    let prefill = |pool: &TextRunnerPool<FakeRunner>, prompt: Vec<Token>, capture: bool| {
+        let options =
+            AcquireOptions { capture, shared_prefix_tokens: 1100, ..AcquireOptions::default() };
+        let mut request = pool.acquire_with(prompt, options).expect("acquire");
+        while !request.prefill(4096).expect("prefill").decode_ready {}
+        request.commit().expect("commit");
+    };
+    let prompt: Vec<Token> = vec![7; 1200];
+    {
+        let stats = stats();
+        let pool = pool(FakeRunner::long(&stats), 1);
+        prefill(&pool, prompt.clone(), true);
+        assert_eq!(
+            lock(&stats).prefill_spans,
+            [1100, 100],
+            "the first prefill pass ends at the shared prefix"
+        );
+        let mut repeated = prompt.clone();
+        repeated.truncate(1100);
+        // The same instructions, a new message.
+        repeated.resize(1250, 9);
+        let mut next = pool.acquire(repeated).expect("acquire");
+        assert_eq!(
+            next.cached_prompt_tokens(),
+            1100,
+            "a new conversation resumes at the shared prefix's end"
+        );
+        next.invalidate();
+    }
+    {
+        let stats = stats();
+        let pool = pool(FakeRunner::long(&stats), 1);
+        prefill(&pool, prompt.clone(), false);
+        assert_eq!(
+            lock(&stats).prefill_spans,
+            [1200],
+            "a read-only request does not split its pass for a branch point"
+        );
+    }
+    {
+        let stats = stats();
+        let pool = TextRunnerPool::with_ram_cache(
+            Arc::new(FakeRunner::long(&stats)),
+            1,
+            None,
+            TextRunnerRamCacheOptions { enabled: false, ..TextRunnerRamCacheOptions::default() },
+        )
+        .expect("pool");
+        prefill(&pool, prompt, true);
+        assert_eq!(
+            lock(&stats).prefill_spans,
+            [1200],
+            "a disabled cache does not split the pass for a branch point"
+        );
+    }
 }
 
 #[test]

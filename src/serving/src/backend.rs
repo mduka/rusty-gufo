@@ -206,8 +206,8 @@ impl Default for GenerationResult {
 }
 
 /// One execution session for llama-server `/slots`. Idle sessions report
-/// zero counts rather than the previous request's.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// zero counts and times rather than the previous request's.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionState {
     pub processing: bool,
     pub speculative: bool,
@@ -218,6 +218,10 @@ pub struct SessionState {
     pub processed_prompt_tokens: usize,
     pub generated_tokens: usize,
     pub remaining_tokens: usize,
+    /// Timed prefill and decode work of the current request so far, as
+    /// counted by the session's `/metrics` series.
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
 }
 
 /// Sessions sharing their demand-mapped state (Gufo #715), when they do
@@ -298,6 +302,14 @@ pub trait GenerationRequest: Send {
     /// whose output is parsed for every dialect.
     fn tool_format(&self) -> Option<ToolFormat> {
         None
+    }
+
+    /// The model writes Qwen tool values without framing newlines (its
+    /// runner's tool grammar syntax spells `<parameter=K>V</parameter>`), so
+    /// the response parsers keep every byte of a value
+    /// (`QwenVerbatimValues`, Gufo #2023).
+    fn qwen_verbatim_values(&self) -> bool {
+        false
     }
 
     /// The delimiters of the model's reasoning block, which the response

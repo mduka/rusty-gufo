@@ -6,7 +6,7 @@
 
 use gufo_core::bpe::TokenId;
 use gufo_core::gguf::Gguf;
-use gufo_core::qwen_tokenizer::QwenTokenizer;
+use gufo_core::qwen_tokenizer::{QwenTokenizer, control_tokens};
 use gufo_core::text::{
     ChatMessage, ChatRequest, ChatRole, ChatTool, Error, ReasoningEffort, ReasoningOptions,
     ToolCall, ToolChoice,
@@ -1229,6 +1229,9 @@ pub struct PreparedPrompt {
     /// unchanged ([`Rendered::stable_prefix_bytes`]); zero uses the complete
     /// prompt.
     pub cache_prefix_tokens: usize,
+    /// The end of the leading system turns new conversations repeat
+    /// ([`leading_system_tokens`]), or zero.
+    pub shared_prefix_tokens: usize,
 }
 
 /// `PrepareQwenPrompt` (`src/cli/serve/inference_backend.cpp`) for a model
@@ -1249,7 +1252,42 @@ pub fn prepare_prompt(
         return Err(crate::vision::context_exceeded(tokens.len(), max_context));
     }
     let cache_prefix_tokens = stable_prefix_tokens(tokenizer, &rendered, &tokens)?;
-    Ok(PreparedPrompt { tokens, cache_prefix_tokens })
+    let shared_prefix_tokens = leading_system_tokens(tokenizer, &tokens);
+    Ok(PreparedPrompt { tokens, cache_prefix_tokens, shared_prefix_tokens })
+}
+
+/// The end of the leading `<|im_start|>system\n...<|im_end|>\n` turns, which
+/// new conversations repeat (`LeadingSystemTokens`, Gufo #1672): Qwen4 opens
+/// with its own reasoning-effort turn before the client's system message,
+/// and tools render into a system turn. Client text never encodes to the
+/// framing tokens.
+pub(crate) fn leading_system_tokens(tokenizer: &QwenTokenizer, tokens: &[TokenId]) -> usize {
+    let start = tokenizer.special(control_tokens::IM_START);
+    let end = tokenizer.special(control_tokens::IM_END);
+    let role = tokenizer.encode("system");
+    let newline = tokenizer.encode("\n");
+    let (Some(start), Some(end)) = (start, end) else {
+        return 0;
+    };
+    if role.is_empty() {
+        return 0;
+    }
+    let mut done = 0;
+    let mut at = 0;
+    while tokens.len() > at + role.len() + 1
+        && tokens[at] == start
+        && tokens[at + 1..at + 1 + role.len()] == role[..]
+    {
+        let Some(found) = tokens[at..].iter().position(|&token| token == end) else {
+            break;
+        };
+        at += found + 1;
+        if tokens[at..].starts_with(&newline) {
+            at += newline.len();
+        }
+        done = at;
+    }
+    done
 }
 
 /// The tokens of `rendered.stable_prefix_bytes`. Agent clients may drop an

@@ -776,6 +776,12 @@ fn open_response_objects() {
 #[test]
 fn primitive_constraints() {
     let _serial = serial();
+    // The opening quote and 62 ASCII bytes put the first byte of this UTF-8
+    // character at the end of a 64-byte literal chunk (Gufo #1976).
+    let prefix = format!("{}🦉", "a".repeat(62));
+    let literal = property(&format!(r#"{{"type":"string","const":"{prefix}x"}}"#));
+    assert!(accepts(&literal, format!(r#"{{"x":"{prefix}x"}}"#)));
+    assert!(!accepts(&literal, format!(r#"{{"x":"{prefix}y"}}"#)));
     let pattern = property(r#"{"type":"string","pattern":"^@[a-zA-Z0-9_]+$","maxLength":6}"#);
     let positive = property(r#"{"type":"number","exclusiveMinimum":0}"#);
     // The 16th decimal is the last one: it must complete the number.

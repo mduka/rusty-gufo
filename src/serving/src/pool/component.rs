@@ -206,6 +206,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         sampling: &SamplingConfig,
         context: Option<Arc<R::PromptContext>>,
         cache_prefix_tokens: usize,
+        shared_prefix_tokens: usize,
         overlap_snapshots: bool,
         cancelled: Option<CancellationCheck>,
     ) -> Result<Self> {
@@ -354,17 +355,43 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                 .prepare_prefix_reuse(lease.state_mut()?, &request.prompt[..prefill_offset])?;
         }
         request.ngram_baseline = request.runner.ngram_rows(lease.state()?);
-        let mut checkpoints = lease.planned_captures(cache_prefix_tokens);
+        // New conversations repeat a long system message and diverge right
+        // after it, before a second one could teach the cache that boundary:
+        // offer its end as a branch point. The plan drops short ones, which
+        // cost less to prefill again than to keep.
+        let mut branch_points = Vec::new();
+        if shared_prefix_tokens < request.snapshot_tokens.len() {
+            let mut end = request.legal_stop(shared_prefix_tokens, false)?;
+            if request.alignment > 1 {
+                end = request.aligned(end)?;
+            }
+            if end > prefill_offset {
+                branch_points.push(end);
+            }
+        }
+        let mut checkpoints = Vec::new();
+        for capture in lease.planned_captures(cache_prefix_tokens, &branch_points) {
+            checkpoints.push(capture.boundary);
+            if capture.branch {
+                request.shared_checkpoints.push(capture.boundary);
+            }
+        }
         // A runner without prefix reuse keeps no captures: planned
         // checkpoints would only split prefill passes (and run the tail as
         // decode steps).
         if !request.capabilities.prefix_reuse {
             checkpoints.clear();
+            request.shared_checkpoints.clear();
         }
         if request.alignment > 1 || request.context.is_some() {
             for position in &mut checkpoints {
                 *position = request.aligned(*position)?;
             }
+            request.shared_checkpoints = request
+                .shared_checkpoints
+                .iter()
+                .map(|&position| request.aligned(position))
+                .collect::<Result<_>>()?;
             checkpoints.retain(|&position| position > prefill_offset);
             checkpoints.sort_unstable();
             checkpoints.dedup();

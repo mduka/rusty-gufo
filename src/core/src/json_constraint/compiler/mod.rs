@@ -297,12 +297,16 @@ impl<'a> Compiler<'a> {
     /// nested objects may explicitly allow extra properties.
     pub(super) fn new(schema: &'a Value, strict: bool, tool: bool) -> Result<Self, SchemaError> {
         let mut grammar = JsonConstraint::empty();
-        // Literal bytes occupy the first 256 terminal classes.
+        // Every schema starts with the same JSON rules. Leave room for the
+        // character classes that immediately follow the 256 literal bytes
+        // (Gufo #1976).
+        grammar.classes.reserve(256 + 32);
         for i in 0..=255u8 {
             let mut bits = ByteClass::default();
             bits.set(i);
             grammar.classes.push(bits);
         }
+        grammar.rules.reserve(128);
         let mut c = Self {
             schema,
             strict,

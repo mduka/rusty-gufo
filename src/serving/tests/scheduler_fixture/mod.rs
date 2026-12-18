@@ -57,6 +57,8 @@ pub struct Gate {
     pub events: Vec<Event>,
     pub advance_batches: Vec<Vec<Token>>,
     pub block_advance_label: Option<Token>,
+    /// The labelled request's advance that blocks, counted from its first.
+    pub block_advance_at: usize,
     pub block_prefill_label: Option<Token>,
     pub throw_advance_label: Option<Token>,
     /// Advancing this request panics on the scheduler thread.
@@ -133,6 +135,9 @@ pub struct Config {
     /// capacity holds this many sessions at full context beside
     /// `shared_fixed_bytes` of fixed state each.
     pub shared_full_sessions: Option<usize>,
+    /// With `shared_full_sessions`, the runner's state capacity in place of
+    /// that many sessions at full context.
+    pub shared_capacity_bytes: Option<usize>,
     pub shared_fixed_bytes: usize,
 }
 
@@ -179,6 +184,7 @@ impl Default for Config {
             restore_callback: None,
             restore_beside_decode: true,
             shared_full_sessions: None,
+            shared_capacity_bytes: None,
             shared_fixed_bytes: 0,
         }
     }
@@ -639,7 +645,7 @@ impl TextModelRunner for FakeRunner {
             let session = demand + c.shared_fixed_bytes;
             return TextRunnerResourceClaim {
                 resident_weights_bytes: Some(0),
-                state_capacity_bytes: Some(full * session),
+                state_capacity_bytes: Some(c.shared_capacity_bytes.unwrap_or(full * session)),
                 per_request_state_bytes: Some(session),
                 temporary_scratch_bytes: Some(0),
                 retained_snapshot_capacity_bytes: Some(1 << 25),
@@ -907,7 +913,7 @@ impl TextModelRunner for FakeRunner {
         {
             let mut gate = self.control.gate();
             if gate.block_advance_label == Some(label)
-                && state.fields.frontier.decode_count == 0
+                && state.fields.frontier.decode_count == gate.block_advance_at
                 && !gate.advance_gate_entered
             {
                 gate.advance_gate_entered = true;

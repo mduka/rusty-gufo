@@ -765,7 +765,12 @@ impl PromptFormat<NoPromptContext> for DeepSeekPrompt {
             Some(continued) => tokens.iter().zip(&continued).take_while(|(a, b)| a == b).count(),
             None => 0,
         };
-        Ok(Some(TextPreparedPrompt { tokens, context: None, cache_prefix_tokens }))
+        Ok(Some(TextPreparedPrompt {
+            tokens,
+            context: None,
+            cache_prefix_tokens,
+            shared_prefix_tokens: 0,
+        }))
     }
 
     fn tool_format(&self) -> ToolFormat {

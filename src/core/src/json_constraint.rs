@@ -9,6 +9,7 @@
 
 mod compiler;
 mod forced;
+mod grammar_cache;
 mod lexeme;
 mod regex;
 mod unicode_set;
@@ -22,6 +23,7 @@ use crate::json::Value;
 use crate::text::{Error, Result};
 
 use compiler::{Compiler, SharedRegexCache};
+use grammar_cache::GrammarCache;
 use lexeme::{JsonSchemaLexeme, LexemeState, ReasoningEnd, dump};
 
 pub use forced::WhitespaceStyle;
@@ -593,25 +595,20 @@ impl JsonConstraint {
         // their requirements and types stay, without relaxing strict output
         // schemas.
         type Key = (String, bool);
-        static CACHE: Mutex<BTreeMap<Key, Option<Arc<JsonConstraint>>>> =
-            Mutex::new(BTreeMap::new());
+        static CACHE: GrammarCache<Key, Option<Arc<JsonConstraint>>> = GrammarCache::new();
         let key: Key = (dump(schema)?, strict);
         if key.0.len() > MAX_SCHEMA_BYTES {
             return Err(SchemaError::invalid("maximum schema size is 2 MiB"));
         }
-        if let Some(found) = lock(&CACHE).get(&key) {
-            return Ok(found.clone());
+        if let Some(found) = CACHE.lookup(&key) {
+            return Ok(found);
         }
         let validation = validate_tool_schema(schema, strict, None)?;
         let mut grammar = validation.grammar;
         if validation.open_untyped || (grammar.is_none() && !strict) {
             grammar = Some(Self::object()?);
         }
-        let mut cache = lock(&CACHE);
-        if cache.len() >= CACHE_ENTRIES {
-            cache.pop_first();
-        }
-        Ok(cache.entry(key).or_insert(grammar).clone())
+        Ok(CACHE.insert(key, grammar))
     }
 
     /// The same tool argument contract in a provider-described syntax
@@ -630,7 +627,7 @@ impl JsonConstraint {
         }
         // Only the argument spelling decides this grammar.
         type Key = (String, bool, Option<TaggedArguments>, ValueSyntax);
-        static CACHE: Mutex<BTreeMap<Key, Arc<JsonConstraint>>> = Mutex::new(BTreeMap::new());
+        static CACHE: GrammarCache<Key, Arc<JsonConstraint>> = GrammarCache::new();
         let key: Key = (
             dump(schema)?,
             strict,
@@ -640,15 +637,11 @@ impl JsonConstraint {
         if key.0.len() > MAX_SCHEMA_BYTES {
             return Err(SchemaError::invalid("maximum schema size is 2 MiB"));
         }
-        if let Some(found) = lock(&CACHE).get(&key) {
-            return Ok(found.clone());
+        if let Some(found) = CACHE.lookup(&key) {
+            return Ok(found);
         }
         let grammar = Self::build_tool_parameters(schema, strict, syntax)?;
-        let mut cache = lock(&CACHE);
-        if cache.len() >= CACHE_ENTRIES {
-            cache.pop_first();
-        }
-        Ok(cache.entry(key).or_insert(grammar).clone())
+        Ok(CACHE.insert(key, grammar))
     }
 
     fn build_tool_parameters(
@@ -766,8 +759,8 @@ impl JsonConstraint {
     }
 
     /// Compiles `schema` (`Compile`); `strict` requires every property.
-    /// The last 16 schemas stay cached, so an identical schema returns the
-    /// same grammar.
+    /// Sixteen schemas stay cached, reused ones first, so an identical
+    /// schema returns the same grammar.
     pub fn compile(schema: &Value, strict: bool) -> std::result::Result<Arc<Self>, SchemaError> {
         Self::compile_cached(schema, strict, false)
     }
@@ -796,21 +789,18 @@ impl JsonConstraint {
         }
         type Key = (String, bool, bool);
         let key: Key = (serialized, strict, open);
-        // Compile outside the lock so unrelated requests proceed.
-        static CACHE: Mutex<BTreeMap<Key, Arc<JsonConstraint>>> = Mutex::new(BTreeMap::new());
-        if let Some(found) = lock(&CACHE).get(&key) {
-            return Ok(found.clone());
+        // Bounded cache; compile outside the lock so unrelated requests
+        // proceed.
+        static CACHE: GrammarCache<Key, Arc<JsonConstraint>> = GrammarCache::new();
+        if let Some(found) = CACHE.lookup(&key) {
+            return Ok(found);
         }
         let mut compiler = Compiler::new(schema, strict, false)?;
         if open {
             compiler = compiler.with_open_response_objects();
         }
         let grammar = Arc::new(compiler.compile(false, false)?);
-        let mut cache = lock(&CACHE);
-        if cache.len() >= CACHE_ENTRIES {
-            cache.pop_first();
-        }
-        Ok(cache.entry(key).or_insert(grammar).clone())
+        Ok(CACHE.insert(key, grammar))
     }
 
     /// Any single JSON object, nested at most 16 levels (`Object`).

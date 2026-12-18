@@ -706,7 +706,28 @@ fn streamed_manifest_admission_and_retry() {
                 after_failure = snapshot.ram_bytes;
                 store.check_claims_for_testing().expect("claims");
             }
+            // A failure after the manifest rename can leave the whole budget
+            // in orphans; if the next job's sweep fails, that job consumes
+            // none of its inputs (Gufo #1973). The manifest directory's
+            // barrier fails right after the rename.
+            {
+                let faults = faults.clone();
+                store.set_crash_hook(Box::new(move |step| {
+                    if step == DiskPublicationStep::ManifestRenamed {
+                        faults.fail_sync.store(0, Ordering::SeqCst);
+                    }
+                }));
+            }
+            assert!(publish(&store, &mut staging).is_err());
+            store.set_crash_hook(Box::new(|_| {}));
+            assert!(store.entries().is_empty() && managed(&path) == total);
+            reads.store(0, Ordering::SeqCst);
+            faults.fail_sync.store(0, Ordering::SeqCst);
+            assert!(publish(&store, &mut staging).is_err());
+            faults.fail_sync.store(-1, Ordering::SeqCst);
+            assert!(reads.load(Ordering::SeqCst) == 0 && store.entries().is_empty());
             publish(&store, &mut staging).expect("publish");
+            assert!(reads.load(Ordering::SeqCst) > 0);
             assert_eq!(store.stats().managed_bytes, total);
             assert_eq!(managed(&path), total);
             let entries = store.entries();

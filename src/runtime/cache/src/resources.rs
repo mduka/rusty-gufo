@@ -97,6 +97,13 @@ impl<A: Adapter + ?Sized> CaptureBuffer<A> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BackingMetrics {
     pub committed_bytes: usize,
+    /// The part of the committed backing given back to the host under
+    /// memory pressure and not committed again yet; it holds no payload
+    /// (`surrendered_backing_bytes`, Gufo #1995).
+    pub surrendered_bytes: usize,
+    /// The payload capacity the backing can grow to, below the budget by
+    /// the share kept for index and metadata (`backing_capacity_bytes`).
+    pub capacity_bytes: usize,
     pub pinned_bytes: usize,
     pub segments: usize,
     pub segment_commits: usize,
@@ -847,9 +854,12 @@ pub fn component_cache_resources<A: Adapter + ?Sized>(
 
     let backing_metrics = {
         let current = current.clone();
+        let payload_capacity = payload_capacity.clone();
         Arc::new(move || {
             current().map_or_else(BackingMetrics::default, |pool| BackingMetrics {
                 committed_bytes: pool.committed_bytes(),
+                surrendered_bytes: pool.surrendered_bytes(),
+                capacity_bytes: payload_capacity.load(Ordering::Relaxed),
                 pinned_bytes: pool.pinned_bytes(),
                 segments: pool.page_commit_allocations(),
                 segment_commits: pool.segment_commits(),

@@ -43,6 +43,7 @@ fn an_image_after_text_decodes_as_on_a_fresh_session() {
     let red = Arc::new(Prompt {
         tokens: vec![IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, IMAGE_TOKEN, 42],
         stable_prefix_tokens: 5,
+        shared_prefix_tokens: 0,
         rope: RopeLayout { images: vec![grid] },
         images: vec![Arc::new(PreparedImage {
             pixels: Image::new(64, 64, pixels).unwrap().into(),

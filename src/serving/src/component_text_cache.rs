@@ -18,6 +18,7 @@ use gufo_cache::checkpoint::{CheckpointRequest, PayloadRequest};
 use gufo_cache::disk::{
     CompatibilityDigest, DiskCatalog, DiskCatalogTokens, DiskComponent, DiskDescription,
     DiskEviction, DiskFileId, DiskManifest, DiskPayload, DiskReadPin, DiskStore, DiskTokenStorage,
+    DiskWallClock,
 };
 use gufo_cache::prefix_index::{
     IndexEntryId, LiveFrontier, PrefixCandidate, PrefixIndex, PrefixLookup, PrefixQuery,
@@ -613,6 +614,23 @@ fn log_disk_eviction(eviction: Option<&DiskEviction>, reason: &str) -> bool {
     true
 }
 
+/// The terms behind a claimed host ceiling (the last ceiling sample), with
+/// the sample's own ceiling when the claim differs: a runner clamped or
+/// raised it, or a later call sampled again (`CeilingTermsText`, Gufo
+/// #2066).
+fn ceiling_terms_text(claimed: Option<usize>) -> String {
+    let (Some(claimed), Some(sample)) = (claimed, gufo_core::text::last_snapshot_ceiling_sample())
+    else {
+        return String::new();
+    };
+    let mut text = format!(" {}", sample.describe_ceiling_terms());
+    let own = sample.snapshot_ceiling_bytes();
+    if own != claimed as u64 {
+        text += &format!(" sample_ceiling_bytes={own}");
+    }
+    text
+}
+
 /// What a [`DiskMetadataTesting`] calls with a new cache's disk store.
 pub type RecoveredDiskHook = Box<dyn Fn(&Arc<DiskStore>)>;
 
@@ -648,6 +666,58 @@ impl Drop for DiskMetadataTesting {
         let previous = self.previous.take();
         let _ = DISK_METADATA_TESTING.try_with(|testing| testing.replace(previous));
     }
+}
+
+thread_local! {
+    /// The clock a live [`DiskClockTesting`] installs on its thread.
+    static DISK_CLOCK_TESTING: RefCell<Option<DiskWallClock>> = const { RefCell::new(None) };
+}
+
+/// Tests only (Gufo #2061). While one is alive, caches constructed on its
+/// thread stamp and age disk checkpoints with `clock` in place of the
+/// system clock. The cache keeps a copy; what it captures must outlive the
+/// cache.
+pub struct DiskClockTesting {
+    previous: Option<DiskWallClock>,
+    /// Restored on the thread that installed it.
+    _thread: std::marker::PhantomData<Rc<()>>,
+}
+
+impl DiskClockTesting {
+    pub fn new(clock: DiskWallClock) -> Self {
+        let previous = DISK_CLOCK_TESTING.with(|testing| testing.replace(Some(clock)));
+        Self { previous, _thread: std::marker::PhantomData }
+    }
+}
+
+impl Drop for DiskClockTesting {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        let _ = DISK_CLOCK_TESTING.try_with(|testing| testing.replace(previous));
+    }
+}
+
+/// Retires the disk checkpoints whose last store or restore is older than
+/// `max_age`, logging each and the pass (`RetireAgedDisk`, Gufo #2061).
+fn retire_aged_disk(
+    catalog: &mut DiskCatalog,
+    index: &mut PrefixIndex,
+    max_age: Duration,
+) -> Result<usize> {
+    let retired = catalog.retire_unused_for(max_age, index, &mut |eviction| {
+        log_disk_eviction(Some(eviction), "max_age");
+        Ok(())
+    })?;
+    if retired != 0 {
+        logging::info(
+            "cache",
+            &format!(
+                "{SCHEMA} event=disk_evicted reason=max_age entries={retired} max_age_s={}",
+                max_age.as_secs()
+            ),
+        );
+    }
+    Ok(retired)
 }
 
 thread_local! {
@@ -1199,6 +1269,9 @@ struct Shared<R: TextModelRunner> {
     digest: CompatibilityDigest,
     nonce: [u8; 16],
     disk_step: usize,
+    /// `--cache-disk-max-age`; `None` keeps disk checkpoints until their
+    /// space is needed.
+    disk_max_age: Option<Duration>,
     /// The cache's own RAM budget; the ledger limit adds what slots pinned.
     /// Zero when the RAM cache is off.
     budget: usize,
@@ -1843,9 +1916,14 @@ impl<R: TextModelRunner> Shared<R> {
 
     /// The deepest published or pending boundary below `tokens` lies within
     /// the minimum disk step (`WithinDiskStep`).
-    fn within_disk_step(&self, tokens: &[Token], input: &gufo_cache::Identity) -> bool {
+    /// The prefix lookup reserves metadata, which can fail under pressure.
+    fn within_disk_step(
+        &self,
+        tokens: &[Token],
+        input: &gufo_cache::Identity,
+    ) -> CacheResult<bool> {
         let state = lock(&self.state);
-        let found = state.index().lookup(&self.query(tokens, input.clone())).unwrap_or_default();
+        let found = state.index().lookup(&self.query(tokens, input.clone()))?;
         let mut prior = 0;
         for candidate in &found.candidates {
             if published(candidate) && spaced_checkpoint(candidate) {
@@ -1869,7 +1947,7 @@ impl<R: TextModelRunner> Shared<R> {
                 prior = prior.max(capture.manifest.tokens.len());
             }
         }
-        prior != 0 && tokens.len() - prior < self.disk_step
+        Ok(prior != 0 && tokens.len() - prior < self.disk_step)
     }
 
     /// Queues a resident checkpoint for disk (`Persist`); the bytes queued.
@@ -1921,7 +1999,8 @@ impl<R: TextModelRunner> Shared<R> {
                 }
             }
             if prior != 0 && checkpoint.boundary() as usize - prior < self.disk_step {
-                logging::info(
+                // As the disk step intends: debug level (Gufo #2120).
+                logging::debug(
                     "cache",
                     &format!(
                         "{SCHEMA} event=persistence_refused reason=min_step tokens={} \
@@ -2108,24 +2187,29 @@ impl<R: TextModelRunner> Shared<R> {
             );
             Ok(0)
         };
-        // A refused capture lets go of its sources at once: rows it observes
-        // in place would otherwise read as a pending write.
-        if self.within_disk_step(&capture.manifest.tokens, &capture.manifest.input)
-            && spacing_source(capture.manifest.purpose)
-        {
-            drop(sources);
-            return skipped("disk_step");
-        }
-        // The job's metadata is optional too: a full ledger refuses the
-        // write, not the request that captured it.
-        let job = match PersistenceJob::with_dependencies(
-            &self.ledger,
-            self.file(1, capture.manifest.checkpoint.0),
-            &capture.manifest,
-            sources,
-            capture.dependencies.clone(),
-        ) {
-            Ok(job) => job,
+        // Both the prefix lookup and the job reserve metadata, which is
+        // optional: a full ledger refuses the write, not the request that
+        // captured it, and lets go of the observed rows and ancestor pins
+        // at once (Gufo #1973). A refused capture lets go of its sources at
+        // once too: rows it observes in place would otherwise read as a
+        // pending write.
+        let job = match self
+            .within_disk_step(&capture.manifest.tokens, &capture.manifest.input)
+            .and_then(|within| {
+                if within && spacing_source(capture.manifest.purpose) {
+                    return Ok(None);
+                }
+                PersistenceJob::with_dependencies(
+                    &self.ledger,
+                    self.file(1, capture.manifest.checkpoint.0),
+                    &capture.manifest,
+                    sources,
+                    capture.dependencies.clone(),
+                )
+                .map(Some)
+            }) {
+            Ok(Some(job)) => job,
+            Ok(None) => return skipped("disk_step"),
             Err(error) if error.is_alloc() => {
                 let_go();
                 logging::info(
@@ -2663,11 +2747,12 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 "cache",
                 &format!(
                     "{SCHEMA} event=ram_admission requested_bytes={requested} \
-                     host_ceiling_bytes={host_ceiling} \
+                     host_ceiling_bytes={host_ceiling}{} \
                      owned_manifest_bytes={owned_manifest_bytes} slot_pinned_bytes={pinned} \
                      staging_capacity_bytes={staging} ledger_ram_bytes={charged} \
                      borrowable_bytes={borrowable} \
                      proposed_grant_bytes={granted} additional_bytes={}",
+                    ceiling_terms_text(claim.retained_snapshot_ceiling_bytes),
                     granted.saturating_sub(owned_manifest_bytes).saturating_add(staging)
                 ),
             );
@@ -2743,6 +2828,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let mut disk_reclamation = None;
         let mut disk_capacity = 0;
         let mut disk_step = 0;
+        let mut disk_max_age = None;
         // RAM that disk checkpoint metadata may hold
         // (`disk_metadata_allowance`); none without a disk cache.
         let mut disk_metadata_allowance = usize::MAX;
@@ -2757,26 +2843,25 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 );
                 // A reuse stays recent for one disk budget of admitted
                 // bytes.
-                let mut catalog = match recovered_tokens.as_mut() {
-                    Some(recovered) => DiskCatalog::with_recovered_tokens(
-                        &ledger,
-                        store.clone(),
-                        st.retention.index_mut(),
-                        options.capacity_bytes as u64,
-                        disk_metadata_allowance,
-                        recovered,
-                    )?,
-                    None => DiskCatalog::new(
-                        &ledger,
-                        store.clone(),
-                        st.retention.index_mut(),
-                        options.capacity_bytes as u64,
-                        disk_metadata_allowance,
-                    )?,
-                };
+                let mut catalog = DiskCatalog::open(
+                    &ledger,
+                    store.clone(),
+                    st.retention.index_mut(),
+                    options.capacity_bytes as u64,
+                    disk_metadata_allowance,
+                    recovered_tokens.as_mut(),
+                    DISK_CLOCK_TESTING.with(|testing| testing.borrow().clone()),
+                )?;
                 drop(recovered_tokens.take());
                 if let Some(recovered) = testing.as_ref().and_then(|t| t.recovered.as_ref()) {
                     recovered(store);
+                }
+                // What is too old leaves before either trim ranks what is
+                // left, and before indexing, like the metadata trim below;
+                // orphan reclamation has not started yet.
+                disk_max_age = options.max_age;
+                if let Some(max_age) = disk_max_age {
+                    retire_aged_disk(&mut catalog, st.retention.index_mut(), max_age)?;
                 }
                 // Recovered checkpoints over the allowance retire before
                 // indexing, so their index records are never charged;
@@ -3018,6 +3103,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             digest,
             nonce,
             disk_step,
+            disk_max_age,
             budget,
             ram_enabled,
             disk_backing,
@@ -4009,6 +4095,26 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// (`kHostPressureReliefBytes`).
     pub const HOST_PRESSURE_RELIEF_BYTES: usize = 2 << 30;
 
+    /// `--cache-disk-max-age`: retires disk checkpoints whose last store or
+    /// restore is older than the limit (`RetireAgedDisk`, Gufo #2061). Call
+    /// it only while no work runs (the idle scheduler); a no-op without the
+    /// limit. Returns the number retired.
+    pub fn retire_aged_disk(&self) -> Result<usize> {
+        let shared = &self.shared;
+        let Some(max_age) = shared.disk_max_age else {
+            return Ok(0);
+        };
+        if let Some(reclamation) = &shared.disk_reclamation {
+            reclamation.wait();
+        }
+        let mut guard = lock(&shared.state);
+        let st = &mut *guard;
+        let Some(catalog) = st.catalog.as_mut() else {
+            return Ok(0);
+        };
+        retire_aged_disk(catalog, st.retention.index_mut(), max_age)
+    }
+
     /// Host memory pressure from other processes (Gufo #932,
     /// `RelieveHostPressure`). When `sample` leaves `MemAvailable` short of
     /// the host reserve ([`HostMemorySample::reserve_shortfall_bytes`]),
@@ -4605,6 +4711,16 @@ impl<R: TextModelRunner> FrontierTask<R> {
         }
         captured.map(|_| ())
     }
+}
+
+/// An optional checkpoint prefill captures on the way
+/// (`Lease::PlannedCapture`). `branch` marks a point other prompts are
+/// expected to share, from [`ComponentLease::planned_captures`]'
+/// `branch_points`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PlannedCapture {
+    pub boundary: usize,
+    pub branch: bool,
 }
 
 /// One request's exclusive slot and its cache bookkeeping
@@ -5440,9 +5556,11 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let tokens = if tokens.is_empty() { &self.prompt[..boundary] } else { tokens };
         // A capture within the disk step has nowhere to go when the RAM
         // cache is off: refuse it here so callers do not log it as failed.
+        // A lookup that cannot reserve its metadata leaves the decision to
+        // persistence, which then refuses the write.
         if !shared.ram_enabled
             && purpose != SnapshotPurpose::BranchPoint
-            && shared.within_disk_step(tokens, &at(&self.input, tokens.len()))
+            && shared.within_disk_step(tokens, &at(&self.input, tokens.len())).unwrap_or(false)
         {
             return false;
         }
@@ -5537,13 +5655,19 @@ impl<R: TextModelRunner> ComponentLease<R> {
     ) -> CaptureError {
         // The backing the refused capture had and what stopped it growing: a
         // refusal far below the budget is the host's reserve, not the budget
-        // (Gufo #1903).
+        // (Gufo #1903). The committed bytes include those given back under
+        // host pressure, and the payload capacity sits below the budget by
+        // the metadata share (Gufo #1995).
         let resources = &self.shared.resources;
         let backing = resources.backing_metrics.as_ref().map_or_else(String::new, |metrics| {
             let limit = resources.backing_limit.as_ref().and_then(|limit| limit());
+            let metrics = metrics();
             format!(
-                " backing_committed_bytes={} backing_limited={}",
-                metrics().committed_bytes,
+                " backing_committed_bytes={} backing_surrendered_bytes={} \
+                 backing_capacity_bytes={} backing_limited={}",
+                metrics.committed_bytes,
+                metrics.surrendered_bytes,
+                metrics.capacity_bytes,
                 limit.unwrap_or("none")
             )
         });
@@ -5962,7 +6086,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let capture_input = at(&self.input, capture_tokens.len().min(self.prompt.len()));
         if !self.generated_frontier
             && self.purpose != SnapshotPurpose::BranchPoint
-            && shared.within_disk_step(&capture_tokens, &capture_input)
+            && shared.within_disk_step(&capture_tokens, &capture_input).unwrap_or(false)
         {
             return Ok(None);
         }
@@ -6758,8 +6882,9 @@ impl<R: TextModelRunner> ComponentLease<R> {
         report
     }
 
-    /// Optional checkpoints planned for this prompt's prefill.
-    pub fn planned_captures(&self, stable: usize) -> Vec<usize> {
+    /// Optional checkpoints planned for this prompt's prefill, with the
+    /// `branch_points` other prompts are expected to share (Gufo #1672).
+    pub fn planned_captures(&self, stable: usize, branch_points: &[usize]) -> Vec<PlannedCapture> {
         let shared = &self.shared;
         // Off with no disk cache, or a read-only lease, keeps no checkpoint.
         if !self.capture || (!shared.ram_enabled && shared.queue.is_none()) {
@@ -6772,6 +6897,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let Ok(state) = self.slot_ref() else {
             return Vec::new();
         };
+        let branches: Vec<Rows> = branch_points.iter().map(|&position| position as Rows).collect();
         let plan = plan_captures(
             adapter.as_ref(),
             state,
@@ -6784,6 +6910,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 learn: false,
                 already_retained: &[],
                 grid_limit: grid_limit(shared.budget, private_bytes),
+                branch_points: &branches,
             },
         );
         plan.unwrap_or_default()
@@ -6792,7 +6919,10 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 !capture.required
                     && !self.has_snapshot_for(&self.prompt[..capture.boundary as usize])
             })
-            .map(|capture| capture.boundary as usize)
+            .map(|capture| PlannedCapture {
+                boundary: capture.boundary as usize,
+                branch: capture.purpose == CheckpointPurpose::Learned,
+            })
             .collect()
     }
 

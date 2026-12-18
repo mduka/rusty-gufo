@@ -236,6 +236,7 @@ impl PromptFormat<QwenPrompt> for QwenPromptFormat {
             tokens: prepared.tokens,
             context: context.map(|context| Arc::new(QwenPrompt(context, self.realigns))),
             cache_prefix_tokens: prepared.cache_prefix_tokens,
+            shared_prefix_tokens: prepared.shared_prefix_tokens,
         }))
     }
 

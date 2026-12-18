@@ -175,20 +175,70 @@ fn lending() {
 
 #[test]
 fn fit() {
+    let shared = |sessions, session, demand, capacity| {
+        let fit = fit_sessions(sessions, session, demand, capacity);
+        (fit.kind, fit.full_sessions, fit.cap_bytes)
+    };
     // 4 sessions of 10 (8 demand-mapped) in 25: 2 fit at full context; the 4
-    // share 2 * 10 - 4 * 2 = 12, at least one full session's 8.
-    let fit = fit_sessions(4, 10, 8, 25);
-    assert_eq!((fit.kind, fit.full_sessions, fit.cap_bytes), (FitKind::Shared, 2, 12));
+    // share 2 * 10 - 4 * 2 = 12, at least one full session's 8, leaving the
+    // 5-byte remainder untouched.
+    assert_eq!(shared(4, 10, 8, 25), (FitKind::Shared, 2, 12));
     assert_eq!(fit_sessions(2, 10, 8, 25).kind, FitKind::Fits);
     // Nothing demand-mapped, or no session at full context: refused.
     assert_eq!(fit_sessions(4, 10, 0, 25).kind, FitKind::Refused);
     assert_eq!(fit_sessions(4, 10, 8, 9).kind, FitKind::Refused);
-    // Fixed state of 9 sessions (18) leaves 2 of 20 held: less than one full
-    // session's demand-mapped state.
+    // Fixed state of 9 sessions (18) leaves 7 of 25: less than one full
+    // session's demand-mapped state (8).
     assert_eq!(fit_sessions(9, 10, 8, 25).kind, FitKind::Refused);
     // Sessions whose fixed state alone passes the capacity: refused without
     // overflowing.
     assert_eq!(fit_sessions(usize::MAX, 10, 8, 25).kind, FitKind::Refused);
+
+    // Two sessions with nonzero fixed state and one full-context session
+    // (Gufo #2057, #2114): held - fixed_all = 10 - 4 = 6 < 8, so share one
+    // full context (8) once capacity holds both sessions' fixed state plus
+    // demand_bytes (12), without consuming the remaining headroom above 12.
+    assert_eq!(shared(2, 10, 8, 10), (FitKind::Refused, 1, 0));
+    assert_eq!(fit_sessions(2, 10, 8, 11).kind, FitKind::Refused);
+    assert_eq!(shared(2, 10, 8, 12), (FitKind::Shared, 1, 8));
+    assert_eq!(shared(2, 10, 8, 19), (FitKind::Shared, 1, 8));
+    assert_eq!(shared(2, 10, 8, 20), (FitKind::Fits, 2, 0));
+
+    // Inkling 2 Mini at 1M context (Gufo #2057): 32 GiB demand and about
+    // 2.66 GiB fixed per session in about 62.69 GiB free share one 32 GiB
+    // demand-mapped pool instead of refusing at 69.32 GiB.
+    const INKLING_DEMAND: usize = 32 << 30;
+    assert_eq!(
+        shared(2, 37_216_641_000, INKLING_DEMAND, 67_312_874_946),
+        (FitKind::Shared, 1, INKLING_DEMAND)
+    );
+
+    // 100% demand-mapped (and demand_bytes > session_bytes clamping) keeps
+    // the full_sessions * demand_bytes cap and leaves the remainder
+    // untouched.
+    assert_eq!(shared(2, 10, 10, 15), (FitKind::Shared, 1, 10));
+    assert_eq!(shared(2, 10, 12, 15), (FitKind::Shared, 1, 10));
+
+    // Single-session configurations never share.
+    assert_eq!(fit_sessions(1, 10, 8, 9).kind, FitKind::Refused);
+    assert_eq!(fit_sessions(1, 10, 8, 10).kind, FitKind::Fits);
+
+    // With full_sessions >= 2 when held - fixed_all < demand_bytes.
+    assert_eq!(shared(8, 10, 8, 25), (FitKind::Shared, 2, 8));
+    assert_eq!(shared(3, 10, 4, 24), (FitKind::Shared, 2, 4));
+
+    // When fixed_all > held (no underflow of held - fixed_all).
+    assert_eq!(shared(2, 10, 4, 17), (FitKind::Shared, 1, 4));
+    assert_eq!(shared(6, 10, 3, 49), (FitKind::Shared, 4, 3));
+
+    // Neither sessions * fixed nor fixed_all + demand_bytes may wrap near
+    // usize::MAX.
+    const THIRD: usize = usize::MAX / 3;
+    // fixed = THIRD + 1, fixed_all = 2 * THIRD + 2: capacity - fixed_all =
+    // THIRD - 2 < demand.
+    assert_eq!(fit_sessions(2, 2 * THIRD + 1, THIRD, usize::MAX).kind, FitKind::Refused);
+    const HALF: usize = usize::MAX / 2;
+    assert_eq!(shared(2, HALF + 1, HALF, usize::MAX), (FitKind::Shared, 1, HALF));
 }
 
 #[test]

@@ -207,6 +207,66 @@ impl LinuxSysfs {
         Some(info)
     }
 
+    /// Physical memory over the NUMA nodes
+    /// (`devices/system/node/node*/meminfo` MemTotal). A container's
+    /// `/proc/meminfo` may report its cgroup limit instead (LXCFS); the node
+    /// files keep the host's figure (`QueryNodeMemTotal`).
+    pub fn query_node_mem_total(&self) -> Option<u64> {
+        let nodes = self.sys_root.join("devices/system/node");
+        let mut total = 0u64;
+        let mut found = false;
+        for entry in fs::read_dir(nodes).into_iter().flatten().flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("node") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(entry.path().join("meminfo")) else {
+                continue;
+            };
+            // "Node 0 MemTotal:       131156748 kB"
+            let kib = content.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                let (_, _, key) = (fields.next()?, fields.next()?, fields.next()?);
+                if key != "MemTotal:" {
+                    return None;
+                }
+                stream_u64(fields.next()?)
+            });
+            if let Some(kib) = kib {
+                total = total.wrapping_add(kib.wrapping_mul(1024));
+                found = true;
+            }
+        }
+        (found && total != 0).then_some(total)
+    }
+
+    /// The process's cgroup v2 memory limit: the smallest `memory.max` from
+    /// its cgroup (`<proc>/self/cgroup`) up to `<sys>/fs/cgroup`; `None`
+    /// without one (`QueryCgroupMemoryLimit`).
+    pub fn query_cgroup_memory_limit(&self) -> Option<u64> {
+        let membership = self.read_file(&self.proc_root.join("self/cgroup"))?;
+        let relative = membership.lines().find_map(|line| line.strip_prefix("0::/"))?;
+        if Path::new(relative).has_root() || relative.split('/').any(|part| part == "..") {
+            return None;
+        }
+        // A child may say "max" beneath a limited ancestor: walk to the
+        // root.
+        let root = self.sys_root.join("fs/cgroup");
+        let mut path = root.join(relative);
+        let mut limit: Option<u64> = None;
+        loop {
+            if let Some(value) = fs::read_to_string(path.join("memory.max"))
+                .ok()
+                .and_then(|text| parse_uint64(trim(&text)))
+            {
+                limit = Some(limit.map_or(value, |limit| limit.min(value)));
+            }
+            if path == root || !path.pop() {
+                break;
+            }
+        }
+        limit
+    }
+
     /// The state of kernel module `name`: "loaded" when it is live,
     /// "built-in" when the kernel has it without a module, else "not
     /// loaded" or the module's transitional state.

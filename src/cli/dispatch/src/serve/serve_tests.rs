@@ -37,6 +37,37 @@ fn text_options_keep_defaults_unless_given() {
     assert_eq!(config.max_pending_requests_per_client, None);
 }
 
+#[test]
+fn cache_disk_max_age_takes_a_unit() {
+    let max_age = |value: &str| {
+        let (_, _, config) =
+            text::parse(&args(&["-m", "a.gguf", "--cache-disk-max-age", value]), &[], &float)
+                .unwrap()
+                .unwrap();
+        config.cache_disk_max_age_seconds
+    };
+    assert_eq!(max_age("45s"), Some(45));
+    assert_eq!(max_age("90m"), Some(5400));
+    assert_eq!(max_age("24h"), Some(86400));
+    assert_eq!(max_age("7d"), Some(604800));
+    let (_, _, plain) = text::parse(&args(&["-m", "a.gguf"]), &[], &float).unwrap().unwrap();
+    assert_eq!(plain.cache_disk_max_age_seconds, None);
+    for invalid in ["", "24", "h", "0h", "-1h", "+1h", "1.5h", "1H", "1 h", "1w", "1hm"] {
+        assert_eq!(text::duration_seconds(invalid.as_bytes()), None, "{invalid:?}");
+        assert_eq!(
+            error(text::parse(&args(&["--cache-disk-max-age", invalid]), &[], &float)),
+            format!(
+                "--cache-disk-max-age must be a positive whole number followed by s, m, h or \
+d, such as 24h, not '{invalid}'"
+            )
+        );
+    }
+    // Seconds that fit a signed 64-bit count, and no more.
+    assert_eq!(text::duration_seconds(b"9223372036854775807s"), Some(i64::MAX as u64));
+    assert_eq!(text::duration_seconds(b"9223372036854775808s"), None);
+    assert_eq!(text::duration_seconds(b"106751991167301d"), None);
+}
+
 /// The first line of clap's message, after `error: `.
 fn error<T>(result: Result<T, Vec<u8>>) -> String {
     let text = String::from_utf8(result.err().unwrap()).unwrap();
@@ -92,7 +123,7 @@ fn custom_options_report_their_errors() {
 fn modality_defaults_set_by_the_command_line() {
     let (server, _, config) =
         image::parse(&args(&["--lora-default=a:b:0.5"]), &[], &float, &float).unwrap().unwrap();
-    assert_eq!(server.max_request_bytes, Some(32 << 20));
+    assert_eq!(server.max_request_bytes, None);
     assert_eq!(config.lora_defaults, [(b"a:b".to_vec(), 0.5)]);
     assert_eq!(config.steps_default, None);
     for (value, steps) in [("2", 2), ("20", 20), ("100", 100)] {

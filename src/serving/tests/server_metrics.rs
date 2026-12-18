@@ -515,3 +515,185 @@ fn request_distribution_metrics() {
         "ordinary scheduling exposes an initial zero preemption counter"
     );
 }
+
+fn slot_sample(family: &str, slot: usize) -> f64 {
+    metrics::sample(&format!("{family}{{slot=\"{slot}\"}}"))
+        .expect("slot sample")
+        .parse()
+        .expect("number")
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SlotTotals {
+    prompt_tokens: f64,
+    prefill_seconds: f64,
+    generated_tokens: f64,
+    decode_seconds: f64,
+}
+
+fn slot_samples(slot: usize) -> SlotTotals {
+    SlotTotals {
+        prompt_tokens: slot_sample("gufo_slot_prompt_tokens_total", slot),
+        prefill_seconds: slot_sample("gufo_slot_prefill_seconds_total", slot),
+        generated_tokens: slot_sample("gufo_slot_generated_tokens_total", slot),
+        decode_seconds: slot_sample("gufo_slot_decode_seconds_total", slot),
+    }
+}
+
+fn nearly_equal(left: f64, right: f64) -> bool {
+    (left - right).abs() <= 1e-9 * 1f64.max(left.abs()).max(right.abs())
+}
+
+/// Gufo's `TestModelOwnedBatchMetrics`: speculative batches count each
+/// token once, in the aggregate and the per-session counters.
+#[test]
+fn model_owned_batch_metrics() {
+    let _serial = serial();
+    for actual_width in [1, 2] {
+        let before = metrics::snapshot();
+        metrics::metrics().slots(2);
+        let slot_tokens = || {
+            slot_sample("gufo_slot_generated_tokens_total", 0)
+                + slot_sample("gufo_slot_generated_tokens_total", 1)
+        };
+        let slot_before = slot_tokens();
+        let control = FakeControl::with_gate(
+            Config {
+                multi_token_decode: true,
+                batched_multi_token_decode: true,
+                supports_batched_advance: true,
+                actual_batch_width: actual_width,
+                ..Config::default()
+            },
+            |g| g.block_prefill_label = Some(1),
+        );
+        let scheduler = scheduler(&control, 2);
+        let mut first = submit(&scheduler, &[1], 12);
+        control.wait_for_prefill(1);
+        let mut second = submit(&scheduler, &[2], 12);
+        control.release_prefill();
+        for result in [wait(&mut first), wait(&mut second)] {
+            record_server_metrics(&result);
+        }
+        let after = metrics::snapshot();
+        assert!(
+            after.prompt_tokens - before.prompt_tokens == 2
+                && after.generated_tokens - before.generated_tokens == 24
+                && after.draft_rounds - before.draft_rounds == 8
+                && slot_tokens() - slot_before == 24.0,
+            "speculative batches and HTTP completion count each token once"
+        );
+    }
+}
+
+/// Gufo's `TestSessionMetrics`: each session counts its own request's
+/// tokens and timed work, live and at the end, and the sessions sum to the
+/// aggregate counters.
+#[test]
+fn session_metrics() {
+    let _serial = serial();
+    let control = FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));
+    let scheduler = scheduler(&control, 2);
+    let (slot0, slot1) = (slot_samples(0), slot_samples(1));
+    let before = metrics::snapshot();
+
+    let mut first = submit(&scheduler, &[1, 10], 8);
+    control.wait_for_advance(1);
+    let mut second = submit(&scheduler, &[2, 20, 21], 4);
+    let states = scheduler.session_states();
+    let live = slot_samples(0);
+    assert!(
+        states[0].prefill_ms > 0.0
+            && live.prompt_tokens - slot0.prompt_tokens == 2.0
+            && live.generated_tokens - slot0.generated_tokens == 1.0
+            && live.prefill_seconds > slot0.prefill_seconds,
+        "a running session's counters and /slots times advance live"
+    );
+    control.release_advance();
+    let first = wait(&mut first);
+    let second = wait(&mut second);
+
+    let (after0, after1) = (slot_samples(0), slot_samples(1));
+    assert!(
+        after0.prompt_tokens - slot0.prompt_tokens == 2.0
+            && after0.generated_tokens - slot0.generated_tokens == 8.0
+            && after1.prompt_tokens - slot1.prompt_tokens == 3.0
+            && after1.generated_tokens - slot1.generated_tokens == 4.0,
+        "each session counts its own request's tokens"
+    );
+    assert!(
+        nearly_equal(after0.prefill_seconds - slot0.prefill_seconds, first.prefill_ms / 1e3)
+            && nearly_equal(after0.decode_seconds - slot0.decode_seconds, first.decode_ms / 1e3)
+            && nearly_equal(
+                after1.prefill_seconds - slot1.prefill_seconds,
+                second.prefill_ms / 1e3
+            )
+            && nearly_equal(after1.decode_seconds - slot1.decode_seconds, second.decode_ms / 1e3),
+        "each session's seconds equal its request's timings"
+    );
+    let after = metrics::snapshot();
+    assert!(
+        after.prompt_tokens - before.prompt_tokens == 5
+            && after.generated_tokens - before.generated_tokens == 12
+            && nearly_equal(
+                after.prompt_seconds - before.prompt_seconds,
+                after0.prefill_seconds - slot0.prefill_seconds + after1.prefill_seconds
+                    - slot1.prefill_seconds
+            )
+            && nearly_equal(
+                after.generation_seconds - before.generation_seconds,
+                after0.decode_seconds - slot0.decode_seconds + after1.decode_seconds
+                    - slot1.decode_seconds
+            ),
+        "session counters sum to the aggregate counters"
+    );
+    let states = scheduler.session_states();
+    assert!(
+        states[0].decode_ms == 0.0 && states[1].prefill_ms == 0.0,
+        "idle sessions report no request time"
+    );
+}
+
+/// Gufo's `TestSessionSecondsLiveAndOnFailure`.
+#[test]
+fn session_seconds_live_and_on_failure() {
+    let _serial = serial();
+    {
+        let control = FakeControl::with_gate(Config::default(), |g| {
+            g.block_advance_label = Some(1);
+            g.block_advance_at = 2;
+        });
+        let scheduler = scheduler(&control, 1);
+        let before = slot_samples(0);
+        let mut request = submit(&scheduler, &[1, 10], 6);
+        control.wait_for_advance(1);
+        let live = slot_samples(0);
+        let state = scheduler.session_states()[0].clone();
+        assert!(
+            state.decode_ms > 0.0
+                && nearly_equal(live.decode_seconds - before.decode_seconds, state.decode_ms / 1e3),
+            "a running session's decode seconds advance after each step"
+        );
+        control.release_advance();
+        wait(&mut request);
+    }
+    {
+        let control =
+            FakeControl::with_gate(Config::default(), |g| g.throw_advance_label = Some(2));
+        let scheduler = scheduler(&control, 1);
+        let before = slot_samples(0);
+        let snapshot = metrics::snapshot();
+        let failed = submit(&scheduler, &[2, 20], 4).wait(None).is_err();
+        let after = slot_samples(0);
+        let aggregate = metrics::snapshot();
+        assert!(
+            failed
+                && after.decode_seconds > before.decode_seconds
+                && after.generated_tokens - before.generated_tokens
+                    == (aggregate.generated_tokens - snapshot.generated_tokens) as f64
+                && aggregate.generation_seconds == snapshot.generation_seconds,
+            "a failed request keeps its session seconds and tokens, while the aggregate seconds \
+             omit it"
+        );
+    }
+}

@@ -161,6 +161,14 @@ fn text_server_metrics_match_the_golden() {
     *backend.prompt_budget.lock().expect("prompt budget") = None;
     section("both absent again");
 
+    let slots = metrics().slots(2);
+    slots[1].prompt_tokens.add(12);
+    slots[1].prefill_seconds.add(0.5);
+    slots[1].generated_tokens.add(3);
+    slots[1].decode_seconds.add(0.25);
+    section("two session slots, the second used");
+    assert_eq!(metrics().slots(1).len(), 1);
+
     if actual != GOLDEN {
         let line = actual.lines().zip(GOLDEN.lines()).position(|(a, b)| a != b);
         panic!("/metrics differs from the golden at line {line:?}:\n{actual}");

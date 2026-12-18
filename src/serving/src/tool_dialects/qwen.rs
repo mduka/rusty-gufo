@@ -12,7 +12,7 @@ pub(crate) const CALL_OPEN: &str = "<tool_call>";
 pub(crate) const CALL_CLOSE: &str = "</tool_call>";
 const FUNCTION_OPEN: &str = "<function=";
 pub(crate) const FUNCTION_CLOSE: &str = "</function>";
-const PARAMETER_OPEN: &str = "<parameter=";
+pub(crate) const PARAMETER_OPEN: &str = "<parameter=";
 pub(crate) const PARAMETER_CLOSE: &str = "</parameter>";
 /// The exact canonical opener the renderer writes. Requests constrained to
 /// the native dialect admit it as an implicit reasoning boundary.
@@ -47,7 +47,11 @@ fn starts_with_newline(value: &[u8]) -> bool {
 
 /// Scans the Qwen call beginning at `text[0]`, if any. Schema
 /// interpretation, argument coercion and API shaping stay with the parser.
-pub(crate) fn scan_qwen_tool_call(text: &[u8]) -> QwenScan {
+/// With `verbatim_values`, for a model whose values carry no framing
+/// newlines (`<parameter=k>VALUE</parameter>`, as MiMo writes them), every
+/// value runs to the first "</parameter>" and keeps all its bytes (Gufo
+/// #2023).
+pub(crate) fn scan_qwen_tool_call(text: &[u8], verbatim_values: bool) -> QwenScan {
     let mut result = QwenScan::default();
     if !text.starts_with(CALL_OPEN.as_bytes()) {
         return result;
@@ -81,7 +85,7 @@ pub(crate) fn scan_qwen_tool_call(text: &[u8]) -> QwenScan {
             };
             let spelled = body[..parameter_name_end].to_vec();
             body = &body[parameter_name_end + 1..];
-            let framed_value = starts_with_newline(body);
+            let framed_value = !verbatim_values && starts_with_newline(body);
             canonical_parameters &= framed_value;
             let close = if framed_value {
                 // The canonical Qwen delimiter includes the following newline.
@@ -114,7 +118,28 @@ pub(crate) fn scan_qwen_tool_call(text: &[u8]) -> QwenScan {
                     }
                     framed = find(body, FRAMED_CLOSE, at + 1);
                 }
-                let close = framed.map(|at| at + 1);
+                let mut close = framed.map(|at| at + 1);
+                // A compact header also admits a compact closer right after
+                // the value, "<parameter=k>\nVALUE</parameter></function>",
+                // as vLLM's and SGLang's Qwen parsers read it. The first one
+                // ends the value, which never runs into a later call (Gufo
+                // #2020, #2023).
+                if !canonical_parameters {
+                    let mut compact = find(body, PARAMETER_CLOSE.as_bytes(), 0);
+                    while let Some(at) = compact.filter(|&at| close.is_none_or(|close| at < close))
+                    {
+                        let tail = trim_ascii(&body[at + PARAMETER_CLOSE.len()..]);
+                        if tail.starts_with(FUNCTION_CLOSE.as_bytes())
+                            || tail.starts_with(PARAMETER_OPEN.as_bytes())
+                        {
+                            break;
+                        }
+                        compact = find(body, PARAMETER_CLOSE.as_bytes(), at + 1);
+                    }
+                    if let Some(compact) = compact {
+                        close = Some(close.map_or(compact, |close| close.min(compact)));
+                    }
+                }
                 // Never recover a nested example from inside an unfinished
                 // value.
                 result.progress = match close {
@@ -159,9 +184,14 @@ pub(crate) fn scan_qwen_tool_call(text: &[u8]) -> QwenScan {
                 valid = false;
                 break;
             }
+            let value = if verbatim_values {
+                &body[..close]
+            } else {
+                strip_framing_newlines(&body[..close])
+            };
             call.parameters.push(QwenParameter {
                 name: spelled,
-                value: strip_framing_newlines(&body[..close]).to_vec(),
+                value: value.to_vec(),
                 framed: framed_value,
                 progress: result.progress,
             });
@@ -229,7 +259,7 @@ mod tests {
     fn native_calls() {
         let text = "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n\n</parameter>\n\
                     </function>\n</tool_call> after";
-        let scan = scan_qwen_tool_call(text.as_bytes());
+        let scan = scan_qwen_tool_call(text.as_bytes(), false);
         assert!(scan.matched);
         let call = scan.call.expect("call");
         assert!(call.native && call.canonical_header && call.complete);
@@ -239,20 +269,52 @@ mod tests {
         // A canonical value runs to the first complete closer (#1096).
         let text = "<tool_call>\n<function=f>\n<parameter=v>\n</parameter> literal\n\
                     </parameter>\n</function>\n</tool_call>";
-        let call = scan_qwen_tool_call(text.as_bytes()).call.expect("call");
+        let call = scan_qwen_tool_call(text.as_bytes(), false).call.expect("call");
         assert!(call.complete);
         assert_eq!(parameters(&call), [parameter("v", "</parameter> literal", true)]);
         // Compact legacy spellings.
         let text = "<tool_call><function=f><parameter=a>1</parameter></function></tool_call>";
-        let call = scan_qwen_tool_call(text.as_bytes()).call.expect("call");
+        let call = scan_qwen_tool_call(text.as_bytes(), false).call.expect("call");
         assert!(call.complete && !call.canonical_header);
         assert_eq!(parameters(&call), [parameter("a", "1", false)]);
+    }
+
+    /// A compact closer ends a value that opens with a framing newline
+    /// instead of running into a later call; verbatim values keep every
+    /// byte up to the first "</parameter>" (Gufo #2020, #2023).
+    #[test]
+    fn compact_and_verbatim_values() {
+        let text = "<tool_call><function=f><parameter=text>\nfirst</parameter></function>\
+                    </tool_call><tool_call><function=f><parameter=text>\nsecond\n\
+                    </parameter></function></tool_call>";
+        let end = text.find("</tool_call>").expect("close") + "</tool_call>".len();
+        let scan = scan_qwen_tool_call(text.as_bytes(), false);
+        assert_eq!(scan.end, end, "the first call ends at its own closer");
+        let call = scan.call.expect("call");
+        assert!(call.complete);
+        assert_eq!(parameters(&call), [parameter("text", "first", true)]);
+        let scan = scan_qwen_tool_call(text.as_bytes(), true);
+        assert_eq!(scan.end, end);
+        assert_eq!(parameters(&scan.call.expect("call")), [parameter("text", "\nfirst", false)]);
+        // A "</parameter>" followed by neither closer stays data.
+        let text = "<tool_call><function=f><parameter=text>\na</parameter>b\n</parameter>\n\
+                    </function></tool_call>";
+        let call = scan_qwen_tool_call(text.as_bytes(), false).call.expect("call");
+        assert_eq!(parameters(&call), [parameter("text", "a</parameter>b", true)]);
+        // Verbatim framing newlines are data.
+        let text = "<tool_call><function=f><parameter=text>\n\n</parameter>\
+                    <parameter=count>\n7\n</parameter></function></tool_call>";
+        let call = scan_qwen_tool_call(text.as_bytes(), true).call.expect("call");
+        assert_eq!(
+            parameters(&call),
+            [parameter("text", "\n\n", false), parameter("count", "\n7\n", false)]
+        );
     }
 
     #[test]
     fn unfinished_calls() {
         let text = "<tool_call>\n<function=write>\n<parameter=body>\nhello\n</param";
-        let scan = scan_qwen_tool_call(text.as_bytes());
+        let scan = scan_qwen_tool_call(text.as_bytes(), false);
         assert_eq!(scan.progress, text.len(), "an unfinished value owns the rest");
         let call = scan.call.expect("call");
         assert!(!call.complete);
@@ -260,22 +322,22 @@ mod tests {
         assert_eq!(unfinished.value, b"hello", "a partial closer is held back");
         assert!(unfinished.framed);
         // No call without a name.
-        let scan = scan_qwen_tool_call(b"<tool_call>\n<function=");
+        let scan = scan_qwen_tool_call(b"<tool_call>\n<function=", false);
         assert!(scan.matched && scan.call.is_none());
-        assert!(!scan_qwen_tool_call(b"text").matched);
+        assert!(!scan_qwen_tool_call(b"text", false).matched);
     }
 
     #[test]
     fn json_calls() {
         let text = r#"<tool_call>{"name":"f","arguments":{"s":"</tool_call>"}}</tool_call>x"#;
-        let scan = scan_qwen_tool_call(text.as_bytes());
+        let scan = scan_qwen_tool_call(text.as_bytes(), false);
         let call = scan.call.expect("call");
         assert!(!call.native && call.complete);
         assert_eq!(call.json_payload, br#"{"name":"f","arguments":{"s":"</tool_call>"}}"#);
         assert_eq!(&text[scan.end..], "x");
         // An unfinished string owns the remaining bytes.
         let text = r#"<tool_call>{"name":"f","arguments":{"s":"<tool_call>"#;
-        let scan = scan_qwen_tool_call(text.as_bytes());
+        let scan = scan_qwen_tool_call(text.as_bytes(), false);
         assert_eq!(scan.progress, text.len());
         assert!(!scan.call.expect("call").complete);
     }
@@ -319,7 +381,7 @@ mod tests {
     /// remaining text did (`qwen_tool_call_scan_test.cpp` of Gufo #1750).
     #[test]
     fn contract_corpus() {
-        let scan = |text: &str| scan_qwen_tool_call(text.as_bytes());
+        let scan = |text: &str| scan_qwen_tool_call(text.as_bytes(), false);
         // C1: each framed parameter's progress lands just past its own
         // closer; the scan's progress is the last parameter's.
         let values = [("path", "a.c"), ("mode", "w"), ("content", "ABC")];
@@ -440,7 +502,7 @@ mod tests {
         let mut prefix = 0;
         while prefix < text.len() {
             prefix = (prefix + 4096).min(text.len());
-            let scan = scan_qwen_tool_call(&text.as_bytes()[..prefix]);
+            let scan = scan_qwen_tool_call(&text.as_bytes()[..prefix], false);
             let mut want = call("write_file", true, prefix == text.len());
             want.parameters = closed.clone();
             if prefix == text.len() {

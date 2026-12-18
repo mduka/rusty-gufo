@@ -54,6 +54,9 @@ struct Config {
     image_support: bool,
     /// The reasoning tokens generations report.
     reasoning_tokens: usize,
+    /// Whether generations report Qwen values without framing newlines
+    /// (`GenerationRequest::qwen_verbatim_values`).
+    qwen_verbatim_values: bool,
 }
 
 #[derive(Default)]
@@ -100,6 +103,7 @@ impl FakeBackend {
                 initial: None,
                 image_support: true,
                 reasoning_tokens: 0,
+                qwen_verbatim_values: false,
             }),
             observed: Mutex::new(Observed::default()),
             completed: AtomicBool::new(false),
@@ -282,13 +286,14 @@ impl TextGenerationBackend for FakeBackend {
         is_cancelled: Option<CancellationCheck>,
         _: bool,
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
-        let (reject, tool_format, reasoning_markup, reasoning_repeats) = {
+        let (reject, tool_format, reasoning_markup, reasoning_repeats, qwen_verbatim_values) = {
             let config = self.config();
             (
                 config.reject_on_start,
                 config.tool_format,
                 config.reasoning_markup,
                 config.reasoning_repeats,
+                config.qwen_verbatim_values,
             )
         };
         if let Some(code) = reject {
@@ -307,6 +312,7 @@ impl TextGenerationBackend for FakeBackend {
             tool_format,
             reasoning_markup,
             reasoning_repeats,
+            qwen_verbatim_values,
         })))
     }
 
@@ -326,6 +332,7 @@ struct FormattedRequest {
     tool_format: ToolFormat,
     reasoning_markup: ReasoningMarkup,
     reasoning_repeats: bool,
+    qwen_verbatim_values: bool,
 }
 
 impl GenerationRequest for FormattedRequest {
@@ -352,6 +359,10 @@ impl GenerationRequest for FormattedRequest {
 
     fn reasoning_repeats(&self) -> bool {
         self.reasoning_repeats
+    }
+
+    fn qwen_verbatim_values(&self) -> bool {
+        self.qwen_verbatim_values
     }
 }
 
@@ -1848,6 +1859,21 @@ fn qwen_tool_boundaries_and_schema() {
             1,
             r#"{"text":"\r\nx"}"#,
         ),
+        // A compact closer may end a value that begins with a framing
+        // newline, never a framed closer further on (Gufo #2020).
+        (
+            "<tool_call><function=f><parameter=text>\nindented</parameter></function></tool_call>"
+                .into(),
+            1,
+            r#"{"text":"indented"}"#,
+        ),
+        (
+            "<tool_call><function=f><parameter=text>\nfirst</parameter></function></tool_call>\
+             <tool_call><function=f><parameter=text>\nsecond\n</parameter></function></tool_call>"
+                .into(),
+            2,
+            r#"{"text":"second"}"#,
+        ),
         // Python literals where the schema wants JSON; a string keeps them.
         (
             "<tool_call><function=f><parameter=flag>\nTrue\n</parameter>\
@@ -1949,6 +1975,86 @@ fn qwen_tool_boundaries_and_schema() {
                         "tool argument values and schema types preserved"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// A runner whose grammar spells Qwen values without framing newlines
+/// (MiMo's `<parameter=k>VALUE</parameter>`) keeps every byte of a value, as
+/// llama.cpp, vLLM and SGLang read MiMo; Qwen's framing is stripped
+/// otherwise (Gufo #2020).
+#[test]
+fn qwen_verbatim_values() {
+    let schema = json::parse_str(
+        r#"{"model":"test-model","messages":[{"role":"user","content":"use f"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{
+              "type":"object","properties":{"text":{"type":"string"},
+              "count":{"type":"integer"}}}}}]}"#,
+    )
+    .expect("json");
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        (
+            "<tool_call><function=f><parameter=text>plain</parameter></function></tool_call>",
+            &[r#"{"text":"plain"}"#],
+            &[r#"{"text":"plain"}"#],
+        ),
+        (
+            "<tool_call><function=f><parameter=text>\nindented</parameter></function></tool_call>",
+            &[r#"{"text":"\nindented"}"#],
+            &[r#"{"text":"indented"}"#],
+        ),
+        (
+            "<tool_call><function=f><parameter=text>\nboth\n</parameter></function></tool_call>",
+            &[r#"{"text":"\nboth\n"}"#],
+            &[r#"{"text":"both"}"#],
+        ),
+        (
+            "<tool_call><function=f><parameter=text>\nfirst</parameter></function></tool_call>\
+             <tool_call><function=f><parameter=text>\nsecond\n</parameter></function></tool_call>",
+            &[r#"{"text":"\nfirst"}"#, r#"{"text":"\nsecond\n"}"#],
+            &[r#"{"text":"first"}"#, r#"{"text":"second"}"#],
+        ),
+        (
+            "<tool_call><function=f><parameter=text>\n\n</parameter>\
+             <parameter=count>\n7\n</parameter></function></tool_call>",
+            &[r#"{"text":"\n\n","count":7}"#],
+            &[r#"{"text":"","count":7}"#],
+        ),
+        // The canonical layout streams partial arguments.
+        (
+            "<tool_call>\n<function=f>\n<parameter=text>\nx\n</parameter>\n</function>\n</tool_call>",
+            &[r#"{"text":"\nx\n"}"#],
+            &[r#"{"text":"x"}"#],
+        ),
+    ];
+    for (text, verbatim_calls, framed_calls) in cases {
+        for verbatim in [false, true] {
+            for stream in [false, true] {
+                let mut body = schema.clone();
+                body.set("stream", stream);
+                let backend = FakeBackend::new();
+                {
+                    let mut config = backend.config();
+                    config.tool_format = Some(ToolFormat::Qwen);
+                    config.qwen_verbatim_values = verbatim;
+                    config.pieces = text.bytes().map(|b| vec![b]).collect();
+                }
+                let mut response = chat(&backend, &body.dump().expect("dump"));
+                assert_eq!(response.status, 200, "verbatim value request succeeds");
+                let calls = collect_calls(&mut response, stream, true);
+                let got: Vec<String> = calls
+                    .iter()
+                    .map(|call| {
+                        call.find("function").expect("function").member_str("arguments", "")
+                    })
+                    .collect();
+                let want = if verbatim { verbatim_calls } else { framed_calls };
+                assert_eq!(
+                    got, want,
+                    "Qwen values keep exactly the model's data bytes: {text:?} \
+                     verbatim={verbatim} stream={stream}"
+                );
             }
         }
     }
@@ -3477,6 +3583,35 @@ fn image_count_and_byte_budget() {
             let observed: usize =
                 backend.last_request().messages.iter().map(|m| m.images.len()).sum();
             assert_eq!((response.status, observed), (200, count), "count {count} split {split}");
+        }
+    }
+}
+
+/// Requests read 3/4 of the body limit as images, at least 20 MiB, and a
+/// request's images share its byte budget (`TestRequestImageBudget`, Gufo
+/// #2021).
+#[test]
+fn request_image_budget() {
+    use gufo_serve::http::request_image_budget_bytes;
+    use gufo_serve::image_url::MAX_ENCODED_IMAGE_BYTES;
+    assert_eq!(request_image_budget_bytes(8 << 20), MAX_ENCODED_IMAGE_BYTES);
+    assert_eq!(request_image_budget_bytes(128 << 20), 96 << 20);
+    let body = r#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AQID"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,BAUG"}}]}]}"#;
+    for budget in [5, 6] {
+        let backend = FakeBackend::new();
+        let dynamic: Arc<dyn TextGenerationBackend> = backend.clone();
+        let mut http = request(body);
+        http.image_budget_bytes = budget;
+        let response = handle_openai_chat(&http, &dynamic).expect("handler");
+        if budget == 6 {
+            assert_eq!(response.status, 200);
+        } else {
+            assert!(
+                response.status == 400
+                    && String::from_utf8_lossy(&response.body).contains("image byte budget"),
+                "{}",
+                String::from_utf8_lossy(&response.body)
+            );
         }
     }
 }

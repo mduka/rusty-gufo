@@ -2075,12 +2075,19 @@ fn choose_replaced(
         }
         // Keep the first pending boundary until its write starts. A busy
         // writer may belong to another conversation; replacing this anchor
-        // would leave only a deep checkpoint after shutdown.
-        state.active.as_ref().is_some_and(|active| extends(&other.manifest, active))
+        // would leave only a deep checkpoint after shutdown. A prompt
+        // checkpoint is the disk spacing prior: the checkpoints within one
+        // step above it were refused for it. Only an earlier prompt
+        // checkpoint anchors it; a learned, grid or generated one spaces
+        // nothing (Gufo #2015).
+        let anchors = |earlier: &DiskManifest| {
+            (other.manifest.purpose != CheckpointPurpose::Prompt
+                || earlier.purpose == CheckpointPurpose::Prompt)
+                && extends(&other.manifest, earlier)
+        };
+        state.active.as_ref().is_some_and(|active| anchors(active))
             || (0..pending.len()).any(|j| {
-                j != i
-                    && present(chosen, j)
-                        .is_some_and(|earlier| extends(&other.manifest, &earlier.manifest))
+                j != i && present(chosen, j).is_some_and(|earlier| anchors(&earlier.manifest))
             })
     };
     // A released job's shared sources that a queued job, or this one, still

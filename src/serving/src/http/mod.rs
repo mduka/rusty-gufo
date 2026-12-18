@@ -11,10 +11,10 @@ use std::time::Duration;
 use gufo_core::text::{CancellationCheck, Result};
 
 use crate::backend::TextGenerationBackend;
+use crate::image_url::MAX_ENCODED_IMAGE_BYTES;
 use crate::openai_chat::{ApiCompat, ResponsesReasoningTarget};
 use websocket::WebSocket;
 
-#[derive(Default)]
 pub struct HttpRequest {
     /// `GET`, `POST`, ...
     pub method: String,
@@ -29,6 +29,34 @@ pub struct HttpRequest {
     pub request_id: String,
     /// The transport-derived peer address, never read from client headers.
     pub client_id: String,
+    /// Encoded bytes all of this request's images may read; the server sets
+    /// [`request_image_budget_bytes`] of its body limit (Gufo #2021).
+    pub image_budget_bytes: usize,
+}
+
+impl Default for HttpRequest {
+    fn default() -> Self {
+        Self {
+            method: String::new(),
+            path: String::new(),
+            query: String::new(),
+            body: Vec::new(),
+            headers: Vec::new(),
+            is_cancelled: None,
+            request_id: String::new(),
+            client_id: String::new(),
+            image_budget_bytes: MAX_ENCODED_IMAGE_BYTES,
+        }
+    }
+}
+
+/// Encoded bytes all images of one request may read under a request body
+/// limit of `max_body_bytes` (`RequestImageBudgetBytes`): what the body can
+/// carry as base64, and at least [`MAX_ENCODED_IMAGE_BYTES`], which also
+/// bounds each image.
+pub const fn request_image_budget_bytes(max_body_bytes: usize) -> usize {
+    let carried = max_body_bytes / 4 * 3;
+    if carried > MAX_ENCODED_IMAGE_BYTES { carried } else { MAX_ENCODED_IMAGE_BYTES }
 }
 
 impl HttpRequest {
@@ -155,7 +183,7 @@ pub struct HttpServerOptions {
 impl Default for HttpServerOptions {
     fn default() -> Self {
         Self {
-            max_request_body_bytes: 8 * 1024 * 1024,
+            max_request_body_bytes: 128 * 1024 * 1024,
             max_connections: 16,
             api_key: String::new(),
             sse_heartbeat_interval: Duration::from_secs(15),

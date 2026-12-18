@@ -20,7 +20,9 @@ use gufo_http_server::GufoHttpServerConfig;
 use sha2::{Digest, Sha256};
 
 use super::websocket::{WebSocket, is_websocket_upgrade};
-use super::{Handler, HttpRequest, HttpResponse, HttpServerOptions, StreamLog};
+use super::{
+    Handler, HttpRequest, HttpResponse, HttpServerOptions, StreamLog, request_image_budget_bytes,
+};
 use crate::arbiter::ArbiterService;
 use crate::asr_service::AsrService;
 use crate::audio_asr_api::{handle_audio_asr_api_request, is_audio_asr_api_path};

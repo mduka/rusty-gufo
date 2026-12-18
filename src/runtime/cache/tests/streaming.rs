@@ -1515,6 +1515,58 @@ fn first_pending_anchor_survives_coalescing() {
     assert_eq!(latest.adapter.recurrent_hash(&destination), latest.hash);
 }
 
+/// A prompt checkpoint is the disk spacing prior of its conversation: the
+/// cache refused the checkpoints within one step above it while it was
+/// queued. Only an earlier prompt checkpoint anchors it, so a learned branch
+/// point or a generated turn end queued ahead must not let a deeper prompt
+/// coalesce it (Gufo #2015: the first turn never reached disk).
+#[test]
+fn first_prompt_anchor_survives_behind_unspaced_checkpoint() {
+    for purpose in [CheckpointPurpose::Learned, CheckpointPurpose::Generated] {
+        let dir = directory();
+        let ledger = ledger(1 << 22, 1 << 21, 16, 8192);
+        let disk = disk(&ledger, dir.path());
+        let streams = streams(&ledger, &disk, 16);
+        let mut active = Fixture::with(&ledger, 1, 120, 40);
+        let mut unspaced = Fixture::with(&ledger, 2, 30, 40);
+        let prompt = Fixture::with(&ledger, 3, 60, 48);
+        let latest = Fixture::with(&ledger, 4, 90, 56);
+        active.manifest.compatibility[1] = 1;
+        unspaced.manifest.purpose = purpose;
+        let idle = Idle::new(false);
+        let started = Arc::new(AtomicBool::new(false));
+        let queue = {
+            let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
+            queue(
+                &ledger,
+                &streams,
+                4,
+                4096,
+                move || {
+                    started.store(true, Ordering::Relaxed);
+                    idle.load(Ordering::Relaxed)
+                },
+                &changed,
+                Some(Duration::from_secs(3600)),
+            )
+        };
+        assert!(queue.try_submit(job(&ledger, 1000, &active.manifest, active.sources())));
+        wait_started(&started);
+        assert!(queue.try_submit(job(&ledger, 1001, &unspaced.manifest, unspaced.sources())));
+        assert!(queue.try_submit(job(&ledger, 1002, &prompt.manifest, prompt.sources())));
+        assert!(queue.try_submit(job(&ledger, 1003, &latest.manifest, latest.sources())));
+        assert!(
+            queue.stats().superseded == 0 && queue.stats().coalesced == 0,
+            "{purpose:?} ahead keeps the first prompt checkpoint queued"
+        );
+        idle.store(true, Ordering::Relaxed);
+        queue.drain();
+        for checkpoint in 1..=4 {
+            assert!(open(&disk, CheckpointId(checkpoint)).is_some(), "{purpose:?} {checkpoint}");
+        }
+    }
+}
+
 /// A capture of a child that inherits a parent's chunk files while the
 /// parent's write is still queued, as the component text cache's captures
 /// do: its own sources cover the rest, and it depends on the parent's
