@@ -922,7 +922,12 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities { continuation: true, persistent_encoding: true, shared_restore: false }
+        Capabilities {
+            continuation: true,
+            persistent_encoding: true,
+            shared_restore: false,
+            grid_on_pass_ends: false,
+        }
     }
 
     fn components(&self) -> &[ComponentDescriptor] {

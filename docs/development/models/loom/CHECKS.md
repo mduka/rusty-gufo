@@ -27,6 +27,8 @@ gufo serve llm --model loom-fun/<name>
 | `loom_chat.{hpp,cpp}` | `chat.rs` |
 | `loom_dialect.hpp` | `dialect.rs` |
 | `loom_runner.cpp` | `runner.rs` |
+| `loom_tool_scan.hpp` (Gufo v0.43.0, #2107) | `tool_scan.rs` |
+| `ext::ToolDialect` registered by `loom_register`, named by `ToolDialectId` | `gufo_core::text::ToolDialect`, returned by `TextModelRunner::tool_dialect` with no registry; serving parses and constrains with it in place of `tool_format`'s dialect |
 | `loom_source.hpp` | `source.rs`, registered in `src/cli/src/model.rs` |
 | `TextModelRunner::ToolGrammarSyntax`, `ReasoningGrammarMarkers` (#1303) | `tool_grammar_syntax`, `reasoning_grammar_markers` of gufo-core's `TextModelRunner`, used by `ScheduledBackend::constrain` |
 | `JsonConstraint::ToolSyntax`, `ValueSyntax`, `TaggedArguments` | the same types in `gufo_core::json_constraint`; `ToolFormat::syntax()` gives the built-in models' descriptors, and their grammars are built from them |
@@ -61,7 +63,21 @@ cargo test --profile gpu-test -p gufo-loom         # no GPU, no Loom runtime
   width of the epoch it ran in (#1904), select/advance against the batch,
   the reasoning close from the template, the native grammars accepting
   the templates' own renderings (`qwen_xml`, `gemma4`), and `--speculative`
-  refused by a package without a drafter (Gufo 0.39.0's #1374).
+  refused by a package without a drafter (Gufo 0.39.0's #1374). From Gufo
+  v0.43.0: a failed epoch leaves the model lost, a refusal does not
+  (#2074); the prompt `/apply-template` returns (#2076); Qwen XML,
+  Hermes, Gemma 4 and Inkling 2 calls streaming raw to the server's parser
+  (#2075, #2107, #2112); the shared prefix new conversations repeat, after
+  the leading system turns (#2080); copy drafts verified from repeated
+  context and the gate that keeps them only where they pay (#2079,
+  #2087); a span count the compiler rejects widened once (#2086); extra
+  stops (#2106);
+  `tool_choice: "none"` without tools in the prompt (#2111); checkpoints
+  released least recently used first (#2113).
+- `tool_scan::tests` (upstream `TestScannedGemma4`, `TestScannedInkling2`):
+  the scanned dialects read every prefix of a call as one growing call,
+  refuse malformed calls and write the package reader's calls back
+  natively.
 - `gufo`'s `prompt::tests` and `bench::tests` (upstream
   `text_cli_dispatch_test.cpp`, #1373 and #1374): `prompt`, `chat` and
   `bench` give a package the backend and the draft model of that backend's
@@ -109,18 +125,19 @@ image and the cache reuse.
 
 - Reasoning tokens are counted from token sequences, Gufo v0.36.0 counts
   them in the emitted text (`piece_ends`); equal on every comparison above.
-- Gufo 0.39.0's `inkling2` call format (#1347) comes with the Inkling 2
-  port: until then a package with that format has no tool grammar and
-  serves tool requests unconstrained, as under Gufo 0.36.0. The commit's
-  `auto_on_device` dialect flag, which keeps harmony's and Glimmer's
-  automatic tool use on the device, is ported.
-- Loom SDK 0.3.0 (Gufo #1588): `loom_text_embed.h` is Gufo v0.40.0's (the
-  SDK define only; ABI 2 and every layout `layout.c` asserts are
-  unchanged), so the runtime refuses packages of the 0.2 series. The
-  comparison above ran on SDK 0.2.0; a run with a 0.3 package
-  (`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705`, Gufo's functional
-  pin) and a runtime built from Gufo v0.42.0's embed sources is still to
-  do. Those sources keep the whole sampling record when a request needs
-  logits (#1606): a runtime built from earlier ones keeps 16 bytes of it,
-  so a 32-byte record's penalties and min-p are lost. The change is in the
-  runtime alone; `gufo-loom` sends the same requests.
+- Loom SDK 0.3.0 (Gufo #1588): the runtime refuses packages of the 0.2
+  series. `loom_text_embed.h` is Gufo v0.43.0's: ABI 2, with
+  `loom_text_embed_verify_batch_drafts` (#2079), which the runtime must
+  export, and `options_ex.span_capacity` (#2086), both asserted by
+  `layout.c`. The comparison above ran on SDK 0.2.0; a run with a 0.3
+  package (`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705`, Gufo's
+  functional pin) and a runtime built from Gufo v0.43.0's embed sources is
+  still to do. Since v0.42.0 those sources keep the whole sampling record
+  when a request needs logits (#1606): a runtime built from earlier ones
+  keeps 16 bytes of it, so a 32-byte record's penalties and min-p are
+  lost.
+- Gufo v0.43.0's copy drafts and their gate (#2079, #2087), extra stops
+  (#2106), the mixed host and device epoch (#2084), the shared prefix
+  (#2080), grid captures on pass ends (#2089, `gufo-cache`'s planning
+  tests) and the raw streaming of Gemma 4 and Inkling 2 calls (#2107,
+  #2112) are checked against fakes only.

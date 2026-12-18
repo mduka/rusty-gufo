@@ -30,8 +30,8 @@ use crate::generation_metrics::{
     server_timing,
 };
 use crate::generation_parse::{
-    GenerationMarkup, GenerationSetup, GenerationStream, parse_generated_text, parse_setup,
-    select_generation_markup, source_spans, text,
+    GenerationMarkup, GenerationSetup, GenerationStream, dialect_generation_markup,
+    parse_generated_text, parse_setup, select_generation_markup, source_spans, text,
 };
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
 use crate::logging;
@@ -145,13 +145,15 @@ pub(crate) fn stream_failure(failure: &Error) -> (String, &'static str) {
     (message, code)
 }
 
-/// The markup of the dialect `generation` was admitted with
-/// (`RequestMarkup`).
+/// The markup of the dialect `generation` was admitted with: the runner's
+/// own when it has one, else the built-in one of its format
+/// (`RequestMarkup`, `SelectGenerationMarkup(ToolDialectId())`).
 fn request_markup(generation: &dyn GenerationRequest) -> GenerationMarkup {
-    GenerationMarkup {
-        qwen_verbatim_values: generation.qwen_verbatim_values(),
-        ..select_generation_markup(generation.tool_format())
-    }
+    let dialect = generation.tool_dialect().map_or_else(
+        || select_generation_markup(generation.tool_format()),
+        dialect_generation_markup,
+    );
+    GenerationMarkup { qwen_verbatim_values: generation.qwen_verbatim_values(), ..dialect }
 }
 
 /// The encoders' finish reason (`CFinishReason`).

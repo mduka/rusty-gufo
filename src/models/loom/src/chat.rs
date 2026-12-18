@@ -143,7 +143,11 @@ pub fn chat_body(model: &str, request: &ChatRequest, with_effort: bool) -> Strin
         messages.push(out);
     }
     body.set("messages", messages);
-    if !request.tools.is_empty() {
+    // tool_choice "none" renders no tools, as the built-in runners do: the
+    // packages' chat programs (checked on hrx-system v0.3.0 packages) render
+    // the tools whatever tool_choice says, so the model would still call
+    // them.
+    if !request.tools.is_empty() && request.tool_choice != ToolChoice::None {
         let mut tools = Value::array();
         for tool in &request.tools {
             let mut definition = parse_or(&tool.definition_json, Value::Null);
@@ -155,9 +159,11 @@ pub fn chat_body(model: &str, request: &ChatRequest, with_effort: bool) -> Strin
                 function.set("parameters", parse_or(&tool.parameters_json, Value::object()));
                 definition = Value::object().with("type", "function").with("function", function);
             }
-            // "strict" is Gufo's to enforce (the host grammar over the
-            // returned logits); Loom's chat parser refuses strict=true
-            // outright, so the rendered prompt carries it off.
+            // "strict" is the host's to enforce (the grammar over the
+            // returned logits). Chat programs of hrx-system v0.1.0 packages
+            // refused strict=true outright ("strict constrained tool
+            // sampling is not implemented"); v0.3.0 ones accept and ignore
+            // it. It is sent off so that older packages render too.
             if definition
                 .find("function")
                 .is_some_and(|function| function.is_object() && function.contains("strict"))
@@ -167,12 +173,11 @@ pub fn chat_body(model: &str, request: &ChatRequest, with_effort: bool) -> Strin
             tools.push(definition);
         }
         body.set("tools", tools);
-        if request.tool_choice == ToolChoice::None {
-            body.set("tool_choice", "none");
-        }
         // Required and named tool calls are enforced on the host (the
-        // grammar over the returned logits); Loom's chat parser accepts only
-        // "auto" and "none", so the prompt is rendered with the default.
+        // grammar over the returned logits). Chat programs of hrx-system
+        // v0.1.0 packages accept only "auto" and "none" for tool_choice, and
+        // v0.3.0 ones render every value as "auto", so it is left at the
+        // default.
     }
     if let Some(enabled) = request.reasoning.enabled {
         body.set("chat_template_kwargs", Value::object().with("enable_thinking", enabled));
@@ -208,8 +213,9 @@ pub fn sampling_body(model: &str, config: &SamplingConfig, logits: bool) -> Stri
     body.dump().unwrap_or_default()
 }
 
-/// Tool calls as Gufo's JSON dialect reads them (`ToolMarkup`).
-pub fn tool_markup(calls_json: &str) -> String {
+/// Tool calls as Gufo's JSON dialect reads them, or with `qwen` its Qwen
+/// dialect: string values raw, others as JSON (`ToolMarkup`).
+pub fn tool_markup(calls_json: &str, qwen: bool) -> String {
     if calls_json.is_empty() {
         return String::new();
     }
@@ -222,18 +228,40 @@ pub fn tool_markup(calls_json: &str) -> String {
             return String::new();
         }
     };
+    // Qwen's parser also reads a JSON body: used for arguments its tags
+    // cannot carry (not an object, a name or key that would end a tag, a
+    // value holding the closing delimiter).
+    let tag = |text: &str| !text.is_empty() && !text.contains(['<', '>', '\n']);
     let mut markup = String::new();
     for call in calls.items() {
         let Some(function) = call.find("function") else {
             continue;
         };
-        let arguments = function.member_str("arguments", "");
-        let block = Value::object()
-            .with("name", function.member_str("name", ""))
-            .with("arguments", parse_or(&arguments, Value::from(arguments.as_str())));
-        markup.push_str("<tool_call>\n");
-        markup.push_str(&block.dump().unwrap_or_default());
-        markup.push_str("\n</tool_call>");
+        let name = function.member_str("name", "");
+        let text = function.member_str("arguments", "");
+        let arguments = parse_or(&text, Value::from(text.as_str()));
+        let spellable = arguments.is_object()
+            && tag(&name)
+            && arguments.members().iter().all(|(key, value)| {
+                tag(key) && !(value.is_string() && value.str().contains("\n</parameter>"))
+            });
+        if !qwen || !spellable {
+            let block = Value::object().with("name", name).with("arguments", arguments);
+            markup.push_str("<tool_call>\n");
+            markup.push_str(&block.dump().unwrap_or_default());
+            markup.push_str("\n</tool_call>");
+            continue;
+        }
+        markup.push_str(&format!("<tool_call>\n<function={name}>\n"));
+        for (key, value) in arguments.members() {
+            let value = if value.is_string() {
+                value.str().to_owned()
+            } else {
+                value.dump().unwrap_or_default()
+            };
+            markup.push_str(&format!("<parameter={key}>\n{value}\n</parameter>\n"));
+        }
+        markup.push_str("</function>\n</tool_call>");
     }
     markup
 }
@@ -279,14 +307,19 @@ mod tests {
                     .into(),
             ..ChatTool::default()
         });
-        request.tool_choice = ToolChoice::None;
+        request.tool_choice = ToolChoice::Required;
         request.reasoning.enabled = Some(true);
         request.reasoning.effort = Some(ReasoningEffort::High);
         assert_eq!(
             chat_body("m", &request, true),
-            r#"{"model":"m","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"","reasoning_content":"think","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"a\":\"x\",\"n\":3}"}}]},{"role":"tool","content":"ok","tool_call_id":"c1"}],"tools":[{"type":"function","function":{"name":"f","strict":false,"parameters":{}}}],"tool_choice":"none","chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"high"}"#
+            r#"{"model":"m","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"},{"role":"assistant","content":"","reasoning_content":"think","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"a\":\"x\",\"n\":3}"}}]},{"role":"tool","content":"ok","tool_call_id":"c1"}],"tools":[{"type":"function","function":{"name":"f","strict":false,"parameters":{}}}],"chat_template_kwargs":{"enable_thinking":true},"reasoning_effort":"high"}"#
         );
         assert!(!chat_body("m", &request, false).contains("reasoning_effort"));
+        // tool_choice none renders no tools (the package would render them
+        // anyway).
+        request.tool_choice = ToolChoice::None;
+        let none = chat_body("m", &request, true);
+        assert!(!none.contains("\"tools\"") && !none.contains("tool_choice"), "{none}");
     }
 
     #[test]
@@ -309,11 +342,40 @@ mod tests {
     fn tool_markup_is_gufo_json() {
         assert_eq!(
             tool_markup(
-                r#"[{"id":"x","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}}]"#
+                r#"[{"id":"x","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}}]"#,
+                false
             ),
             "<tool_call>\n{\"name\":\"f\",\"arguments\":{\"a\":1}}\n</tool_call>"
         );
-        assert_eq!(tool_markup(""), "");
+        assert_eq!(tool_markup("", false), "");
+    }
+
+    /// A call the package's reader returned at the end, for Qwen's parser
+    /// (upstream's `TestRawCalls`).
+    #[test]
+    fn tool_markup_spells_qwen_where_its_tags_can() {
+        let markup = |arguments: &str| {
+            let function = Value::object().with("name", "f").with("arguments", arguments);
+            let mut calls = Value::array();
+            calls.push(Value::object().with("function", function));
+            tool_markup(&calls.dump().unwrap(), true)
+        };
+        assert_eq!(
+            markup(r#"{"city":"Paris","n":3}"#),
+            "<tool_call>\n<function=f>\n<parameter=city>\nParis\n</parameter>\n<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>"
+        );
+        // What Qwen's tags cannot carry goes as the JSON body its parser
+        // also reads.
+        assert_eq!(
+            markup(r#""not json""#),
+            "<tool_call>\n{\"name\":\"f\",\"arguments\":\"not json\"}\n</tool_call>"
+        );
+        let delimiter = markup(r#"{"text":"a\n</parameter>\nb"}"#);
+        assert!(
+            !delimiter.contains("<parameter="),
+            "a value holding the closing delimiter: {delimiter}"
+        );
+        assert!(!markup(r#"{"a>b":1}"#).contains("<parameter="), "a key that would end its tag");
     }
 
     #[test]

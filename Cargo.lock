@@ -394,6 +394,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-cache",
  "gufo-formats",
+ "gufo-generation-parse",
  "gufo-gguf",
  "gufo-jpeg-decode",
  "gufo-json",

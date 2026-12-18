@@ -140,4 +140,9 @@ pub struct Capabilities {
     /// where they are, and keeps the rows of its captures in the session's
     /// pages where it can (Gufo #1308).
     pub shared_restore: bool,
+    /// Optional grid captures end where [`crate::Adapter::plan_prefill`]'s
+    /// passes end, or halfway through a pass of 8192 rows or more: the model
+    /// cannot stop inside a pass, so each capture there costs a pass of its
+    /// own (Loom: one device epoch per pass; Gufo #2089).
+    pub grid_on_pass_ends: bool,
 }

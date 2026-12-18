@@ -5,6 +5,7 @@ mod chat;
 mod error;
 mod host_budget;
 mod runner;
+mod tool_dialect;
 
 pub use chat::{
     ChatMessage, ChatRequest, ChatRole, ChatTool, ImageDetail, ImagePart, MessagePart,
@@ -32,3 +33,4 @@ pub use runner::{
     component_cache_hooks, default_advance_batch, default_decode_batch, default_decode_step,
     find_placeholder_run, prefix_input_identity, set_cache_log,
 };
+pub use tool_dialect::{DialectScan, ScannedArgument, ScannedCall, ToolDialect};

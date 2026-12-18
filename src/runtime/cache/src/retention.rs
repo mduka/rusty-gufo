@@ -95,8 +95,11 @@ pub fn grid_limit(ram_bytes: usize, private_bytes: usize) -> usize {
 
 /// Plans the captures of one prefill, querying the adapter once. Required
 /// stable/prompt/reused boundaries stay exact. Optional grids reuse a
-/// preceding pass end within 128 tokens; learned points and branch points
-/// coalesce with a planned capture within the existing 64-token slack.
+/// preceding pass end within 128 tokens; other optional captures inside a
+/// pass go where the adapter places them
+/// ([`Adapter::optional_capture_boundary`]). Learned points and branch
+/// points coalesce with a planned capture within the existing 64-token
+/// slack.
 pub fn plan_captures<A: Adapter + ?Sized>(
     adapter: &A,
     slot: &A::Slot,
@@ -146,28 +149,60 @@ pub fn plan_captures<A: Adapter + ?Sized>(
     add(r.stable, CheckpointPurpose::Prompt, true, &mut result);
     add(r.prompt, CheckpointPurpose::Prompt, true, &mut result);
     if r.grid && r.prompt != 0 {
+        let on_passes = adapter.capabilities().grid_on_pass_ends;
+        // Where an on-pass grid capture may end: each pass end, and halfway
+        // through a long pass, where one extra epoch keeps re-prefill after
+        // an edit short.
+        let mut stops = Vec::new();
+        if on_passes {
+            let mut start = r.reused;
+            for &end in &passes {
+                let half = (start + (end - start) / 2) / 2048 * 2048;
+                if half > start && half - start >= 4096 && end - half >= 4096 {
+                    stops.push(half);
+                }
+                stops.push(end);
+                start = end;
+            }
+        }
+        let ends = if on_passes { &stops } else { &passes };
         let grid = (r.prompt - 1) / 2048;
         let count = grid.min(4);
         let mut planned = 0;
-        let mut i = 1;
-        while i <= count && planned < r.grid_limit {
-            let mut position = (grid / count * i + grid % count * i / count) * 2048;
-            let pass = passes.partition_point(|&p| p <= position);
-            if pass != 0 {
-                let previous = passes[pass - 1];
-                if position - previous <= 128 && previous > r.reused && previous - r.reused >= 2048
-                {
-                    position = previous;
-                }
+        let mut snapped = 0;
+        for i in 1..=count {
+            if planned >= r.grid_limit {
+                break;
             }
+            let mut position = (grid / count * i + grid % count * i / count) * 2048;
+            let pass = ends.partition_point(|&p| p <= position);
+            let previous = pass.checked_sub(1).map(|pass| ends[pass]);
+            if let Some(previous) = previous.filter(|&previous| {
+                (on_passes || position - previous <= 128)
+                    && previous > r.reused
+                    && previous - r.reused >= 2048
+            }) {
+                position = previous;
+            } else if on_passes {
+                continue;
+            } else if passes.binary_search(&position).is_err() {
+                position = adapter.optional_capture_boundary(slot, position, r.prompt);
+            }
+            // Grid points that snap to one stop plan it once.
+            if on_passes && position == snapped {
+                continue;
+            }
+            snapped = position;
             if position > r.reused && position - r.reused >= 2048 && r.prompt - position > 128 {
                 add(position, CheckpointPurpose::Grid, false, &mut result);
                 planned += 1;
             }
-            i += 1;
         }
     }
     let learned = |mut position: Rows, result: &mut Vec<CaptureCandidate>| {
+        if passes.binary_search(&position).is_err() {
+            position = adapter.optional_capture_boundary(slot, position, r.prompt);
+        }
         if position < r.reused || position - r.reused < 512 {
             return;
         }

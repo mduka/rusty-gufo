@@ -17,6 +17,7 @@ use crate::sampling::{SamplingConfig, TokenLogprobs};
 use super::chat::ChatRequest;
 use super::error::{Error, Result};
 use super::host_budget::host_snapshot_ceiling_bytes;
+use super::tool_dialect::ToolDialect;
 
 /// The component cache's resources for a runner whose state is the
 /// adapter's slot.
@@ -746,6 +747,15 @@ pub trait TextModelRunner: Send + Sync + 'static {
     /// calls use it unless a schema needs the JSON fallback.
     fn tool_format(&self) -> ToolFormat {
         ToolFormat::Json
+    }
+
+    /// The runner's own dialect, for a call syntax [`Self::tool_format`] has
+    /// no built-in format for (`ToolDialectId` naming a registered
+    /// dialect). When set, the server parses calls with it instead of
+    /// [`Self::tool_format`]'s, and constrains them with its syntax unless
+    /// [`Self::tool_grammar_syntax`] names another.
+    fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+        None
     }
 
     /// For a runner that publishes [`Self::tool_format`] markup but whose

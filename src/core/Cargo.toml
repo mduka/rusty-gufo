@@ -24,6 +24,9 @@ gufo-formats.workspace = true
 gufo-mem.workspace = true
 gufo-gguf.workspace = true
 gufo-json.workspace = true
+# The calls a runner's own tool-call dialect scans (`text::ToolDialect`) in
+# the generation parser's types.
+gufo-generation-parse.workspace = true
 gufo-json-schema.workspace = true
 memchr.workspace = true
 unicode-normalization.workspace = true

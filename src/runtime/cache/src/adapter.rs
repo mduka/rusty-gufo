@@ -142,6 +142,16 @@ pub trait Adapter: Send + Sync + 'static {
     /// prefill passes, ending at `end`. No execution or state mutation.
     fn plan_prefill(&self, slot: &Self::Slot, first: Rows, end: Rows) -> Vec<Rows>;
 
+    /// Optional pure host query: where an optional capture planned at
+    /// `position`, inside a prefill pass of a prompt of `prompt` rows, goes.
+    /// An adapter whose passes cost about as much split as whole (a streamed
+    /// pass reads every uncached weight its rows use, however few they are)
+    /// returns the nearest boundary at or before it that its runner captures
+    /// in place, or 0 for none (`OptionalCaptureBoundary`, Gufo #2047).
+    fn optional_capture_boundary(&self, _slot: &Self::Slot, position: Rows, _prompt: Rows) -> Rows {
+        position
+    }
+
     /// Optional pure host prediction for a supported in-pass checkpoint. The
     /// actual capture must expose these exact coherent positions.
     fn prefill_checkpoint_positions(

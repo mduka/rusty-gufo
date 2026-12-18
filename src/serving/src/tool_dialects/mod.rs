@@ -1,9 +1,12 @@
 //! The tool-call dialects whose calls the server reads back from generated
 //! text: the built-in Qwen scanner and the scanners of the registered
 //! dialects (Gufo 0.39.0's `ext::ToolDialect`), DeepSeek's DSML, Gemma 4
-//! and Inkling 2. Each scanner reports calls exactly as written; the
-//! generation parser (gufo-generation-parse) applies the declared schemas.
+//! and Inkling 2, and a runner's own dialect
+//! ([`TextModelRunner::tool_dialect`](gufo_core::text::TextModelRunner::tool_dialect)).
+//! Each scanner reports calls exactly as written; the generation parser
+//! (gufo-generation-parse) applies the declared schemas.
 
+use gufo_core::text::ToolDialect;
 use gufo_generation_parse::config::DialectScan;
 
 pub mod deepseek;
@@ -12,11 +15,13 @@ pub mod inkling2;
 pub mod qwen;
 
 /// A registered dialect with its own call scanner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Dialect {
     DeepSeek,
     Gemma4,
     Inkling2,
+    /// The runner's own.
+    Runner(&'static dyn ToolDialect),
 }
 
 impl Dialect {
@@ -26,6 +31,7 @@ impl Dialect {
             Self::DeepSeek => &deepseek::MARKERS,
             Self::Gemma4 => &gemma4::MARKERS,
             Self::Inkling2 => &inkling2::MARKERS,
+            Self::Runner(dialect) => dialect.markers(),
         }
     }
 
@@ -36,6 +42,7 @@ impl Dialect {
             Self::DeepSeek => &deepseek::REASONING_MARKERS,
             Self::Gemma4 => &[],
             Self::Inkling2 => &inkling2::REASONING_MARKERS,
+            Self::Runner(dialect) => dialect.reasoning_markers(),
         }
     }
 
@@ -45,6 +52,7 @@ impl Dialect {
             Self::DeepSeek => &[],
             Self::Gemma4 => &gemma4::CLOSERS,
             Self::Inkling2 => &inkling2::CLOSERS,
+            Self::Runner(dialect) => dialect.closers(),
         }
     }
 
@@ -56,6 +64,7 @@ impl Dialect {
             Self::DeepSeek => deepseek::scan_tool_calls(text, markers, partial),
             Self::Gemma4 => gemma4::scan_tool_calls(text, markers, partial),
             Self::Inkling2 => inkling2::scan_tool_calls(text, markers, partial),
+            Self::Runner(dialect) => dialect.scan(text, markers, partial),
         }
     }
 }

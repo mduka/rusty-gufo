@@ -48,6 +48,7 @@ pub(crate) struct OptionsEx {
     pub logits: u32,
     pub elastic: u32,
     pub row_context: u64,
+    pub span_capacity: u32,
 }
 
 #[repr(C)]
@@ -115,12 +116,13 @@ const _: () = {
     assert!(offset_of!(Options, memory_bytes) == 24);
     assert!(offset_of!(Options, rows) == 32);
     assert!(offset_of!(Options, checkpoints) == 36);
-    assert!(size_of::<OptionsEx>() == 64);
+    assert!(size_of::<OptionsEx>() == 72);
     assert!(offset_of!(OptionsEx, struct_size) == 0);
     assert!(offset_of!(OptionsEx, base) == 8);
     assert!(offset_of!(OptionsEx, logits) == 48);
     assert!(offset_of!(OptionsEx, elastic) == 52);
     assert!(offset_of!(OptionsEx, row_context) == 56);
+    assert!(offset_of!(OptionsEx, span_capacity) == 64);
     assert!(size_of::<Info>() == 280);
     assert!(offset_of!(Info, model_id) == 0);
     assert!(offset_of!(Info, context_capacity) == 256);
@@ -247,5 +249,10 @@ api! {
         fn(*mut Embed, *const c_char, usize, c_int, *mut i32, usize, *mut usize) -> c_int;
     verify_batch = c"loom_text_embed_verify_batch":
         fn(*mut Embed, *const u32, usize, *const u32, *mut i32, *mut u32, *mut u32) -> c_int;
+    verify_batch_drafts = c"loom_text_embed_verify_batch_drafts":
+        fn(
+            *mut Embed, *const u32, usize, *const u32, *const i32, *const u32, *mut i32, *mut u32,
+            *mut u32
+        ) -> c_int;
     vocabulary_size = c"loom_text_embed_vocabulary_size": fn(*mut Embed) -> i32;
 }

@@ -16,16 +16,20 @@ use gufo_core::json_constraint::{
 use gufo_core::sampling::{ReasoningBudget, SamplingConfig, SamplingOverrides, TextModelPreset};
 use gufo_core::text::{
     CancellationCheck, ChatMessage, ChatRequest, ChatRole, ChatTool, ComponentCacheResources,
-    ErrorKind, InitialOutputState, NoPromptContext, OutputGrammar, ReasoningMarkup,
+    DialectScan, ErrorKind, InitialOutputState, NoPromptContext, OutputGrammar, ReasoningMarkup,
     ReasoningOptions, ReasoningTags, Result, Sampler, TextDecodeSelection, TextExecutionPlan,
     TextModelRunner, TextPrefillStep, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextRunnerState, TextSchedulingProfile, Token, ToolCall, ToolChoice,
+    TextRunnerState, TextSchedulingProfile, Token, ToolCall, ToolChoice, ToolDialect,
 };
 use gufo_serve::backend::{self, FinishReason, TextGenerationBackend, TokenPiece};
+use gufo_serve::generation_parse::{
+    GeneratedCall, dialect_generation_markup, parse_generated_text, parse_setup,
+};
 use gufo_serve::pool::TextRunnerPool;
 use gufo_serve::sched::PREFILL_UNIT_TOKENS;
 use gufo_serve::scheduled_backend::{self, ScheduledBackend};
 use gufo_serve::scheduler::TextSchedulerPolicy;
+use gufo_serve::tool_dialects::Dialect;
 
 use fake_cache::{
     FakeCacheOptions, ObservedAdapter, ObservedSlot, Observer, SlotFields,
@@ -36,6 +40,8 @@ use fake_cache::{
 /// the messages' content with their server framing.
 struct EchoRunner {
     tool_format: ToolFormat,
+    /// The runner's own dialect ([`TextModelRunner::tool_dialect`]).
+    dialect: Option<&'static dyn ToolDialect>,
     /// The call syntax grammars constrain, beside the published format.
     grammar_syntax: Option<ToolSyntax>,
     /// Output starts in reasoning, and `<think>`, `</think>` and `\n</think>`
@@ -78,6 +84,7 @@ impl Default for EchoRunner {
     fn default() -> Self {
         Self {
             tool_format: ToolFormat::Json,
+            dialect: None,
             grammar_syntax: None,
             reasoning: false,
             opens: false,
@@ -239,6 +246,10 @@ impl TextModelRunner for EchoRunner {
 
     fn tool_format(&self) -> ToolFormat {
         self.tool_format
+    }
+
+    fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+        self.dialect
     }
 
     fn tool_grammar_syntax(&self, _: &ChatRequest) -> Option<ToolSyntax> {
@@ -1121,4 +1132,66 @@ fn inkling2_grammars() {
     ] {
         assert!(!accepts(grammar, &text), "banned: {text}");
     }
+}
+
+/// A runner's own dialect (Loom's scanned formats; Gufo's `ToolDialectId`
+/// naming a registered dialect): requests are constrained in its syntax,
+/// without the JSON-call instruction, and output is parsed with its
+/// scanner.
+#[test]
+fn a_runners_own_dialect_constrains_and_parses() {
+    struct Own;
+    impl ToolDialect for Own {
+        fn id(&self) -> &str {
+            "own"
+        }
+        fn markers(&self) -> &'static [&'static str] {
+            &["<|tool_call>"]
+        }
+        fn syntax(&self) -> &ToolSyntax {
+            ToolFormat::Gemma4.syntax().expect("a native syntax")
+        }
+        fn scan(&self, text: &[u8], markers: &[&[u8]], partial: bool) -> DialectScan {
+            Dialect::Gemma4.scan(text, markers, partial)
+        }
+    }
+    static OWN: Own = Own;
+    let runner = Arc::new(EchoRunner { dialect: Some(&OWN), ..EchoRunner::default() });
+    let pool = Arc::new(TextRunnerPool::new(runner.clone(), 1, None).expect("pool"));
+    let backend: Arc<dyn TextGenerationBackend> =
+        Arc::new(ScheduledBackend::new(pool, TextSchedulerPolicy::default()).expect("backend"));
+    let mut request = chat("go");
+    request.tool_choice = ToolChoice::Required;
+    request.tools = vec![ChatTool {
+        name: "record".into(),
+        parameters_json: r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}"#.into(),
+        ..ChatTool::default()
+    }];
+    let mut generation =
+        backend::start_chat(&backend, &request, 4096, &SamplingConfig::default(), None, false)
+            .expect("start");
+    assert_eq!(generation.tool_dialect().map(|dialect| dialect.id()), Some("own"));
+    assert_eq!(generation.wait(None).expect("wait").text, b"go", "no JSON-call instruction");
+    let constraint = runner.constraint.lock().expect("constraint").take().expect("a grammar");
+    let call = r#"<|tool_call>call:record{text:<|"|>hi<|"|>}<tool_call|>"#;
+    assert!(accepts(constraint.grammar(), call), "the dialect's syntax");
+    assert!(
+        !accepts(
+            constraint.grammar(),
+            r#"<tool_call>{"name":"record","arguments":{"text":"hi"}}</tool_call>"#
+        ),
+        "not the JSON envelope"
+    );
+    let setup = parse_setup(
+        &request,
+        InitialOutputState::Content,
+        ReasoningMarkup::default(),
+        false,
+        dialect_generation_markup(&OWN),
+    );
+    let parsed = parse_generated_text(&setup, call.as_bytes(), true).expect("parse");
+    assert_eq!(
+        parsed.calls,
+        [GeneratedCall { name: "record".into(), arguments: r#"{"text":"hi"}"#.into() }]
+    );
 }

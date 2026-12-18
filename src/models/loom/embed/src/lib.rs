@@ -41,6 +41,10 @@ pub const HRX_LOOM: &str = env!("GUFO_LOOM_HRX_LOOM");
 /// The library's file name.
 pub const LIBRARY: &str = "libloom_text_embed.so";
 
+/// Token slots per row of a drafted epoch: its outputs, and the proposals a
+/// row brings to [`TextEmbed::verify_batch_drafts`] (`drafts[16 * i ...]`).
+pub const DRAFT_SLOTS: usize = 16;
+
 /// An explicit library path, tried alone when set (for development against
 /// a runtime outside the install layout).
 pub const LIBRARY_VARIABLE: &str = "GUFO_LOOM_LIBRARY";
@@ -91,6 +95,9 @@ pub struct OpenOptions {
     /// Sizes the KV pool for every row at this context; zero keeps the
     /// default.
     pub row_context: u64,
+    /// Nonzero: the spans one epoch holds (at least rows, at most the
+    /// package's prefill capacity). Zero: one span per row.
+    pub span_capacity: u32,
 }
 
 /// `loom_text_embed_info_t`.
@@ -271,6 +278,18 @@ pub trait TextEmbed: Send + 'static {
     fn decode_batch_tokens(&mut self, rows: &[u32], tokens: &[i32]) -> Result<()>;
     /// One drafted epoch, accepting at most `limits[i]` new selections.
     fn verify_batch(&mut self, rows: &[u32], limits: &[u32]) -> Result<Vec<Verified>>;
+    /// [`Self::verify_batch`] where a row may bring its own proposals
+    /// (copied from its context): a drafted row (`limits[i] > 0`) with
+    /// `draft_counts[i] > 0` verifies `drafts[DRAFT_SLOTS * i ..]` (at most
+    /// the draft depth of them) instead of the device drafter's, accepting
+    /// at most `min(limits[i], draft_counts[i] + 1)` new selections.
+    fn verify_batch_drafts(
+        &mut self,
+        rows: &[u32],
+        limits: &[u32],
+        drafts: &[i32],
+        draft_counts: &[u32],
+    ) -> Result<Vec<Verified>>;
 
     fn row_pin(&mut self, row: u32) -> Result<Option<Self::Checkpoint>>;
     /// Restores the row; `false` when pool capacity is short.

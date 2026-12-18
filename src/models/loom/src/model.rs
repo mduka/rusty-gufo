@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_core::json::{self, Value};
@@ -105,12 +106,60 @@ pub struct LoomOptions {
     pub draft_model: Option<PathBuf>,
 }
 
+/// Retained checkpoints by the ID their cache payload names, each with the
+/// use clock when it was captured or last restored.
+pub(crate) struct Checkpoints<C> {
+    retained: HashMap<u64, (C, u64)>,
+    next_id: u64,
+    clock: u64,
+}
+
+impl<C> Default for Checkpoints<C> {
+    fn default() -> Self {
+        Self { retained: HashMap::new(), next_id: 1, clock: 0 }
+    }
+}
+
+impl<C> Checkpoints<C> {
+    /// Keeps a checkpoint a cache payload names; its ID (`Keep`).
+    pub fn keep(&mut self, checkpoint: C) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.clock += 1;
+        self.retained.insert(id, (checkpoint, self.clock));
+        id
+    }
+
+    /// A checkpoint a restore is about to use: it becomes the most recently
+    /// used (`Use`).
+    pub fn use_checkpoint(&mut self, id: u64) -> Option<&C> {
+        let (checkpoint, used) = self.retained.get_mut(&id)?;
+        self.clock += 1;
+        *used = self.clock;
+        Some(checkpoint)
+    }
+
+    /// Takes out the least recently used one: captured or restored last
+    /// longest ago.
+    fn take_least_recent(&mut self) -> Option<C> {
+        let (&id, _) = self.retained.iter().min_by_key(|(_, (_, used))| *used)?;
+        self.take(id)
+    }
+
+    fn take(&mut self, id: u64) -> Option<C> {
+        self.retained.remove(&id).map(|(checkpoint, _)| checkpoint)
+    }
+
+    fn drain(&mut self) -> Vec<C> {
+        self.retained.drain().map(|(_, (checkpoint, _))| checkpoint).collect()
+    }
+}
+
 /// What the model lock guards: the package handle, the checkpoints Gufo's
 /// cache names, and the runner state Gufo serializes on the same mutex.
 pub(crate) struct Inner<E: TextEmbed> {
     pub embed: E,
-    checkpoints: HashMap<u64, E::Checkpoint>,
-    next_checkpoint: u64,
+    pub checkpoints: Checkpoints<E::Checkpoint>,
     /// The package's reasoning close, learned from output when templates
     /// hide it.
     pub close_tokens: Vec<i32>,
@@ -122,33 +171,34 @@ pub(crate) struct Inner<E: TextEmbed> {
 impl<E: TextEmbed> Inner<E> {
     /// Keeps a checkpoint a cache payload names; its ID.
     pub fn keep(&mut self, checkpoint: E::Checkpoint) -> u64 {
-        let id = self.next_checkpoint;
-        self.next_checkpoint += 1;
-        self.checkpoints.insert(id, checkpoint);
-        id
+        self.checkpoints.keep(checkpoint)
     }
 
-    /// Restores `row` from checkpoint `id`; false when it is gone or pool
-    /// capacity is short.
-    pub fn restore(&mut self, row: u32, id: u64) -> Result<bool> {
-        let Some(checkpoint) = self.checkpoints.get(&id) else {
+    /// Restores `row` from checkpoint `id`, which becomes the most recently
+    /// used; false when it is gone or pool capacity is short. The runtime's
+    /// result, for [`LoomModel::run`].
+    pub fn restore(&mut self, row: u32, id: u64) -> gufo_loom_embed::Result<bool> {
+        let Some(checkpoint) = self.checkpoints.use_checkpoint(id) else {
             return Ok(false);
         };
-        check(self.embed.row_restore(row, checkpoint), "restore")
+        self.embed.row_restore(row, checkpoint)
     }
 
-    /// Releases the oldest retained checkpoint (its cache entry then
-    /// misses); false when none is left (`ReleaseOldest`).
-    pub fn release_oldest(&mut self) -> bool {
-        let Some(&oldest) = self.checkpoints.keys().min() else {
+    /// Releases the least recently used retained checkpoint, captured or
+    /// restored last longest ago (its cache entry then misses); false when
+    /// none is left. Used when the device pool cannot back a row. A prefix
+    /// every request restores, such as a shared system prompt, stays
+    /// (`ReleaseLeastRecent`).
+    pub fn release_least_recent(&mut self) -> bool {
+        let Some(checkpoint) = self.checkpoints.take_least_recent() else {
             return false;
         };
-        self.release(oldest);
+        self.embed.checkpoint_release(checkpoint);
         true
     }
 
     pub fn release(&mut self, id: u64) {
-        if let Some(checkpoint) = self.checkpoints.remove(&id) {
+        if let Some(checkpoint) = self.checkpoints.take(id) {
             self.embed.checkpoint_release(checkpoint);
         }
     }
@@ -156,8 +206,7 @@ impl<E: TextEmbed> Inner<E> {
 
 impl<E: TextEmbed> Drop for Inner<E> {
     fn drop(&mut self) {
-        let checkpoints: Vec<_> = self.checkpoints.drain().map(|(_, c)| c).collect();
-        for checkpoint in checkpoints {
+        for checkpoint in self.checkpoints.drain() {
             self.embed.checkpoint_release(checkpoint);
         }
     }
@@ -183,6 +232,14 @@ pub(crate) fn check<T>(result: gufo_loom_embed::Result<T>, what: &str) -> Result
     result.map_err(|error| Error::runtime(format!("loom: {what}: {}", error.message())))
 }
 
+/// Loom refused the call before submitting any work: the status codes of
+/// its plan and reservation checks. The model stays usable (`Refused`).
+fn refused(error: &str) -> bool {
+    ["INVALID_ARGUMENT", "OUT_OF_RANGE", "FAILED_PRECONDITION", "RESOURCE_EXHAUSTED"]
+        .iter()
+        .any(|code| error.contains(code))
+}
+
 /// One opened package; every Loom call is serialized on its lock.
 pub struct LoomModel<E: TextEmbed> {
     // Dropped first: Loom closes the package before its private directory
@@ -194,7 +251,10 @@ pub struct LoomModel<E: TextEmbed> {
     draft_depth: u32,
     logits: LogitsInfo,
     chat_config: Option<Value>,
+    extra_stops: Vec<i32>,
     fingerprint: String,
+    /// A [`Self::run`] call failed: the model can no longer serve.
+    failed: AtomicBool,
 }
 
 impl<E: TextEmbed> LoomModel<E> {
@@ -253,8 +313,29 @@ impl<E: TextEmbed> LoomModel<E> {
             } else {
                 u64::from(u32::MAX)
             },
+            span_capacity: 0,
         };
-        let mut embed = match runtime.open(&open) {
+        let mut opened = runtime.open(&open);
+        // Loom's compiler can reject a package's kernels at a small span
+        // count that a wider one compiles (Qwen4 35B-A3B at 3 or 4 sessions:
+        // TARGET/034 in head_q6_k_wmma_m32). One epoch never holds more
+        // spans than rows, so more capacity only pads the per-span regions:
+        // retry once with a multiple of 8.
+        let rows = open.rows;
+        let wider = rows.div_ceil(8) * 8;
+        if let Err(error) = &opened
+            && wider > rows
+            && error.message().contains("TARGET/")
+        {
+            warn(&format!(
+                "the package's kernels do not compile for {rows} sessions ({}); opening with \
+                 room for {wider}",
+                error.message()
+            ));
+            open.span_capacity = wider;
+            opened = runtime.open(&open);
+        }
+        let mut embed = match opened {
             Ok(embed) => embed,
             Err(error) if open.logits => {
                 // A package whose state cannot return rows still serves.
@@ -289,19 +370,50 @@ impl<E: TextEmbed> LoomModel<E> {
         Ok(Self {
             inner: Mutex::new(Inner {
                 embed,
-                checkpoints: HashMap::new(),
-                next_checkpoint: 1,
+                checkpoints: Checkpoints::default(),
                 close_tokens: Vec::new(),
                 recent_reasoning: Vec::new(),
             }),
             chat_config: load_chat_config(Path::new(path)),
+            extra_stops: load_extra_stops(Path::new(path)),
             fingerprint: package_fingerprint(Path::new(path), &package.preset),
             _package: package,
             releases: Arc::new(Releases::default()),
             info,
             draft_depth,
             logits,
+            failed: AtomicBool::new(false),
         })
+    }
+
+    /// [`check`] for calls that run the text model's device work: row
+    /// reservations and resets, epochs, logits, checkpoint pins and restores
+    /// (`Run`). Checkpoint images and image projection keep `check`: they
+    /// commit memory or run a separate component outside the model's
+    /// epochs, so their failure does not show that the model failed. Loom
+    /// refuses an invalid plan or a reservation with the codes [`refused`]
+    /// lists; any other failure ends the model, which keeps the failed work
+    /// for its destruction, so every later call fails too. The model then
+    /// reports itself lost ([`Self::failed`]), and the server stops serving
+    /// it, as loom-serve retires a failed registration. A failure reported
+    /// with a refusal code (device memory exhausted during submitted work)
+    /// still goes unnoticed: the runtime returns only the status text.
+    pub(crate) fn run<T>(&self, result: gufo_loom_embed::Result<T>, what: &str) -> Result<T> {
+        result.map_err(|error| {
+            let error = error.message();
+            if !refused(error) && !self.failed.swap(true, Ordering::AcqRel) {
+                eprintln!(
+                    "loom: error: the model failed ({what}: {error}); it cannot serve until \
+                     restarted"
+                );
+            }
+            Error::runtime(format!("loom: {what}: {error}"))
+        })
+    }
+
+    /// A [`Self::run`] call failed: the model can no longer serve.
+    pub fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// The model lock; checkpoints whose payloads died are released first.
@@ -325,6 +437,15 @@ impl<E: TextEmbed> LoomModel<E> {
     /// package has no drafter or --speculative off turned it off.
     pub fn draft_depth(&self) -> u32 {
         self.draft_depth
+    }
+
+    /// Tokens beside the package's stop token that end a response
+    /// (llm_config.json `extra_eos_ids`, as llama.cpp's end-of-generation
+    /// tokens): Loom's sampler stops only at the stop token, so the runner
+    /// ends the response at these itself. Gemma 4 writes `<|tool_response>`
+    /// after its calls, then `<eos>` (`ExtraStop`).
+    pub fn extra_stop(&self, id: i32) -> bool {
+        self.extra_stops.contains(&id)
     }
 
     /// The logits capability of this load (`enabled`: rows can be read).
@@ -356,6 +477,20 @@ fn load_chat_config(path: &Path) -> Option<Value> {
     let text = std::fs::read(manifest.parent()?.join("llm_config.json")).ok()?;
     let config = json::parse(&text).ok()?;
     config.find("chat").filter(|chat| chat.is_object()).cloned()
+}
+
+/// llm_config.json's `extra_eos_ids`; none without the file
+/// (`LoadExtraStops`).
+fn load_extra_stops(path: &Path) -> Vec<i32> {
+    let config = manifest_path(path)
+        .and_then(|manifest| std::fs::read(manifest.parent()?.join("llm_config.json")).ok())
+        .and_then(|text| json::parse(&text).ok());
+    let Some(extra) =
+        config.as_ref().and_then(|c| c.find("extra_eos_ids")).filter(|e| e.is_array())
+    else {
+        return Vec::new();
+    };
+    extra.items().iter().filter(|id| id.is_number()).map(|id| id.as_size(0) as i32).collect()
 }
 
 /// The card declares `llm.logits` (the package carries the readback).

@@ -487,6 +487,12 @@ pub struct FakeAdapter {
     fail_transfer: AtomicBool,
     invalidations: AtomicUsize,
     prefill_pass_rows: AtomicU64,
+    /// Optional captures stay this many rows before the prompt's end (0:
+    /// any; [`FakeAdapter::set_capture_margin`]).
+    capture_margin: AtomicU64,
+    /// [`Capabilities::grid_on_pass_ends`]
+    /// ([`FakeAdapter::set_grid_on_pass_ends`]).
+    grid_on_pass_ends: AtomicBool,
     slot_accounts: Mutex<Option<SlotAccounts>>,
     /// Takes restore sources in place ([`FakeAdapter::set_shared_restore`]),
     /// and the rows it took and loaded so far.
@@ -524,6 +530,8 @@ impl FakeAdapter {
             fail_transfer: AtomicBool::new(false),
             invalidations: AtomicUsize::new(0),
             prefill_pass_rows: AtomicU64::new(2048),
+            capture_margin: AtomicU64::new(0),
+            grid_on_pass_ends: AtomicBool::new(false),
             slot_accounts: Mutex::new(None),
             shared_restore: AtomicBool::new(false),
             taken_rows: AtomicU64::new(0),
@@ -690,6 +698,16 @@ impl FakeAdapter {
         }
         self.prefill_pass_rows.store(rows, Ordering::Relaxed);
         Ok(())
+    }
+
+    pub fn set_grid_on_pass_ends(&self, on: bool) {
+        self.grid_on_pass_ends.store(on, Ordering::Relaxed);
+    }
+
+    /// Optional captures stay `margin` rows before the prompt's end (0:
+    /// any).
+    pub fn set_capture_margin(&self, margin: Rows) {
+        self.capture_margin.store(margin, Ordering::Relaxed);
     }
 
     pub fn set_execution_complete(&self, slot: &FakeSlot, complete: bool) {
@@ -960,6 +978,7 @@ impl Adapter for FakeAdapter {
             continuation: true,
             persistent_encoding: true,
             shared_restore: self.shared_restore.load(Ordering::Relaxed),
+            grid_on_pass_ends: self.grid_on_pass_ends.load(Ordering::Relaxed),
         }
     }
 
@@ -1074,6 +1093,14 @@ impl Adapter for FakeAdapter {
             result.push(first);
         }
         result
+    }
+
+    fn optional_capture_boundary(&self, _slot: &FakeSlot, position: Rows, prompt: Rows) -> Rows {
+        match self.capture_margin.load(Ordering::Relaxed) {
+            0 => position,
+            margin if prompt < margin => 0,
+            margin => position.min(prompt - margin),
+        }
     }
 
     fn prefill_checkpoint_positions(

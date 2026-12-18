@@ -52,16 +52,25 @@ Useful options:
 - `--speculative off` (`gufo serve llm`): decode without the package's
   drafter. A package with one drafts by default.
 
+A package with a drafter verifies proposals on the device. When a
+response repeats an earlier stretch of its context (the prompt-lookup rules
+of the built-in models), rusty-gufo proposes the copied tokens instead of
+the drafter's; Loom verifies them as it verifies its own, so the output is
+unchanged. The metrics count copied proposals as drafts, with `lookup` as
+their subset. Whether copies pay depends on the package (they speed up
+Qwen3.5's DFlash drafter, not Qwen4's MTP drafter), so the runner copies
+only in epochs of one row and measures: runs of copying and drafting epochs
+are compared by output tokens per millisecond, and copies back off where
+they lose.
+
 ## The Loom runtime
 
 The runtime library is not built by Cargo. Build it from hrx-system v0.3.0
-(`e2c41a72`, the release loom-fun packages target, with Gufo v0.42.0's
+(`e2c41a72`, the release loom-fun packages target, with Gufo v0.43.0's
 `src/models/loom/embed` sources and `-DLOOM_IMPORT_CXX=ON`, which packages
 with C++ program sources need), then let rusty-gufo find it. A runtime built
-from earlier embed sources keeps only the first 16 bytes of the preset's
-sampling record when a request needs logits: the presence, frequency and
-repeat penalties and min-p of a 32-byte record are lost, and a package may
-ignore the short record altogether (Gufo #1606). When the hrx-system
+from earlier embed sources lacks `loom_text_embed_verify_batch_drafts`
+(Gufo #2079) and does not load: build it again. When the hrx-system
 revision or the embed sources change, build it again in an empty build
 directory: objects of the previous revision would otherwise pass as up to
 date, or stay behind (Gufo #1675). It is looked for, in order:
@@ -99,13 +108,18 @@ first one it lists that is not another GPU's `chat-` preset, with a warning.
 
 - Strict tools, JSON schemas, logprobs, min-p and penalties need a package
   built with logits (`llm.logits`). Without them, requests are served
-  unconstrained on the device sampler.
+  unconstrained on the device sampler, and the log says so once per load,
+  the first time a request needs them.
 - Tool grammars follow the package's own call syntax (`chat.call_format` in
   its llm_config.json: Qwen XML, hermes, GLM, Gemma 4, harmony, Llama JSON,
   pythonic or Glimmer). With `tool_choice: "auto"`, harmony and Glimmer
   calls are not constrained, because their call headers start like an
   answer; `required` and named choices are. A package without tool calls
   serves tool requests unconstrained.
+- Tool calls in Qwen XML, hermes, Gemma 4 and Inkling 2 syntax stream as
+  the model writes them (argument deltas), read by rusty-gufo's parsers;
+  calls in other formats arrive whole at the end of the response, as the
+  package's output parser reads them.
 - Greedy output can differ from loom-serve at near-ties, because Loom's
   results depend on batch shape.
 

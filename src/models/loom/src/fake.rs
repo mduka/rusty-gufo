@@ -7,8 +7,8 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_loom_embed::{
-    CheckpointInfo, Error, Gpu, ImageLayout, Info, LogitsInfo, MemoryInfo, OpenOptions, Prepared,
-    Result, Runtime, TextEmbed, Verified,
+    CheckpointInfo, DRAFT_SLOTS, Error, Gpu, ImageLayout, Info, LogitsInfo, MemoryInfo,
+    OpenOptions, Prepared, Result, Runtime, TextEmbed, Verified,
 };
 
 pub const BYTES: i32 = 256;
@@ -39,6 +39,20 @@ pub struct FakeState {
     pub reasoning_close: String,
     /// Verified tokens per step of the package's drafter; 0 without one.
     pub draft_depth: u32,
+    /// Nonempty: a decode epoch fails with this error, as Loom formats it.
+    pub decode_error: String,
+    /// The output reader withholds tool calls from this marker on, as
+    /// packages' readers do.
+    pub withhold_calls: bool,
+    pub call_marker: String,
+    /// The document a request naming Q7copy9 renders in its prompt.
+    pub copy_text: String,
+    /// Opening with fewer epoch spans fails as Loom's compiler rejects a
+    /// kernel; the spans the last open asked for.
+    pub reject_spans_below: u32,
+    pub opened_spans: u32,
+    /// Checkpoints released, in order.
+    pub released: Vec<FakeCheckpoint>,
 }
 
 impl Default for FakeState {
@@ -49,6 +63,13 @@ impl Default for FakeState {
             declares_logits: true,
             reasoning_close: "</think>".into(),
             draft_depth: 0,
+            decode_error: String::new(),
+            withhold_calls: false,
+            call_marker: "<tool_call>".into(),
+            copy_text: String::new(),
+            reject_spans_below: 0,
+            opened_spans: 0,
+            released: Vec::new(),
         }
     }
 }
@@ -84,6 +105,14 @@ impl Runtime for FakeRuntime {
 
     fn open(&self, options: &OpenOptions) -> Result<FakeEmbed> {
         let rows = if options.rows == 0 { 4 } else { options.rows };
+        let spans = rows.max(options.span_capacity);
+        self.state().opened_spans = spans;
+        if spans < self.state().reject_spans_below {
+            return Err(Error::new(
+                "compilation.c:70: INVALID_ARGUMENT; head.loom:1:1: TARGET/034: target rejected \
+                 'cfg.cond_br'",
+            ));
+        }
         Ok(FakeEmbed {
             rows: (0..rows).map(|_| Row::default()).collect(),
             logits: options.logits && self.state().declares_logits,
@@ -121,11 +150,15 @@ pub struct FakeEmbed {
 
 pub struct FakeRequest {
     logits: bool,
+    /// The output reader's response so far and the bytes it released.
+    output: Mutex<(Vec<u8>, usize)>,
 }
 
 pub struct FakeDecoder;
 
-pub struct FakeCheckpoint;
+/// A checkpoint the fake runtime names by a number of the test's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FakeCheckpoint(pub u32);
 
 impl FakeEmbed {
     fn state(&self) -> MutexGuard<'_, FakeState> {
@@ -147,8 +180,14 @@ impl FakeEmbed {
     }
 
     fn render(&self, body: &str) -> String {
+        if body.contains("Q7shared9") {
+            return format!("BODY:{body}"); // every message shapes the rendering
+        }
         if body.contains("Q7reasoning9") {
             return format!("<|a|>Q7reasoning9{}Q7answer9", self.state().reasoning_close);
+        }
+        if body.contains("Q7copy9") {
+            return format!("<doc>{}</doc>", self.state().copy_text);
         }
         format!("PROMPT:{}", body.get(..8).unwrap_or(body))
     }
@@ -161,6 +200,48 @@ impl FakeEmbed {
     fn step(&mut self, row: u32, token: i32) {
         self.rows[row as usize].position += 1;
         self.select(row, token);
+    }
+
+    /// `verify_batch`, or `verify_batch_drafts` with `drafts`: each row
+    /// consumes its pending token, then each proposal the model's next
+    /// selection matches, in one recorded epoch.
+    fn verify(
+        &mut self,
+        rows: &[u32],
+        limits: &[u32],
+        drafts: Option<(&[i32], &[u32])>,
+    ) -> Result<Vec<Verified>> {
+        let depth = self.state().draft_depth;
+        if depth == 0 {
+            return Err(Error::new("no drafting"));
+        }
+        let mut epoch = Epoch::default();
+        let mut verified = Vec::with_capacity(rows.len());
+        for (i, &row) in rows.iter().enumerate() {
+            let proposed = match drafts {
+                Some((_, counts)) if limits[i] != 0 => counts[i].min(depth).min(limits[i] - 1),
+                _ => 0,
+            };
+            let mut tokens = Vec::new();
+            loop {
+                let token = self.rows[row as usize].pending;
+                self.step(row, token);
+                epoch.rows.push(row);
+                epoch.exported.push(self.rows[row as usize].valid);
+                let pending = self.rows[row as usize].pending;
+                tokens.push(pending);
+                let n = tokens.len();
+                if n > proposed as usize
+                    || drafts.is_none_or(|(drafts, _)| pending != drafts[DRAFT_SLOTS * i + n - 1])
+                {
+                    break;
+                }
+            }
+            let consumed = tokens.len() as u32;
+            verified.push(Verified { tokens, consumed });
+        }
+        self.state().epochs.push(epoch);
+        Ok(verified)
     }
 }
 
@@ -219,6 +300,7 @@ impl TextEmbed for FakeEmbed {
             tokens,
             request: request.then(|| FakeRequest {
                 logits: body.contains("\"logits\":true") || body.contains("\"logits\": true"),
+                output: Mutex::default(),
             }),
         })
     }
@@ -246,14 +328,40 @@ impl TextEmbed for FakeEmbed {
         Err(Error::new("no images"))
     }
 
+    /// Text passes through. With `withhold_calls`, as a package's reader:
+    /// tool syntax from the call marker on is withheld, and so is a tail
+    /// that may still become the marker.
     fn output_feed(
         &mut self,
-        _request: &FakeRequest,
+        request: &FakeRequest,
         text: &[u8],
-        _last: bool,
+        last: bool,
         capacity: usize,
     ) -> Result<Vec<u8>> {
-        Ok(text[..text.len().min(capacity)].to_vec())
+        let marker = self.state().call_marker.clone().into_bytes();
+        if !self.state().withhold_calls {
+            return Ok(text[..text.len().min(capacity)].to_vec());
+        }
+        let mut output = request.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let (response, released) = &mut *output;
+        response.extend_from_slice(text);
+        let mut settled = response
+            .windows(marker.len())
+            .position(|window| window == marker.as_slice())
+            .unwrap_or(response.len());
+        if settled == response.len() && !last {
+            for k in (1..=(marker.len() - 1).min(response.len())).rev() {
+                if response.ends_with(&marker[..k]) {
+                    settled -= k;
+                    break;
+                }
+            }
+        }
+        let settled = settled.max(*released);
+        let size = (settled - *released).min(capacity);
+        let out = response[*released..*released + size].to_vec();
+        *released += size;
+        Ok(out)
     }
 
     fn output_close(&mut self, _request: &FakeRequest, _capacity: usize) -> Result<Vec<u8>> {
@@ -365,6 +473,10 @@ impl TextEmbed for FakeEmbed {
     }
 
     fn row_decode(&mut self, row: u32) -> Result<()> {
+        let error = self.state().decode_error.clone();
+        if !error.is_empty() {
+            return Err(Error::new(error));
+        }
         let token = self.rows[row as usize].pending;
         self.step(row, token);
         self.epoch(&[row], false, false);
@@ -422,18 +534,20 @@ impl TextEmbed for FakeEmbed {
     /// A drafter that never gets a draft accepted: each row consumes its
     /// pending token and emits only the next selection, as one recorded
     /// epoch.
-    fn verify_batch(&mut self, rows: &[u32], _limits: &[u32]) -> Result<Vec<Verified>> {
-        if self.state().draft_depth == 0 {
-            return Err(Error::new("no drafting"));
-        }
-        let mut verified = Vec::with_capacity(rows.len());
-        for &row in rows {
-            let token = self.rows[row as usize].pending;
-            self.step(row, token);
-            verified.push(Verified { tokens: vec![self.rows[row as usize].pending], consumed: 1 });
-        }
-        self.epoch(rows, false, false);
-        Ok(verified)
+    fn verify_batch(&mut self, rows: &[u32], limits: &[u32]) -> Result<Vec<Verified>> {
+        self.verify(rows, limits, None)
+    }
+
+    /// The fake drafter proposes nothing the model keeps; copied proposals
+    /// are verified greedily against the scripted model, as on device.
+    fn verify_batch_drafts(
+        &mut self,
+        rows: &[u32],
+        limits: &[u32],
+        drafts: &[i32],
+        draft_counts: &[u32],
+    ) -> Result<Vec<Verified>> {
+        self.verify(rows, limits, Some((drafts, draft_counts)))
     }
 
     fn row_pin(&mut self, _row: u32) -> Result<Option<FakeCheckpoint>> {
@@ -444,7 +558,9 @@ impl TextEmbed for FakeEmbed {
         Ok(false)
     }
 
-    fn checkpoint_release(&mut self, _checkpoint: FakeCheckpoint) {}
+    fn checkpoint_release(&mut self, checkpoint: FakeCheckpoint) {
+        self.state().released.push(checkpoint);
+    }
 
     fn checkpoint_export(
         &mut self,

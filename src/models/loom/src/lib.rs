@@ -32,6 +32,7 @@ mod runner;
 mod runner_tests;
 pub mod source;
 mod state;
+pub mod tool_scan;
 
 pub use gufo_loom_embed as embed;
 pub use model::{LoomModel, LoomOptions, SpeculativeBackend, probe};

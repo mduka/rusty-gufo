@@ -12,7 +12,7 @@ use gufo_core::json;
 use gufo_core::json_constraint::{JsonConstraint, ToolFormat};
 use gufo_core::text::{
     ChatRequest, Error, GenerationErrorCode, InitialOutputState, ReasoningMarkup, Result,
-    ToolChoice,
+    ToolChoice, ToolDialect,
 };
 use gufo_generation_parse::config::{DialectScan, Envelope, QwenScan, Unsatisfied};
 use gufo_generation_parse::parse::{emit_final, parse};
@@ -148,6 +148,12 @@ pub fn select_generation_markup(format: Option<ToolFormat>) -> GenerationMarkup 
         Some(ToolFormat::Gemma4) => registered(Dialect::Gemma4),
         Some(ToolFormat::Inkling2) => registered(Dialect::Inkling2),
     }
+}
+
+/// The markup of a request admitted with a runner's own dialect
+/// (`SelectToolMarkup` of a registered identity).
+pub fn dialect_generation_markup(dialect: &'static dyn ToolDialect) -> GenerationMarkup {
+    registered(Dialect::Runner(dialect))
 }
 
 fn registered(dialect: Dialect) -> GenerationMarkup {

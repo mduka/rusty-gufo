@@ -13,7 +13,7 @@ use gufo_cache::{
 };
 use gufo_loom_embed::{CheckpointInfo, TextEmbed};
 
-use crate::model::{CHECKPOINTS, LoomModel, Releases};
+use crate::model::{CHECKPOINTS, LoomModel, Releases, check};
 use crate::state::{Images, LoomState, RowPool};
 
 type CacheResult<T> = gufo_cache::Result<T>;
@@ -125,6 +125,11 @@ fn deferred_code(deferred: Option<i32>) -> i64 {
 
 fn deferred_token(code: i64) -> Option<i32> {
     (code >= 0).then(|| i32::try_from(code).unwrap_or(i32::MAX))
+}
+
+/// A runner error as the cache reports it.
+fn runtime(error: gufo_core::text::Error) -> gufo_cache::Error {
+    gufo_cache::Error::Runtime(error.message().to_owned())
 }
 
 fn done(ok: bool) -> Completion {
@@ -240,10 +245,7 @@ impl<E: TextEmbed> LoomAdapter<E> {
         if position == 0 {
             return Err(gufo_cache::Error::Runtime("loom image of an empty row".into()));
         }
-        let pinned = inner
-            .embed
-            .row_pin(slot.row())
-            .map_err(|e| gufo_cache::Error::Runtime(format!("loom: pin: {}", e.message())))?;
+        let pinned = self.model.run(inner.embed.row_pin(slot.row()), "pin").map_err(runtime)?;
         let Some(checkpoint) = pinned else {
             return Err(gufo_cache::Error::Exhausted);
         };
@@ -297,13 +299,15 @@ impl<E: TextEmbed> LoomAdapter<E> {
 
     /// Assembles the image from its private bytes and pages, loads it into
     /// a fresh checkpoint and restores the row from it (`RestoreImage`).
-    fn restore_image(&self, slot: &mut LoomState<E>, layout: &ImageLayout) -> bool {
+    /// A failed import or restore is an error, as Gufo's `Check` and `Run`
+    /// throw: a failed restore also marks the model lost.
+    fn restore_image(&self, slot: &mut LoomState<E>, layout: &ImageLayout) -> CacheResult<bool> {
         let images = std::mem::take(&mut *slot.images());
         if images.restore_private_bytes < images.restore_private.len()
             || images.restore_have.iter().any(|&have| !have)
         {
             *slot.images() = images;
-            return false;
+            return Ok(false);
         }
         let header = ImageHeader::decode(&images.restore_private);
         let rows_per_page = layout.rows_per_page.max(1);
@@ -316,7 +320,7 @@ impl<E: TextEmbed> LoomAdapter<E> {
             || header.loom_position == 0
         {
             *slot.images() = images;
-            return false;
+            return Ok(false);
         }
         let partial = !header.loom_position.is_multiple_of(block);
         let fixed = &images.restore_private[IMAGE_HEADER_BYTES..];
@@ -337,17 +341,18 @@ impl<E: TextEmbed> LoomAdapter<E> {
             has_prediction: header.has_prediction,
         };
         let mut inner = self.model.lock();
-        let imported = match inner.embed.checkpoint_import(&info, &image) {
-            Ok(Some(checkpoint)) => checkpoint,
-            Ok(None) | Err(_) => return false,
+        let imported = check(inner.embed.checkpoint_import(&info, &image), "import checkpoint")
+            .map_err(runtime)?;
+        let Some(imported) = imported else {
+            return Ok(false);
         };
         let restored = inner.embed.row_restore(slot.row(), &imported);
         inner.embed.checkpoint_release(imported);
-        let restored = restored.unwrap_or(false);
+        let restored = self.model.run(restored, "restore").map_err(runtime)?;
         slot.generation += 1;
         slot.deferred = deferred_token(header.deferred);
         slot.stale = !restored;
-        restored
+        Ok(restored)
     }
 }
 
@@ -360,11 +365,14 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
 
     fn capabilities(&self) -> Capabilities {
         // Endpoint mode names device checkpoints (never written to disk);
-        // image mode carries portable bytes.
+        // image mode carries portable bytes. A prefill pass is one Loom
+        // epoch, so grid captures keep to pass ends and halves
+        // (`plan_prefill`).
         Capabilities {
             continuation: true,
             persistent_encoding: self.images.is_some(),
             shared_restore: false,
+            grid_on_pass_ends: true,
         }
     }
 
@@ -481,12 +489,9 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
         if inner.embed.row_position(slot.row()) == 0 {
             return Ok(done(false));
         }
-        let checkpoint = match inner.embed.row_pin(slot.row()) {
-            Ok(Some(checkpoint)) => checkpoint,
-            Ok(None) => return Ok(done(false)),
-            Err(error) => {
-                return Err(gufo_cache::Error::Runtime(format!("loom: pin: {}", error.message())));
-            }
+        let pinned = self.model.run(inner.embed.row_pin(slot.row()), "pin").map_err(runtime)?;
+        let Some(checkpoint) = pinned else {
+            return Ok(done(false));
         };
         let id = inner.keep(checkpoint);
         let bytes = encode_endpoint(id, slot.deferred);
@@ -594,9 +599,8 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
         let (checkpoint, deferred) = decode_endpoint(&bytes);
         let restored = {
             let mut inner = self.model.lock();
-            inner
-                .restore(slot.row(), checkpoint)
-                .map_err(|error| gufo_cache::Error::Runtime(error.message().to_owned()))?
+            let restored = inner.restore(slot.row(), checkpoint);
+            self.model.run(restored, "restore").map_err(runtime)?
         };
         slot.restore_ok = restored;
         slot.deferred = deferred;
@@ -638,7 +642,7 @@ impl<E: TextEmbed> Adapter for LoomAdapter<E> {
         if let Some(layout) = &self.images
             && !slot.restore_ok
         {
-            slot.restore_ok = self.restore_image(slot, layout);
+            slot.restore_ok = self.restore_image(slot, layout)?;
         }
         Ok(slot.restore_ok)
     }

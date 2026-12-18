@@ -7,13 +7,13 @@ use std::sync::Arc;
 
 use gufo_cache::testing::{FakeAdapter, FakeSlot, FakeStream, opaque_payload};
 use gufo_cache::{
-    Adapter, CapturePlanRequest, Checkpoint, CheckpointChunk, CheckpointId, CheckpointPurpose,
-    CheckpointRequest, ComponentDescriptor, ComponentId, ComponentPosition, Error,
-    ExecutionHistory, HostMemory, InputIdentity, LeasedSlot, MutationGuard, OpaqueMemory, Payload,
-    PayloadRequest, PersistencePin, PrefixIndex, PrefixQuery, ResourceCategory, ResourceCharge,
-    ResourceLedger, ResourceLimits, RetentionAction, RetentionPolicy, RetentionPurpose,
-    RetentionReason, RetentionRequest, Rows, SlotId, StopSource, StopToken, Token, grid_limit,
-    plan_captures,
+    Adapter, CaptureCandidate, CapturePlanRequest, Checkpoint, CheckpointChunk, CheckpointId,
+    CheckpointPurpose, CheckpointRequest, ComponentDescriptor, ComponentId, ComponentPosition,
+    Error, ExecutionHistory, HostMemory, InputIdentity, LeasedSlot, MutationGuard, OpaqueMemory,
+    Payload, PayloadRequest, PersistencePin, PrefixIndex, PrefixQuery, ResourceCategory,
+    ResourceCharge, ResourceLedger, ResourceLimits, RetentionAction, RetentionPolicy,
+    RetentionPurpose, RetentionReason, RetentionRequest, Rows, SlotId, StopSource, StopToken,
+    Token, grid_limit, plan_captures,
 };
 use index_fixture::{INDEX_COMPONENTS, INDEX_LIMITS, Log, try_index_checkpoint};
 
@@ -195,6 +195,23 @@ fn planning() {
     let retained = [2048];
     let result = captures(plan(4096, 0, 0, 0, false, &retained, 4));
     assert!(result.len() == 1 && result[0].boundary == 4096);
+    // Wide passes alone still take grid points inside them.
+    adapter.set_prefill_pass_rows(16384).expect("pass");
+    let result = captures(plan(10000, 0, 1500, 0, false, &[], 4));
+    assert!(result.len() == 6 && result[1].boundary == 2048 && result[1].splits_pass);
+    // The adapter places optional captures inside a pass.
+    adapter.set_capture_margin(140);
+    let result = captures(plan(8330, 0, 0, 0, false, &[], 4));
+    assert!(
+        result.len() == 5
+            && result[0].boundary == 2048
+            && result[2].boundary == 6144
+            && result[3].boundary == 8190
+            && result[3].purpose == CheckpointPurpose::Grid
+            && result[3].splits_pass
+            && result[4].boundary == 8330
+    );
+    adapter.set_capture_margin(0);
     // A small budget keeps only the shallowest grid; a retained one still
     // counts.
     adapter.set_prefill_pass_rows(2048).expect("pass");
@@ -207,6 +224,39 @@ fn planning() {
     let result = captures(plan(10000, 0, 1500, 0, false, &retained, 1));
     assert!(result.len() == 2 && result[1].boundary == 10000);
     assert_eq!(captures(plan(10000, 0, 1500, 0, false, &[], 0)).len(), 2);
+    // Grid points on pass ends, or halfway through a pass of 8192 rows or
+    // more: each snaps to the stop before it, once, and one with none past
+    // the reused prefix is dropped. Required and branch points still split
+    // passes.
+    adapter.set_grid_on_pass_ends(true);
+    adapter.set_prefill_pass_rows(16384).expect("pass");
+    let boundaries =
+        |result: &[CaptureCandidate]| -> Vec<Rows> { result.iter().map(|c| c.boundary).collect() };
+    let result = captures(plan(17287, 0, 0, 0, false, &[], 4));
+    assert_eq!(boundaries(&result), vec![8192, 16384, 17287]);
+    assert!(result[0].purpose == CheckpointPurpose::Grid && result[0].splits_pass);
+    assert!(result[1].purpose == CheckpointPurpose::Grid && !result[1].splits_pass);
+    // After a reused prefix, the half is that of the pass that follows it.
+    let result = captures(plan(17287, 8192, 0, 0, false, &[], 4));
+    assert_eq!(boundaries(&result), vec![8192, 12288, 17287]);
+    assert!(result[1].splits_pass);
+    adapter.set_prefill_pass_rows(12000).expect("pass");
+    let result = captures(plan(17287, 0, 0, 0, false, &[], 4));
+    assert_eq!(boundaries(&result), vec![4096, 12000, 17287]);
+    adapter.set_prefill_pass_rows(4096).expect("pass");
+    let result = captures(plan(17287, 0, 0, 0, false, &[], 4));
+    assert!(result.len() == 5 && result[0].boundary == 4096 && result[3].boundary == 16384);
+    adapter.set_prefill_pass_rows(6000).expect("pass");
+    let result = captures(plan(17287, 0, 0, 0, false, &[], 4));
+    assert_eq!(boundaries(&result), vec![6000, 12000, 17287]);
+    let result = captures(plan(9000, 0, 0, 0, false, &[], 4));
+    assert_eq!(boundaries(&result), vec![6000, 9000]);
+    adapter.set_prefill_pass_rows(16384).expect("pass");
+    let result = branched(17287, 0, 1500, &[4100]);
+    assert_eq!(boundaries(&result), vec![1500, 4100, 8192, 16384, 17287]);
+    assert!(result[0].required);
+    adapter.set_grid_on_pass_ends(false);
+    adapter.set_prefill_pass_rows(2048).expect("pass");
     // Flash-Next keeps about 133 MB of private state per checkpoint.
     assert_eq!(grid_limit(2 << 30, 133_100_000), 1);
     assert_eq!(grid_limit(8 << 30, 133_100_000), 4);

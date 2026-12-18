@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use crate::library::Library;
 use crate::sys::{self, Api};
 use crate::{
-    CheckpointInfo, Error, Gpu, ImageLayout, Info, LogitsInfo, MemoryInfo, OpenOptions, Prepared,
-    Result, Runtime, TextEmbed, Verified,
+    CheckpointInfo, DRAFT_SLOTS, Error, Gpu, ImageLayout, Info, LogitsInfo, MemoryInfo,
+    OpenOptions, Prepared, Result, Runtime, TextEmbed, Verified,
 };
 
 /// The loaded library and its functions.
@@ -55,6 +55,13 @@ fn c_text(bytes: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+/// A call this binding refuses before it reaches the runtime, with the
+/// status code Loom gives the same refusal, so callers that classify Loom's
+/// errors by code (Gufo's `LoomModel::Refused`) see a refusal.
+fn refused(code: &str, message: &str) -> Error {
+    Error::new(format!("{code}; {message}"))
+}
+
 fn c_string(text: &str, what: &str) -> Result<CString> {
     CString::new(text).map_err(|_| Error::new(format!("{what} contains a NUL byte")))
 }
@@ -90,6 +97,7 @@ impl Runtime for &'static Loom {
             logits: u32::from(options.logits),
             elastic: u32::from(options.elastic),
             row_context: options.row_context,
+            span_capacity: options.span_capacity,
         };
         let mut raw = ptr::null_mut();
         let mut error = [0 as c_char; 2048];
@@ -285,7 +293,10 @@ impl Model {
         if row < self.info.rows {
             Ok(())
         } else {
-            Err(Error::new(format!("row {row} is outside the model's {} rows", self.info.rows)))
+            Err(refused(
+                "OUT_OF_RANGE",
+                &format!("row {row} is outside the model's {} rows", self.info.rows),
+            ))
         }
     }
 
@@ -293,7 +304,10 @@ impl Model {
         for (i, &row) in rows.iter().enumerate() {
             self.row(row)?;
             if rows[..i].contains(&row) {
-                return Err(Error::new(format!("row {row} appears twice in one epoch")));
+                return Err(refused(
+                    "INVALID_ARGUMENT",
+                    &format!("row {row} appears twice in one epoch"),
+                ));
             }
         }
         Ok(())
@@ -303,8 +317,61 @@ impl Model {
         if Arc::ptr_eq(owner, &self.owner) {
             Ok(())
         } else {
-            Err(Error::new("the handle belongs to another Loom model"))
+            Err(refused("INVALID_ARGUMENT", "the handle belongs to another Loom model"))
         }
+    }
+
+    /// `verify_batch`, or with `drafts` (their slots and counts, sized per
+    /// row) `verify_batch_drafts`.
+    fn verify(
+        &mut self,
+        rows: &[u32],
+        limits: &[u32],
+        drafts: Option<(&[i32], &[u32])>,
+    ) -> Result<Vec<Verified>> {
+        self.drain();
+        self.rows(rows)?;
+        if limits.len() != rows.len() {
+            return Err(refused("INVALID_ARGUMENT", "one limit per row"));
+        }
+        let mut tokens = vec![0i32; DRAFT_SLOTS * rows.len()];
+        let (mut counts, mut consumed) = (vec![0u32; rows.len()], vec![0u32; rows.len()]);
+        // SAFETY: an open model, distinct valid rows, one limit each, 16
+        // token slots and one count and consumed entry per row; with drafts,
+        // 16 proposal slots and one draft count per row.
+        let status = unsafe {
+            match drafts {
+                None => (self.api.verify_batch)(
+                    self.raw.as_ptr(),
+                    rows.as_ptr(),
+                    rows.len(),
+                    limits.as_ptr(),
+                    tokens.as_mut_ptr(),
+                    counts.as_mut_ptr(),
+                    consumed.as_mut_ptr(),
+                ),
+                Some((drafts, draft_counts)) => (self.api.verify_batch_drafts)(
+                    self.raw.as_ptr(),
+                    rows.as_ptr(),
+                    rows.len(),
+                    limits.as_ptr(),
+                    drafts.as_ptr(),
+                    draft_counts.as_ptr(),
+                    tokens.as_mut_ptr(),
+                    counts.as_mut_ptr(),
+                    consumed.as_mut_ptr(),
+                ),
+            }
+        };
+        self.status(status)?;
+        Ok(tokens
+            .chunks(DRAFT_SLOTS)
+            .zip(counts.iter().zip(&consumed))
+            .map(|(slots, (&count, &consumed))| Verified {
+                tokens: slots[..(count as usize).min(DRAFT_SLOTS)].to_vec(),
+                consumed,
+            })
+            .collect())
     }
 
     /// Runs a call that writes at most `capacity` bytes and reports their
@@ -701,7 +768,7 @@ impl TextEmbed for Model {
         self.drain();
         self.row(row)?;
         if tokens.is_empty() {
-            return Err(Error::new("prefill needs at least one token"));
+            return Err(refused("INVALID_ARGUMENT", "prefill needs at least one token"));
         }
         // SAFETY: an open model, a valid row and `tokens.len()` tokens.
         let status = unsafe {
@@ -773,7 +840,7 @@ impl TextEmbed for Model {
         self.drain();
         self.rows(rows)?;
         if tokens.len() != rows.len() {
-            return Err(Error::new("one token per row"));
+            return Err(refused("INVALID_ARGUMENT", "one token per row"));
         }
         // SAFETY: an open model, distinct valid rows and one token each.
         let status = unsafe {
@@ -788,37 +855,20 @@ impl TextEmbed for Model {
     }
 
     fn verify_batch(&mut self, rows: &[u32], limits: &[u32]) -> Result<Vec<Verified>> {
-        /// Token IDs per row of `verify_batch`'s output.
-        const SLOTS: usize = 16;
-        self.drain();
-        self.rows(rows)?;
-        if limits.len() != rows.len() {
-            return Err(Error::new("one limit per row"));
+        self.verify(rows, limits, None)
+    }
+
+    fn verify_batch_drafts(
+        &mut self,
+        rows: &[u32],
+        limits: &[u32],
+        drafts: &[i32],
+        draft_counts: &[u32],
+    ) -> Result<Vec<Verified>> {
+        if drafts.len() != DRAFT_SLOTS * rows.len() || draft_counts.len() != rows.len() {
+            return Err(refused("INVALID_ARGUMENT", "16 draft slots and one draft count per row"));
         }
-        let mut tokens = vec![0i32; SLOTS * rows.len()];
-        let (mut counts, mut consumed) = (vec![0u32; rows.len()], vec![0u32; rows.len()]);
-        // SAFETY: an open model, distinct valid rows, one limit each, 16
-        // token slots and one count and consumed entry per row.
-        let status = unsafe {
-            (self.api.verify_batch)(
-                self.raw.as_ptr(),
-                rows.as_ptr(),
-                rows.len(),
-                limits.as_ptr(),
-                tokens.as_mut_ptr(),
-                counts.as_mut_ptr(),
-                consumed.as_mut_ptr(),
-            )
-        };
-        self.status(status)?;
-        Ok(tokens
-            .chunks(SLOTS)
-            .zip(counts.iter().zip(&consumed))
-            .map(|(slots, (&count, &consumed))| Verified {
-                tokens: slots[..(count as usize).min(SLOTS)].to_vec(),
-                consumed,
-            })
-            .collect())
+        self.verify(rows, limits, Some((drafts, draft_counts)))
     }
 
     fn row_pin(&mut self, row: u32) -> Result<Option<Checkpoint>> {

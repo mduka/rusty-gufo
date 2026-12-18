@@ -5,6 +5,7 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use gufo_core::prompt_lookup::PromptLookup;
 use gufo_core::sampling::{SamplerState, TokenLogprobs};
 use gufo_core::text::{ContinuationInputPrefix, PromptContext, Result, TextRunnerState, Token};
 use gufo_loom_embed::TextEmbed;
@@ -20,6 +21,9 @@ pub struct LoomPromptContext<E: TextEmbed> {
     /// Keeps the package open while its request handle lives.
     pub(crate) _model: Arc<LoomModel<E>>,
     pub(crate) request: E::Request,
+    /// The rendered prompt, where a request's copy drafts come from (a
+    /// package with a drafter only).
+    pub(crate) tokens: Vec<i32>,
     /// Input ranges `(offset, count)` replaced by projected image features;
     /// images are projected on the first prefill that needs them.
     pub(crate) images: Vec<(usize, usize)>,
@@ -36,6 +40,12 @@ pub struct LoomPromptContext<E: TextEmbed> {
     /// Tools with tool_choice auto and no response format: the grammar is
     /// lazy, free until the call marker has been written.
     pub(crate) lazy_tools: bool,
+    /// The request may call tools, and the server's parsers read this
+    /// package's native calls: they stream raw from their marker.
+    pub(crate) stream_calls: bool,
+    /// The request asks for a constrained answer: a response format, or a
+    /// required or named tool call.
+    pub(crate) shaped: bool,
     pub(crate) cache_identity: Vec<u8>,
     pub(crate) cache_prefixes: Vec<ContinuationInputPrefix>,
 }
@@ -109,12 +119,26 @@ pub struct LoomState<E: TextEmbed> {
     pub(crate) produced: bool,
     pub(crate) unconstrained: bool,
     pub(crate) flushed: bool,
+    /// A drafted step consumed one of the package's extra stop tokens: the
+    /// response has ended, though the row went on.
+    pub(crate) ended: bool,
     /// Whether the streamed output is inside reasoning, and its token count.
     pub(crate) reasoning: bool,
     pub(crate) reasoning_tokens: usize,
     pub(crate) budget_closed: bool,
     /// Whether any canonical output text was streamed yet.
     pub(crate) emitted: bool,
+    /// Copy drafts (prompt lookup): the request's committed tokens and the
+    /// pending selection after them, and the index over them. Off for the
+    /// rest of the request once the history no longer matches the row.
+    pub(crate) history: Vec<i32>,
+    pub(crate) lookup: PromptLookup<i32>,
+    pub(crate) history_ok: bool,
+    /// The response wrote a native call marker: from it on, its raw text
+    /// goes to the server's parser instead of the package's output reader.
+    pub(crate) raw_calls: bool,
+    /// Whether the raw output is inside the model's reasoning markers.
+    pub(crate) raw_reasoning: bool,
     pub(crate) stop_at_eos: bool,
 
     /// Host sampling (the logits capability). `flag` is what the row's bound
@@ -154,10 +178,16 @@ impl<E: TextEmbed> LoomState<E> {
             produced: false,
             unconstrained: false,
             flushed: false,
+            ended: false,
             reasoning: false,
             reasoning_tokens: 0,
             budget_closed: false,
             emitted: false,
+            history: Vec::new(),
+            lookup: PromptLookup::default(),
+            history_ok: false,
+            raw_calls: false,
+            raw_reasoning: false,
             stop_at_eos: true,
             flag: false,
             sticky: false,

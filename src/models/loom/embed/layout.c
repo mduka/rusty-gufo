@@ -27,12 +27,13 @@ FIELD(loom_text_embed_options_t, memory_bytes, 24);
 FIELD(loom_text_embed_options_t, rows, 32);
 FIELD(loom_text_embed_options_t, checkpoints, 36);
 
-LAYOUT(loom_text_embed_options_ex_t, 64);
+LAYOUT(loom_text_embed_options_ex_t, 72);
 FIELD(loom_text_embed_options_ex_t, struct_size, 0);
 FIELD(loom_text_embed_options_ex_t, base, 8);
 FIELD(loom_text_embed_options_ex_t, logits, 48);
 FIELD(loom_text_embed_options_ex_t, elastic, 52);
 FIELD(loom_text_embed_options_ex_t, row_context, 56);
+FIELD(loom_text_embed_options_ex_t, span_capacity, 64);
 
 LAYOUT(loom_text_embed_info_t, 280);
 FIELD(loom_text_embed_info_t, model_id, 0);
@@ -144,4 +145,7 @@ FUNCTION(loom_text_embed_tokenize,
 FUNCTION(loom_text_embed_verify_batch,
          int (*)(E*, const uint32_t*, size_t, const uint32_t*, int32_t*,
                  uint32_t*, uint32_t*));
+FUNCTION(loom_text_embed_verify_batch_drafts,
+         int (*)(E*, const uint32_t*, size_t, const uint32_t*, const int32_t*,
+                 const uint32_t*, int32_t*, uint32_t*, uint32_t*));
 FUNCTION(loom_text_embed_vocabulary_size, int32_t (*)(E*));

@@ -8,13 +8,13 @@ use std::time::Instant;
 
 use gufo_core::json;
 use gufo_core::json_constraint::{
-    ConstraintVocabulary, JsonConstraint, TokenConstraint, Tool, ToolFormat,
+    ConstraintVocabulary, JsonConstraint, TokenConstraint, Tool, ToolFormat, ToolSyntax,
 };
 use gufo_core::sampling::{ReasoningBudget, SamplingConfig, SamplingOverrides, TextModelPreset};
 use gufo_core::text::{
     CancellationCheck, ChatMessage, ChatRequest, ChatRole, Error, GenerationErrorCode,
     InitialOutputState, ReasoningMarkup, ReasoningOptions, Result, TextModelRunner, Token,
-    ToolChoice,
+    ToolChoice, ToolDialect,
 };
 
 use crate::backend::{
@@ -116,6 +116,18 @@ fn model_opens_reasoning<R: TextModelRunner>(
 /// Grammars kept bound, with their masks, for repeated schemas.
 const BOUND_CONSTRAINTS: usize = 4;
 
+/// The native call syntax grammars constrain for `request`: the one the
+/// runner names, else its own dialect's; `None` constrains the published
+/// [`TextModelRunner::tool_format`].
+fn native_syntax<R: TextModelRunner + ?Sized>(
+    runner: &R,
+    request: &ChatRequest,
+) -> Option<ToolSyntax> {
+    runner
+        .tool_grammar_syntax(request)
+        .or_else(|| runner.tool_dialect().map(|dialect| dialect.syntax().clone()))
+}
+
 /// Whether a tool definition declares `function.strict: true`.
 fn strict_tool(definition_json: &str) -> Result<bool> {
     if definition_json.is_empty() {
@@ -140,6 +152,7 @@ struct ScheduledGenerationRequest {
     decode: DecodeToken,
     tool_format: Option<ToolFormat>,
     qwen_verbatim_values: bool,
+    tool_dialect: Option<&'static dyn ToolDialect>,
     reasoning_markup: ReasoningMarkup,
     reasoning_repeats: bool,
 }
@@ -182,6 +195,10 @@ impl GenerationRequest for ScheduledGenerationRequest {
 
     fn qwen_verbatim_values(&self) -> bool {
         self.qwen_verbatim_values
+    }
+
+    fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+        self.tool_dialect
     }
 
     fn reasoning_markup(&self) -> ReasoningMarkup {
@@ -522,7 +539,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                 strict_close = parsed.len();
             }
             let end = if strict_close != 0 { parsed } else { "" };
-            grammar = Some(match runner.tool_grammar_syntax(request) {
+            grammar = Some(match native_syntax(&**runner, request) {
                 Some(syntax) => JsonConstraint::without_tools_syntax(&syntax, end)?,
                 None => JsonConstraint::without_tools(runner.tool_format(), end)?,
             });
@@ -533,7 +550,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
             // A runner whose model writes another syntax than the markup it
             // publishes names the one grammars constrain (Gufo #1303).
             let runner = self.scheduler.runner();
-            let native = runner.tool_grammar_syntax(request);
+            let native = native_syntax(&**runner, request);
             let format = runner.tool_format();
             let mut parameters = Vec::with_capacity(request.tools.len());
             for tool in &request.tools {
@@ -936,6 +953,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             // constraints, e.g. Qwen's separator after `</think>`.
             tool_format: Some(self.scheduler.runner().tool_format()),
             qwen_verbatim_values: qwen_verbatim_values(self.scheduler.runner().as_ref(), request),
+            tool_dialect: self.scheduler.runner().tool_dialect(),
             reasoning_markup: self.scheduler.runner().reasoning_markup(),
             reasoning_repeats: self.scheduler.runner().reasoning_repeats(),
         })))
@@ -990,6 +1008,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             decode: self.token_decoder(),
             tool_format: None,
             qwen_verbatim_values: false,
+            tool_dialect: None,
             reasoning_markup: self.scheduler.runner().reasoning_markup(),
             reasoning_repeats: self.scheduler.runner().reasoning_repeats(),
         })))

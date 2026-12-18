@@ -15,7 +15,10 @@
 //! - Output is read with the package's own chat program, as loom-serve reads
 //!   it, and streamed in one canonical markup: reasoning inside
 //!   `<think>...</think>`, answers as text, tool calls as `<tool_call>` JSON
-//!   blocks. The server's parsers then serve every endpoint.
+//!   blocks. The server's parsers then serve every endpoint. Calls in a
+//!   syntax the server reads itself (Qwen XML, Hermes, and the formats
+//!   [`tool_scan`](crate::tool_scan) has a dialect for) stream raw, in the
+//!   model's own spelling.
 //!
 //! Sampling runs on device with the package's sampler (temperature, top-k,
 //! top-p, seed). Grammars, logprobs, min-p and penalties need the logit row,
@@ -27,27 +30,31 @@
 //! Every other request, and every package without the capability, keeps
 //! the device path unchanged.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use gufo_cache::ResourceLedger;
 use gufo_core::json_constraint::{ConstraintVocabulary, Piece, ToolFormat, ToolSyntax};
+use gufo_core::prompt_lookup::{MIN_MATCH, SAMPLED_MIN_MATCH};
 use gufo_core::sampling::{SamplerState, SamplingConfig, collect_logprobs};
 use gufo_core::text::{
-    ChatMessage, ChatRequest, ChatRole, ComponentCacheResources, ContinuationInputPrefix, Error,
-    InitialOutputState, ReasoningMarkup, ReasoningTags, Result, TextDecodeSelection,
-    TextDecodeStep, TextExecutionPlan, TextModelRunner, TextPrefillStep, TextPreparedPrompt,
-    TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor,
-    TextRunnerResourceClaim, TextSchedulingProfile, Token, ToolChoice,
+    ChatMessage, ChatRequest, ChatRole, ComponentCacheResources, ContinuationInputPrefix,
+    DeviceStatus, Error, InitialOutputState, ReasoningMarkup, ReasoningTags, Result,
+    TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner, TextPrefillStep,
+    TextPreparedPrompt, TextRunnerAdvance, TextRunnerCapabilities, TextRunnerDecode,
+    TextRunnerDescriptor, TextRunnerResourceClaim, TextSchedulingProfile, Token, ToolChoice,
+    ToolDialect,
 };
-use gufo_loom_embed::{MemoryInfo, TextEmbed};
+use gufo_loom_embed::{DRAFT_SLOTS, MemoryInfo, TextEmbed};
 use sha2::{Digest as _, Sha256};
 
 use crate::cache::{ImageLayout, cache_resources};
 use crate::chat::{chat_body, sampling_body, tool_markup};
 use crate::dialect::{NativeDialect, native_dialect_of};
-use crate::model::{CHECKPOINTS, Inner, LoomModel, LoomOptions, check};
+use crate::model::{CHECKPOINTS, Inner, LoomModel, LoomOptions, check, warn};
 use crate::state::{HostNext, LoomPromptContext, LoomState};
+use crate::tool_scan::{ScannedDialect, write_calls};
 
 /// Tokens of slack a row reserves beyond what a step needs.
 const EXTENT_SLACK: u64 = 1024;
@@ -96,6 +103,107 @@ fn leak(text: String) -> &'static str {
     Box::leak(text.into_boxed_str())
 }
 
+/// Whether copy drafts pay depends on the package: verifying copied spans
+/// beats a DFlash drafter's proposals, while next to Qwen4's MTP drafter an
+/// epoch holding a copied span runs slower for every row in it
+/// (`CopyGate`). The gate compares drafted epochs in which some row could
+/// copy, by output tokens per millisecond at each batch width, in
+/// alternating runs: copying ([`Self::FIRST_COPY_RUN`] epochs until both
+/// rates are known, then [`Self::COPY_RUN`]) and drafting alone
+/// ([`Self::PLAIN_RUN`]). The first epoch of a run is not measured: after
+/// copied tokens the drafter first catches up. Where copying measures
+/// slower, its run ends and the drafting run grows by [`Self::FIRST`]
+/// epochs, doubling to [`Self::MAX`] while copies keep losing. Copies are
+/// verified either way, so this changes only speed.
+#[derive(Debug, Default)]
+pub(crate) struct CopyGate {
+    widths: Vec<GateWidth>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct GateRate {
+    rate: f64,
+    n: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct GateWidth {
+    copy: GateRate,
+    plain: GateRate,
+    copying: bool,
+    settling: bool,
+    left: usize,
+    penalty: usize,
+}
+
+impl GateWidth {
+    fn known(&self) -> bool {
+        self.copy.n >= CopyGate::MIN_SAMPLES && self.plain.n >= CopyGate::MIN_SAMPLES
+    }
+}
+
+impl CopyGate {
+    const FIRST_COPY_RUN: usize = 24;
+    const COPY_RUN: usize = 56;
+    const PLAIN_RUN: usize = 8;
+    const MIN_SAMPLES: usize = 4;
+    const FIRST: usize = 16;
+    const MAX: usize = 512;
+    const MARGIN: f64 = 0.98;
+    const ALPHA: f64 = 0.1;
+
+    /// Called once per drafted epoch that has copies to offer: whether to
+    /// copy.
+    pub(crate) fn allow(&mut self, width: usize) -> bool {
+        let w = self.at(width);
+        if w.left == 0 {
+            w.copying = !w.copying;
+            w.left = if !w.copying {
+                Self::PLAIN_RUN + w.penalty
+            } else if w.known() {
+                Self::COPY_RUN
+            } else {
+                Self::FIRST_COPY_RUN
+            };
+            w.settling = true;
+        }
+        w.left -= 1;
+        w.copying
+    }
+
+    /// An epoch of `width` rows that `copied` (or not) produced `tokens` in
+    /// `ms` milliseconds.
+    pub(crate) fn observe(&mut self, width: usize, copied: bool, tokens: f64, ms: f64) {
+        let w = self.at(width);
+        if w.settling || ms <= 0.0 {
+            w.settling = false;
+            return;
+        }
+        let bucket = if copied { &mut w.copy } else { &mut w.plain };
+        let rate = tokens / ms;
+        bucket.rate =
+            if bucket.n != 0 { bucket.rate + Self::ALPHA * (rate - bucket.rate) } else { rate };
+        bucket.n += 1;
+        if !copied || !w.known() {
+            return;
+        }
+        if w.copy.rate < Self::MARGIN * w.plain.rate {
+            let penalty = if w.penalty != 0 { 2 * w.penalty } else { Self::FIRST };
+            w.penalty = penalty.clamp(Self::FIRST, Self::MAX);
+            w.left = 0; // the drafting run starts with the next epoch
+        } else {
+            w.penalty = 0;
+        }
+    }
+
+    fn at(&mut self, width: usize) -> &mut GateWidth {
+        if self.widths.len() <= width {
+            self.widths.resize(width + 1, GateWidth::default());
+        }
+        &mut self.widths[width]
+    }
+}
+
 /// The Loom runner over the embed handle `E` (the runtime, or a test's
 /// fake).
 pub struct LoomRunner<E: TextEmbed> {
@@ -113,6 +221,24 @@ pub struct LoomRunner<E: TextEmbed> {
     reasoning_ok: bool,
     /// The grammar's reasoning markers without and with a response format.
     grammar_markers: Option<(ReasoningMarkup, ReasoningMarkup)>,
+    /// Whether the log already said what this load does not enforce
+    /// ([`warn_once`]).
+    unenforced_grammar: AtomicBool,
+    unenforced_controls: AtomicBool,
+    /// Calls parsed raw (Qwen XML, Hermes or a scanned format): the marker
+    /// that starts one, empty for other dialects; whether they are Qwen XML;
+    /// the raw reasoning markers around them.
+    raw_calls: Vec<u8>,
+    qwen_calls: bool,
+    /// A scanned format's dialect, which the server parses calls with, and
+    /// the header part that tells a call (empty: the opener does).
+    dialect: Option<&'static ScannedDialect>,
+    raw_trigger: Vec<u8>,
+    think_open: Vec<u8>,
+    think_end: Vec<u8>,
+    /// Whether copy drafts pay for this package; taken under the model
+    /// lock.
+    copy_gate: Mutex<CopyGate>,
 }
 
 impl<E: TextEmbed> LoomRunner<E> {
@@ -167,7 +293,36 @@ impl<E: TextEmbed> LoomRunner<E> {
             native: NativeDialect::default(),
             reasoning_ok: false,
             grammar_markers: None,
+            unenforced_grammar: AtomicBool::new(false),
+            unenforced_controls: AtomicBool::new(false),
+            raw_calls: Vec::new(),
+            qwen_calls: false,
+            dialect: None,
+            raw_trigger: Vec::new(),
+            think_open: Vec::new(),
+            think_end: Vec::new(),
+            copy_gate: Mutex::default(),
         };
+        if let Some(chat) = runner.model.chat_config() {
+            // Calls in a syntax the server parses itself stream as the model
+            // writes them (argument deltas), instead of after the response
+            // as the package's reader returns them.
+            let format = chat.member_str("call_format", "");
+            let scanned = ScannedDialect::of(&format);
+            if format == "qwen_xml" || format == "hermes" || scanned.is_some() {
+                runner.qwen_calls = format == "qwen_xml";
+                runner.raw_calls = chat.member_str("call_marker", "<tool_call>").into_bytes();
+                runner.think_open = trimmed(chat.member_str("think_open", "").as_bytes()).to_vec();
+                runner.think_end = trimmed(chat.member_str("think_end", "").as_bytes()).to_vec();
+            }
+            if let Some(scanned) = scanned {
+                // The server finds calls by the syntax's opener: the raw text
+                // it is handed starts there.
+                runner.dialect = Some(scanned);
+                runner.raw_calls = scanned.syntax().open.clone().into_bytes();
+                runner.raw_trigger = scanned.format.trigger.as_bytes().to_vec();
+            }
+        }
         let close = runner.discover_reasoning_close();
         let source = if close.is_empty() { "probe" } else { "template" };
         runner.model.lock().close_tokens = close;
@@ -262,6 +417,12 @@ impl<E: TextEmbed> LoomRunner<E> {
         self.native.tools.is_some()
     }
 
+    /// The package's stop token or one of its extra ones
+    /// ([`LoomModel::extra_stop`]).
+    pub fn is_stop_token(&self, token: Token) -> bool {
+        self.is_stop_locked(&mut self.model.lock(), to_loom(token))
+    }
+
     /// Device bytes of the KV pool's pages.
     fn kv_bytes(&self) -> u64 {
         if self.memory.block_size == 0 {
@@ -308,9 +469,11 @@ impl<E: TextEmbed> LoomRunner<E> {
         let capacity = self.model.info().context_capacity as usize;
         let mut inner = self.model.lock();
         let mut prepared = inner.embed.chat_prepare(body.as_bytes(), Some(capacity), true);
+        let mut with_effort = true;
         if prepared.is_err() && request.reasoning.effort.is_some() {
             // A package without this effort level: other runners ignore an
             // effort they do not support, so render without it.
+            with_effort = false;
             body = chat_body(self.model_id(), request, false);
             prepared = inner.embed.chat_prepare(body.as_bytes(), Some(capacity), true);
         }
@@ -353,6 +516,7 @@ impl<E: TextEmbed> LoomRunner<E> {
         let context = LoomPromptContext {
             _model: self.model.clone(),
             request: request_handle,
+            tokens: if self.model.draft_depth() > 0 { tokens.clone() } else { Vec::new() },
             images,
             projected: false.into(),
             reasoning_budget,
@@ -367,23 +531,41 @@ impl<E: TextEmbed> LoomRunner<E> {
             lazy_tools: !request.tools.is_empty()
                 && request.response_format.is_none()
                 && request.tool_choice == ToolChoice::Auto,
+            stream_calls: !self.raw_calls.is_empty()
+                && !request.tools.is_empty()
+                && request.tool_choice != ToolChoice::None,
+            shaped: request.response_format.is_some()
+                || (!request.tools.is_empty() && request.tool_choice == ToolChoice::Required)
+                || !request.forced_tool_name.is_empty(),
             cache_identity: identity,
             cache_prefixes,
         };
         // The next turn renders this conversation plus the answer and a new
         // user message. Where that rendering departs from this prompt, the
         // assistant framing begins: the cache checkpoints before it so the
-        // next turn reuses all earlier work, whatever the template.
+        // next turn reuses all earlier work, whatever the template. New
+        // conversations repeat the leading system turns and the tools: the
+        // prompt cache keeps a checkpoint where a render of only those (and
+        // a placeholder user turn) departs from this prompt. Other sessions
+        // decode between the renders, which take the model's lock one at a
+        // time.
         let mut stable = 0;
+        let mut shared = 0;
         if next_turn && !request.messages.is_empty() {
             let mut next = request.clone();
             next.messages.push(ChatMessage::new(ChatRole::Assistant, "\u{1}"));
             next.messages.push(ChatMessage::new(ChatRole::User, "\u{1}"));
-            let next_body = chat_body(self.model_id(), &next, true);
-            let rendered =
-                self.model.lock().embed.chat_prepare(next_body.as_bytes(), Some(capacity), false);
-            if let Ok(rendered) = rendered {
-                stable = tokens.iter().zip(&rendered.tokens).take_while(|(a, b)| a == b).count();
+            stable = self.common_prefix(&next, with_effort, &tokens);
+            let leading = request
+                .messages
+                .iter()
+                .take_while(|m| matches!(m.role, ChatRole::System | ChatRole::Developer))
+                .count();
+            if (leading > 0 || !request.tools.is_empty()) && leading < request.messages.len() {
+                let mut head = request.clone();
+                head.messages.truncate(leading);
+                head.messages.push(ChatMessage::new(ChatRole::User, "\u{1}"));
+                shared = self.common_prefix(&head, with_effort, &tokens);
             }
         }
         let count = tokens.len();
@@ -391,8 +573,20 @@ impl<E: TextEmbed> LoomRunner<E> {
             tokens: tokens.into_iter().map(to_token).collect(),
             context: Some(Arc::new(context)),
             cache_prefix_tokens: if stable < count { stable } else { 0 },
-            shared_prefix_tokens: 0,
+            shared_prefix_tokens: if shared < stable { shared } else { 0 },
         })
+    }
+
+    /// How many leading `tokens` a render of `request` shares; zero when the
+    /// package refuses it. `with_effort`: whether the prompt rendered with
+    /// the request's reasoning effort (`CommonPrefix`).
+    fn common_prefix(&self, request: &ChatRequest, with_effort: bool, tokens: &[i32]) -> usize {
+        let body = chat_body(self.model_id(), request, with_effort);
+        let capacity = self.model.info().context_capacity as usize;
+        match self.model.lock().embed.chat_prepare(body.as_bytes(), Some(capacity), false) {
+            Ok(other) => tokens.iter().zip(&other.tokens).take_while(|(a, b)| a == b).count(),
+            Err(_) => 0,
+        }
     }
 
     /// Whether this request's state can take a grammar: logits are on and
@@ -412,6 +606,32 @@ impl<E: TextEmbed> LoomRunner<E> {
                     || static_need(config));
         }
         state.hosted
+    }
+
+    /// Releases the request's grammar once: the package samples on device,
+    /// so token masks cannot apply; the package's parser reads the output
+    /// (`Unconstrain`). A lazy tool grammar, or one that only keeps further
+    /// calls out after a tool history, is expected to go; one the request
+    /// asked for (response_format, required or named tools) is not
+    /// enforced, which the log says once per load.
+    fn unconstrain(&self, state: &mut LoomState<E>, sampler: &mut SamplerState) {
+        if state.unconstrained {
+            return;
+        }
+        if sampler.config().constraint.is_some() && state.context.as_ref().is_some_and(|c| c.shaped)
+        {
+            warn_once(
+                &self.unenforced_grammar,
+                if self.model.logits().enabled {
+                    "this package's tool or reasoning syntax has no grammar"
+                } else {
+                    "this package returns no logits"
+                },
+                "response_format and required tool calls are not enforced",
+            );
+        }
+        *sampler = sampler.without_constraint();
+        state.unconstrained = true;
     }
 
     /// Binds the request's sampling (with the row's logits flag).
@@ -446,9 +666,15 @@ impl<E: TextEmbed> LoomRunner<E> {
         // Without the logits capability (or a grammar this package's tokens
         // can take) the package samples on device and its parser reads the
         // output.
-        if !self.can_constrain(state) && !state.unconstrained {
-            *sampler = sampler.without_constraint();
-            state.unconstrained = true;
+        if !self.can_constrain(state) {
+            self.unconstrain(state, sampler);
+        }
+        if !self.model.logits().enabled && static_need(sampler.config()) {
+            warn_once(
+                &self.unenforced_controls,
+                "this package returns no logits",
+                "logprobs, min_p and repetition penalties are ignored",
+            );
         }
         self.ensure_extent_locked(inner, state, 2)?;
         let hosted = self.hosted(state, sampler.config());
@@ -461,7 +687,7 @@ impl<E: TextEmbed> LoomRunner<E> {
         let config = sampler.config().clone();
         self.bind_locked(inner, state, &config)?;
         if let Some(token) = state.deferred.take() {
-            check(inner.embed.row_prefill(state.row(), &[token]), "prefill")?;
+            self.model.run(inner.embed.row_prefill(state.row(), &[token]), "prefill")?;
             if hosted {
                 if state.flag {
                     self.sample_next_locked(inner, state, sampler)?;
@@ -486,12 +712,13 @@ impl<E: TextEmbed> LoomRunner<E> {
         let width = self.model.logits().width as usize;
         state.logits.clear();
         state.logits.resize(width.max(vocabulary), -3e38);
-        check(inner.embed.row_logits(state.row(), &mut state.logits[..width]), "logits")?;
+        self.model
+            .run(inner.embed.row_logits(state.row(), &mut state.logits[..width]), "logits")?;
         // Ids the head has no row for stay at the padding value; ids past
         // the tokenizer are not tokens.
         let row = &state.logits[..vocabulary];
         let token = sampler.sample(row)?;
-        let stop = state.stop_at_eos && inner.embed.is_stop_token(to_loom(token));
+        let stop = state.stop_at_eos && self.is_stop_locked(inner, to_loom(token));
         state.next = Some(HostNext {
             token,
             stop,
@@ -530,7 +757,11 @@ impl<E: TextEmbed> LoomRunner<E> {
             });
         }
         let token = to_token(inner.embed.row_token(state.row()));
-        if state.stop_at_eos && inner.embed.row_is_eos(state.row()) {
+        if state.stop_at_eos
+            && (state.ended
+                || inner.embed.row_is_eos(state.row())
+                || self.model.extra_stop(to_loom(token)))
+        {
             return Ok(TextDecodeSelection { stop: true, token, ..TextDecodeSelection::default() });
         }
         Ok(TextDecodeSelection {
@@ -552,14 +783,19 @@ impl<E: TextEmbed> LoomRunner<E> {
         state.snapshot = None;
         self.ensure_extent_locked(inner, state, 2)?;
         if state.deferred.is_none() && to_token(inner.embed.row_token(state.row())) == token {
-            check(inner.embed.row_decode(state.row()), "decode")?;
+            self.model.run(inner.embed.row_decode(state.row()), "decode")?;
         } else {
             // A token other than the pending selection replaces it, after
             // any prompt token still deferred.
             let mut input = Vec::with_capacity(2);
             input.extend(state.deferred.take());
             input.push(to_loom(token));
-            check(inner.embed.row_prefill(state.row(), &input), "advance")?;
+            self.model.run(inner.embed.row_prefill(state.row(), &input), "advance")?;
+        }
+        // A forced token (a reasoning budget's close) joins the copy history,
+        // so the answer after it can still copy.
+        if state.history_ok && state.history.len() == state.position {
+            state.history.push(to_loom(token));
         }
         commit(state);
         Ok(())
@@ -584,10 +820,12 @@ impl<E: TextEmbed> LoomRunner<E> {
         self.bind_locked(inner, state, &config)?;
         let row = state.row();
         match state.deferred.take() {
-            None => check(inner.embed.decode_batch_tokens(&[row], &[to_loom(token)]), "decode")?,
-            Some(deferred) => {
-                check(inner.embed.row_prefill(row, &[deferred, to_loom(token)]), "advance")?
-            }
+            None => self
+                .model
+                .run(inner.embed.decode_batch_tokens(&[row], &[to_loom(token)]), "decode")?,
+            Some(deferred) => self
+                .model
+                .run(inner.embed.row_prefill(row, &[deferred, to_loom(token)]), "advance")?,
         }
         commit(state);
         if state.flag {
@@ -620,6 +858,14 @@ impl<E: TextEmbed> LoomRunner<E> {
             state.tail.drain(..state.tail.len() - TAIL_BYTES);
         }
         state.piece_key = Some(key);
+        if state.raw_calls {
+            // A stop token's text (a request that ignores EOS) stays out, as
+            // the package's reader keeps it out.
+            let piece = if self.is_stop_locked(inner, token) { Vec::new() } else { raw };
+            state.produced = true;
+            state.piece = piece.clone();
+            return Ok(piece);
+        }
         let mut piece = output_locked(inner, state, &raw, false)?;
         // The prompt opened reasoning and the model closed it at once: the
         // output reader consumed the close as framing, so restore it for the
@@ -652,8 +898,113 @@ impl<E: TextEmbed> LoomRunner<E> {
         if state.reasoning {
             state.reasoning_tokens += 1;
         }
+        if state.context.as_ref().is_some_and(|c| c.stream_calls) {
+            self.raw_calls_locked(state, &mut piece, raw.len());
+        }
         state.piece = piece.clone();
         Ok(piece)
+    }
+
+    /// Hands the response to the server's parser at its first native call
+    /// marker outside reasoning: the marker and everything after it stream
+    /// raw. The package's reader withholds call syntax, including a
+    /// marker's first tokens before it is complete, so nothing of it was
+    /// streamed yet; a reasoning block the reader left open is closed
+    /// first. With a trigger ([`ScannedFormat`](crate::tool_scan::ScannedFormat)),
+    /// the call is known once the trigger completes, and the raw text starts
+    /// at the opener before it, past only the function name; a header longer
+    /// than the tail keeps the package's parser (`RawCallsLocked`).
+    fn raw_calls_locked(&self, state: &mut LoomState<E>, piece: &mut Vec<u8>, size: usize) {
+        let opened = completed(&state.tail, &self.think_open, size);
+        let closed = completed(&state.tail, &self.think_end, size);
+        if opened.is_some() || closed.is_some() {
+            state.raw_reasoning = match (opened, closed) {
+                (Some(opened), Some(closed)) => opened > closed,
+                (Some(_), None) => true,
+                _ => false,
+            };
+        }
+        let marker = if self.raw_trigger.is_empty() { &self.raw_calls } else { &self.raw_trigger };
+        let Some(mut at) = completed(&state.tail, marker, size).filter(|_| !state.raw_reasoning)
+        else {
+            return;
+        };
+        if !self.raw_trigger.is_empty() {
+            let trigger = at;
+            match rfind(&state.tail[..trigger], &self.raw_calls) {
+                Some(opener)
+                    if !state.tail[opener + self.raw_calls.len()..trigger].contains(&b'<') =>
+                {
+                    at = opener;
+                }
+                _ => return,
+            }
+        }
+        if state.reasoning {
+            piece.extend_from_slice(b"</think>");
+            state.reasoning = false;
+        }
+        // A reader that let the marker through in this token released it
+        // already.
+        let calls = &state.tail[at..];
+        if !piece.ends_with(calls) {
+            piece.extend_from_slice(calls);
+        }
+        state.emitted = true;
+        state.raw_calls = true;
+    }
+
+    /// The package's stop token or one of its extra ones (`IsStopToken`).
+    fn is_stop_locked(&self, inner: &mut Inner<E>, token: i32) -> bool {
+        inner.embed.is_stop_token(token) || self.model.extra_stop(token)
+    }
+
+    /// Copy drafts: when the request's committed tokens and its pending
+    /// selection `anchor` repeat an earlier stretch of its context (the
+    /// prompt-lookup rules of [`gufo_core::prompt_lookup`]: 12 tokens, 24 for
+    /// sampled requests, fewer where the last accepted copy left off), up to
+    /// `limit` of the tokens that followed it are written to `drafts`. The
+    /// device verifies them in place of the package drafter's proposals.
+    /// Returns their count and their source (`CopyLocked`).
+    fn copy_locked(
+        &self,
+        inner: &mut Inner<E>,
+        state: &mut LoomState<E>,
+        anchor: i32,
+        sampled: bool,
+        limit: usize,
+        drafts: &mut [i32],
+    ) -> (u32, usize) {
+        if !state.history_ok {
+            return (0, 0);
+        }
+        if state.history.len() != state.position {
+            // A step outside the batch's device path (host sampling, a
+            // forced token) consumed tokens the history did not see.
+            state.history_ok = false;
+            return (0, 0);
+        }
+        state.history.push(anchor);
+        if limit == 0 || !state.lookup.step(state.position) {
+            return (0, 0); // a request's first step copies nothing
+        }
+        state.lookup.extend(&state.history, sampled);
+        let minimum = if sampled { SAMPLED_MIN_MATCH } else { MIN_MATCH };
+        let found = state.lookup.find(&state.history, &[], minimum, false);
+        if found.length == 0 {
+            return (0, 0);
+        }
+        let have = limit.min(state.lookup.indexed_tokens() - found.start).min(drafts.len());
+        let mut n = 0;
+        while n < have {
+            let token = state.history[found.start + n];
+            if self.is_stop_locked(inner, token) {
+                break; // a stop is never kept as a draft
+            }
+            drafts[n] = token;
+            n += 1;
+        }
+        (n as u32, found.start)
     }
 
     /// Ends the response when the next selection is EOS or the token budget
@@ -673,15 +1024,30 @@ impl<E: TextEmbed> LoomRunner<E> {
         };
         let eos = match &state.next {
             Some(next) => next.stop,
-            None => state.stop_at_eos && inner.embed.row_is_eos(state.row()),
+            None => {
+                state.stop_at_eos
+                    && (state.ended
+                        || inner.embed.row_is_eos(state.row())
+                        || self.model.extra_stop(inner.embed.row_token(state.row())))
+            }
         };
         let spent = step.selections.len() >= remaining;
         if !eos && !spent {
             return Ok(());
         }
+        // Raw calls were streamed whole; the server's parser reads them.
+        if state.raw_calls {
+            state.flushed = true;
+            return Ok(());
+        }
         let mut tail = output_locked(inner, state, b"", true)?;
         if let Ok(json) = inner.embed.output_tools(&context.request, !eos, TEXT_BUFFER) {
-            tail.extend_from_slice(tool_markup(&String::from_utf8_lossy(&json)).as_bytes());
+            let json = String::from_utf8_lossy(&json);
+            let markup = match self.dialect {
+                Some(dialect) => write_calls(dialect.syntax(), &json),
+                None => tool_markup(&json, self.qwen_calls),
+            };
+            tail.extend_from_slice(markup.as_bytes());
         }
         state.flushed = true;
         if let Some(last) = step.selections.last_mut() {
@@ -707,7 +1073,7 @@ impl<E: TextEmbed> LoomRunner<E> {
         if position + step > extent {
             return Err(Error::length("loom row reached the context capacity"));
         }
-        if !reserve_locked(inner, |embed| embed.row_extend(row, extent))? {
+        if !reserve_locked(&self.model, inner, |embed| embed.row_extend(row, extent))? {
             return Err(gufo_cache::Error::Exhausted.into());
         }
         // The reservation restarted the request; bind its sampling again.
@@ -717,7 +1083,7 @@ impl<E: TextEmbed> LoomRunner<E> {
 
     fn reset_row_locked(&self, inner: &mut Inner<E>, state: &mut LoomState<E>) -> Result<()> {
         inner.embed.row_end(state.row());
-        check(inner.embed.row_reset(state.row()), "reset")?;
+        self.model.run(inner.embed.row_reset(state.row()), "reset")?;
         state.position = 0;
         state.deferred = None;
         state.stale = false;
@@ -881,6 +1247,25 @@ impl<E: TextEmbed> LoomRunner<E> {
     }
 }
 
+/// Logs a degraded request kind the first time a request needs it
+/// (`WarnOnce`).
+fn warn_once(said: &AtomicBool, why: &str, what: &str) {
+    if !said.swap(true, Ordering::Relaxed) {
+        warn(&format!("{why}: {what} (sampling stays on the device)"));
+    }
+}
+
+/// Where the last `marker` in the response's `tail` starts, when the token
+/// whose `size` bytes end it completed the marker (`Completed`).
+fn completed(tail: &[u8], marker: &[u8], size: usize) -> Option<usize> {
+    if marker.is_empty() {
+        return None;
+    }
+    let at = rfind(tail, marker)?;
+    let begin = tail.len() - size.min(tail.len());
+    (at + marker.len() > begin).then_some(at)
+}
+
 /// Controls the device sampler does not implement: they need the logit row.
 fn static_need(config: &SamplingConfig) -> bool {
     config.logprobs.is_some() || config.penalties_enabled() || config.min_p > 0.0
@@ -923,18 +1308,19 @@ fn commit<E: TextEmbed>(state: &mut LoomState<E>) {
 }
 
 /// Runs a row reservation; when the device pool cannot back it, retained
-/// checkpoints are released oldest first (their cache entries then miss and
-/// re-prefill) and it is tried again, as loom-serve's prefix cache gives way
-/// under pressure (`ReserveLocked`).
+/// checkpoints are released least recently used first (their cache entries
+/// then miss and re-prefill) and it is tried again, as loom-serve's prefix
+/// cache gives way under pressure (`ReserveLocked`).
 fn reserve_locked<E: TextEmbed>(
+    model: &LoomModel<E>,
     inner: &mut Inner<E>,
     mut reserve: impl FnMut(&mut E) -> gufo_loom_embed::Result<bool>,
 ) -> Result<bool> {
     loop {
-        if check(reserve(&mut inner.embed), "reserve")? {
+        if model.run(reserve(&mut inner.embed), "reserve")? {
             return Ok(true);
         }
-        if !inner.release_oldest() {
+        if !inner.release_least_recent() {
             return Ok(false);
         }
     }
@@ -1100,9 +1486,17 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         Some(if request.response_format.is_some() { answer } else { plain })
     }
 
-    /// Output is parsed in canonical JSON markup.
+    /// The dialect the server parses calls with: the package's own for Qwen
+    /// XML, else the JSON markup that raw Hermes calls and [`tool_markup`]
+    /// both write.
     fn tool_format(&self) -> ToolFormat {
-        ToolFormat::Json
+        if self.qwen_calls { ToolFormat::Qwen } else { ToolFormat::Json }
+    }
+
+    /// The dialect of a scanned format ([`ScannedDialect`]), else none: the
+    /// built-in one [`Self::tool_format`] names.
+    fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+        self.dialect.map(|dialect| dialect as &'static dyn ToolDialect)
     }
 
     /// Grammars constrain the model's own call syntax (logits load only).
@@ -1123,8 +1517,28 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         Ok(Some(self.prepare_with(request, true)?))
     }
 
+    /// Counting needs only this conversation's rendering, not the next
+    /// turn's.
     fn count_prompt_tokens(&self, request: &ChatRequest) -> Result<Option<usize>> {
         Ok(Some(self.prepare_with(request, false)?.tokens.len()))
+    }
+
+    /// The package's rendering of the prompt as text (`/apply-template`). An
+    /// image renders as one `<image>`, not the rows it is projected into.
+    fn render_prompt(&self, request: &ChatRequest) -> Result<Option<String>> {
+        let prepared = self.prepare_with(request, false)?;
+        let tokens: Vec<i32> = prepared.tokens.iter().copied().map(to_loom).collect();
+        let images = prepared.context.as_ref().map(|c| c.images.as_slice()).unwrap_or_default();
+        let mut inner = self.model.lock();
+        let mut text = Vec::new();
+        let mut from = 0;
+        for &(offset, count) in images {
+            text.extend(decode_locked(&mut inner, &tokens[from..offset])?);
+            text.extend_from_slice(b"<image>");
+            from = offset + count;
+        }
+        text.extend(decode_locked(&mut inner, &tokens[from..])?);
+        Ok(Some(String::from_utf8_lossy(&text).into_owned()))
     }
 
     fn set_prompt_context(
@@ -1149,10 +1563,26 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         state.produced = false;
         state.unconstrained = false;
         state.flushed = false;
+        state.ended = false;
         state.reasoning = state.context.as_ref().is_some_and(|c| c.opens_reasoning);
         state.reasoning_tokens = 0;
         state.budget_closed = false;
         state.emitted = false;
+        // The rendered prompt is the history copies come from, however much
+        // of it a restore covers (text prompts only: image rows hold
+        // placeholder tokens).
+        state.history_ok =
+            state.context.as_ref().is_some_and(|c| !c.tokens.is_empty() && !c.has_images());
+        state.history.clear();
+        if state.history_ok
+            && let Some(context) = &state.context
+        {
+            state.history.extend_from_slice(&context.tokens);
+        }
+        state.lookup.clear();
+        state.lookup.begin_request();
+        state.raw_calls = false;
+        state.raw_reasoning = state.reasoning;
         state.reset_host();
         check(inner.embed.decoder_reset(&mut state.decoder), "decoder")
     }
@@ -1211,7 +1641,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         let size = u32::try_from(inner.embed.vocabulary_size())
             .map_err(|_| Error::runtime("loom: invalid vocabulary"))?;
         ConstraintVocabulary::new(size, |id| {
-            let stop = inner.embed.is_stop_token(to_loom(id));
+            let stop = self.is_stop_locked(&mut inner, to_loom(id));
             let text = if stop { Vec::new() } else { decode_locked(&mut inner, &[to_loom(id)])? };
             Ok(Piece { text, stop })
         })
@@ -1248,7 +1678,9 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                 return Err(Error::logic("loom row lost its state"));
             }
             self.reset_row_locked(&mut inner, state)?;
-            if !reserve_locked(&mut inner, |embed| embed.row_begin(row, None, extent, true))? {
+            if !reserve_locked(&self.model, &mut inner, |embed| {
+                embed.row_begin(row, None, extent, true)
+            })? {
                 return Err(gufo_cache::Error::Exhausted.into());
             }
         } else {
@@ -1261,7 +1693,8 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                 )));
             }
             if inner.embed.row_extent(row) < extent {
-                if !reserve_locked(&mut inner, |embed| embed.row_extend(row, extent))? {
+                if !reserve_locked(&self.model, &mut inner, |embed| embed.row_extend(row, extent))?
+                {
                     return Err(gufo_cache::Error::Exhausted.into());
                 }
                 state.bound.clear();
@@ -1276,14 +1709,14 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                 context.projected.store(true, Ordering::Relaxed);
             }
             if let Some(token) = state.deferred {
-                check(inner.embed.row_prefill(row, &[token]), "prefill")?;
+                self.model.run(inner.embed.row_prefill(row, &[token]), "prefill")?;
             }
             let now = count - usize::from(last);
             let step = self.model.info().prefill_capacity.max(1) as usize;
             let mut done = 0;
             while done < now {
                 let chunk = step.min(now - done);
-                check(
+                self.model.run(
                     inner.embed.row_prefill_request(
                         row,
                         &context.request,
@@ -1308,7 +1741,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         );
         state.deferred = last.then_some(last_token);
         if !input.is_empty() {
-            check(inner.embed.row_prefill(row, &input), "prefill")?;
+            self.model.run(inner.embed.row_prefill(row, &input), "prefill")?;
         }
         state.position += count;
         Ok(TextPrefillStep { consumed_tokens: count, decode_ready: last })
@@ -1382,7 +1815,7 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         if rows.is_empty() {
             return Ok(results);
         }
-        match check(inner.embed.decode_batch(&rows), "decode") {
+        match self.model.run(inner.embed.decode_batch(&rows), "decode") {
             Ok(()) => {
                 for &i in &packed {
                     commit(&mut *advances[i].state);
@@ -1413,13 +1846,14 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
     /// when the package has a drafter. After the epoch each row's next
     /// selection is known, so a response that ends here releases its
     /// withheld output (tool calls) with its last token. Requests that
-    /// sample on the host run their own undrafted epoch with the host's
-    /// token. Each row reports the epoch it ran in: its width is the rows
-    /// that epoch submitted, so a batch split into hosted and device epochs
-    /// reports each one, and a row that ran no epoch (stopped, forced, out
-    /// of budget) keeps the serial default. The embed API returns no plan of
-    /// its own, so this is the cohort submitted in one successful call, not
-    /// a device measurement.
+    /// sample on the host run undrafted with the host's token: in the device
+    /// rows' epoch when no row drafts, else in their own. Each row reports
+    /// the epoch it ran in: its width is the rows that epoch submitted, so a
+    /// batch split into hosted and drafted device epochs reports each one,
+    /// and a row that ran no epoch (stopped, forced, out of budget) keeps
+    /// the serial default. The embed API returns no plan of its own, so this
+    /// is the cohort submitted in one successful call, not a device
+    /// measurement.
     fn decode_batch(
         &self,
         decodes: &mut [TextRunnerDecode<'_, LoomState<E>, SamplerState>],
@@ -1431,6 +1865,11 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         let mut active = Vec::new();
         let mut rows = Vec::new();
         let mut limits = Vec::new();
+        // Per active row: the copied proposals (DRAFT_SLOTS slots), how
+        // many, and where in the history they were copied from.
+        let mut drafts: Vec<i32> = Vec::new();
+        let mut copied: Vec<u32> = Vec::new();
+        let mut copy_starts: Vec<usize> = Vec::new();
         // Rows whose token the host chose: index, token, the request's
         // sampler after accepting it.
         let mut hosted: Vec<(usize, i32, SamplerState)> = Vec::new();
@@ -1485,22 +1924,91 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                 };
                 let reserve = if limit != 0 { u64::from(depth) + 2 } else { 2 };
                 self.ensure_extent_locked(&mut inner, state, reserve)?;
+                let mut slots = [0; DRAFT_SLOTS];
+                let (copies, copy_start) = self.copy_locked(
+                    &mut inner,
+                    state,
+                    to_loom(selection.token),
+                    sampler.config().temperature > 0.0,
+                    limit.saturating_sub(1) as usize,
+                    &mut slots,
+                );
                 step.selections.push(selection);
                 active.push(i);
                 rows.push(state.row());
                 limits.push(limit);
+                drafts.extend_from_slice(&slots);
+                copied.push(copies);
+                copy_starts.push(copy_start);
                 Ok(())
             })();
             if let Err(error) = result {
                 failures[i] = Some(error);
             }
         }
+        // Copies offered this epoch go through the gate (CopyGate), in epochs
+        // of one row only: beside other rows a copied span changes the epoch
+        // for all of them (Qwen4's MTP drafter: the other rows' decode slows
+        // by a fifth), which one epoch's rate does not show fairly.
+        if active.len() > 1 {
+            copied.fill(0);
+        }
+        let offered = copied.iter().any(|&copies| copies != 0);
+        let copying = offered
+            && self.copy_gate.lock().unwrap_or_else(PoisonError::into_inner).allow(active.len());
+        if offered && !copying {
+            copied.fill(0);
+        }
+        // Without drafting, every row consumes one token: hosted rows the
+        // host's, device rows their own pending selection, which decode_batch
+        // feeds them. One epoch then serves both kinds instead of two.
+        let drafted = limits.iter().any(|&limit| limit != 0);
+        if !hosted.is_empty() && !active.is_empty() && !drafted {
+            let mut all_rows: Vec<u32> =
+                hosted.iter().map(|&(i, ..)| decodes[i].state.row()).collect();
+            let mut all_tokens: Vec<i32> = hosted.iter().map(|&(_, token, _)| token).collect();
+            for &row in &rows {
+                all_rows.push(row);
+                all_tokens.push(inner.embed.row_token(row));
+            }
+            let plan = plan_of(all_rows.len());
+            let result: Result<()> = (|| {
+                self.model
+                    .run(inner.embed.decode_batch_tokens(&all_rows, &all_tokens), "decode")?;
+                for (i, _, probe) in &mut hosted {
+                    let max_tokens = decodes[*i].max_tokens;
+                    let state = &mut *decodes[*i].state;
+                    commit(state);
+                    if state.flag {
+                        self.sample_next_locked(&mut inner, state, probe)?;
+                    } else {
+                        state.next = None;
+                    }
+                    steps[*i].execution_plan = plan;
+                    self.finish_locked(&mut inner, state, &mut steps[*i], max_tokens)?;
+                }
+                for &i in &active {
+                    let max_tokens = decodes[i].max_tokens;
+                    let state = &mut *decodes[i].state;
+                    commit(state);
+                    steps[i].execution_plan = plan;
+                    self.finish_locked(&mut inner, state, &mut steps[i], max_tokens)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = result {
+                for i in hosted.iter().map(|&(i, ..)| i).chain(active.iter().copied()) {
+                    failures[i] = Some(error.clone());
+                }
+            }
+            return Ok(collect_steps(steps, failures));
+        }
         if !hosted.is_empty() {
             let hosted_rows: Vec<u32> =
                 hosted.iter().map(|&(i, ..)| decodes[i].state.row()).collect();
             let tokens: Vec<i32> = hosted.iter().map(|&(_, token, _)| token).collect();
             let result: Result<()> = (|| {
-                check(inner.embed.decode_batch_tokens(&hosted_rows, &tokens), "decode")?;
+                self.model.run(inner.embed.decode_batch_tokens(&hosted_rows, &tokens), "decode")?;
                 let plan = plan_of(hosted.len());
                 for (i, _, probe) in &mut hosted {
                     let max_tokens = decodes[*i].max_tokens;
@@ -1523,11 +2031,10 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
             }
         }
         if !active.is_empty() {
-            let drafted = limits.iter().any(|&limit| limit != 0);
             let plan = plan_of(active.len());
             let result: Result<()> = (|| {
                 if !drafted {
-                    check(inner.embed.decode_batch(&rows), "decode")?;
+                    self.model.run(inner.embed.decode_batch(&rows), "decode")?;
                     for &i in &active {
                         let max_tokens = decodes[i].max_tokens;
                         let state = &mut *decodes[i].state;
@@ -1537,7 +2044,21 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                     }
                     return Ok(());
                 }
-                let verified = check(inner.embed.verify_batch(&rows, &limits), "verify")?;
+                let started = Instant::now();
+                let verified = self.model.run(
+                    inner.embed.verify_batch_drafts(&rows, &limits, &drafts, &copied),
+                    "verify",
+                )?;
+                if offered {
+                    let ms = started.elapsed().as_secs_f64() * 1e3;
+                    let produced: usize = verified.iter().map(|v| v.tokens.len()).sum();
+                    self.copy_gate.lock().unwrap_or_else(PoisonError::into_inner).observe(
+                        active.len(),
+                        copying,
+                        produced as f64,
+                        ms,
+                    );
+                }
                 for (k, &i) in active.iter().enumerate() {
                     let max_tokens = decodes[i].max_tokens;
                     let state = &mut *decodes[i].state;
@@ -1545,20 +2066,44 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                     commit(state);
                     let accepted = verified.get(k).map(|v| v.tokens.clone()).unwrap_or_default();
                     // Every output but the last entered state; the last stays
-                    // pending.
+                    // pending. An extra stop among them (Loom accepts past it)
+                    // ends the response there; the row cannot rewind, so the
+                    // tokens it consumed after the stop are reported too,
+                    // without text, and the response's history matches the
+                    // row.
                     for &token in accepted.iter().take(accepted.len().saturating_sub(1)) {
-                        let piece = self.piece_locked(&mut inner, state, token)?;
+                        let mut piece = self.piece_locked(&mut inner, state, token)?;
+                        if state.stop_at_eos && self.model.extra_stop(token) {
+                            state.ended = true;
+                        }
+                        if state.ended {
+                            piece.clear();
+                        }
                         step.selections.push(TextDecodeSelection {
                             token: to_token(token),
                             piece,
                             ..TextDecodeSelection::default()
                         });
                         commit(state);
+                        if state.history_ok {
+                            state.history.push(token);
+                        }
                     }
-                    if limits[k] != 0 {
+                    let kept = accepted.len().saturating_sub(1);
+                    if copied[k] != 0 {
+                        // Copied proposals are drafts too (lookup is their
+                        // subset), as the other runners count them.
+                        let copies = copied[k] as usize;
+                        step.draft_rounds = 1;
+                        step.draft_tokens = copies;
+                        step.draft_accepted_tokens = kept;
+                        step.lookup_tokens = copies;
+                        step.lookup_accepted_tokens = kept;
+                        state.lookup.observe(copy_starts[k], copies, kept);
+                    } else if limits[k] != 0 {
                         step.draft_rounds = 1;
                         step.draft_tokens = depth as usize;
-                        step.draft_accepted_tokens = accepted.len().saturating_sub(1);
+                        step.draft_accepted_tokens = kept;
                     }
                     step.execution_plan = plan;
                     self.finish_locked(&mut inner, state, step, max_tokens)?;
@@ -1571,18 +2116,18 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
                 }
             }
         }
-        Ok(steps
-            .into_iter()
-            .zip(failures)
-            .map(|(step, failure)| match failure {
-                Some(error) => Err(error),
-                None => Ok(step),
-            })
-            .collect())
+        Ok(collect_steps(steps, failures))
     }
 
     fn checkpoint_position(&self, state: &LoomState<E>) -> Result<usize> {
         Ok(state.position())
+    }
+
+    /// A failed Loom model fails every later call ([`LoomModel::run`]), so
+    /// it reports itself lost: readiness fails and requests end at once
+    /// until a restart (`DeviceUsable`, `PollDevice`).
+    fn poll_device(&self) -> DeviceStatus {
+        if self.model.failed() { DeviceStatus::Lost } else { DeviceStatus::Usable }
     }
 
     fn create_cache_resources(
@@ -1609,6 +2154,21 @@ impl<E: TextEmbed> TextModelRunner for LoomRunner<E> {
         state.stale = false;
         Ok(())
     }
+}
+
+/// Each row's step, or its failure.
+fn collect_steps(
+    steps: Vec<TextDecodeStep>,
+    failures: Vec<Option<Error>>,
+) -> Vec<Result<TextDecodeStep>> {
+    steps
+        .into_iter()
+        .zip(failures)
+        .map(|(step, failure)| match failure {
+            Some(error) => Err(error),
+            None => Ok(step),
+        })
+        .collect()
 }
 
 /// The execution an epoch of `rows` rows used.

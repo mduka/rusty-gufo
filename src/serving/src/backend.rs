@@ -12,6 +12,7 @@ pub use gufo_core::text::InitialOutputState;
 pub use gufo_core::text::ReasoningMarkup;
 use gufo_core::text::{
     CancellationCheck, ChatRequest, Error, GenerationErrorCode, ReasoningOptions, Result, Token,
+    ToolDialect,
 };
 
 pub use crate::component_text_cache::ComponentCacheMetrics;
@@ -310,6 +311,13 @@ pub trait GenerationRequest: Send {
     /// (`QwenVerbatimValues`, Gufo #2023).
     fn qwen_verbatim_values(&self) -> bool {
         false
+    }
+
+    /// The runner's own tool-call dialect, which output is parsed with in
+    /// place of [`Self::tool_format`]'s when set
+    /// ([`TextModelRunner::tool_dialect`](gufo_core::text::TextModelRunner::tool_dialect)).
+    fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+        None
     }
 
     /// The delimiters of the model's reasoning block, which the response

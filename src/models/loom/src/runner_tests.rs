@@ -7,15 +7,15 @@ use gufo_core::json;
 use gufo_core::json_constraint::{JsonConstraint, TokenConstraint, ToolFormat, ToolSyntax};
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs};
 use gufo_core::text::{
-    ChatMessage, ChatRequest, ChatRole, ChatTool, InitialOutputState, OutputGrammar,
+    ChatMessage, ChatRequest, ChatRole, ChatTool, DeviceStatus, InitialOutputState, OutputGrammar,
     TextExecutionPlanKind, TextModelRunner, TextRunnerDecode, TextRunnerState as _, ToolChoice,
 };
 use gufo_loom_embed::TextEmbed as _;
 
 use crate::dialect::native_dialect_of;
-use crate::fake::{self, EOS, FakeEmbed, FakeRuntime, Script, VOCABULARY, WIDTH};
+use crate::fake::{self, EOS, FakeCheckpoint, FakeEmbed, FakeRuntime, Script, VOCABULARY, WIDTH};
 use crate::model::{LoomOptions, SpeculativeBackend};
-use crate::runner::LoomRunner;
+use crate::runner::{CopyGate, LoomRunner};
 use crate::state::{LoomState, RowPool};
 
 #[derive(Debug, Default)]
@@ -23,7 +23,11 @@ struct Run {
     tokens: Vec<u32>,
     logprobs: Vec<Option<TokenLogprobs>>,
     text: String,
+    /// Per selection, as the server streams them.
+    pieces: Vec<String>,
     stopped: bool,
+    lookup: usize,
+    lookup_accepted: usize,
     epochs_host: usize,
     epochs_device: usize,
     exported: usize,
@@ -55,6 +59,29 @@ impl Fixture {
         chat: Option<&str>,
         speculative_off: bool,
     ) -> Self {
+        Self::build(runtime, logits, rows, chat, speculative_off, "")
+    }
+
+    /// [`Fixture::new`] whose llm_config.json also holds the top-level
+    /// members `config` (JSON members without braces).
+    fn with_config(
+        runtime: &FakeRuntime,
+        logits: bool,
+        rows: usize,
+        chat: &str,
+        config: &str,
+    ) -> Self {
+        Self::build(runtime, logits, rows, Some(chat), false, config)
+    }
+
+    fn build(
+        runtime: &FakeRuntime,
+        logits: bool,
+        rows: usize,
+        chat: Option<&str>,
+        speculative_off: bool,
+        config: &str,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         // A package without "llm.logits" samples on the device.
         std::fs::write(
@@ -69,8 +96,9 @@ impl Fixture {
             std::fs::write(
                 dir.path().join("llm_config.json"),
                 format!(
-                    r#"{{"sdk":{{"hrx_loom":"{}"}},"chat":{chat}}}"#,
-                    gufo_loom_embed::HRX_LOOM
+                    r#"{{"sdk":{{"hrx_loom":"{}"}},"chat":{chat}{}{config}}}"#,
+                    gufo_loom_embed::HRX_LOOM,
+                    if config.is_empty() { "" } else { "," }
                 ),
             )
             .unwrap();
@@ -149,9 +177,12 @@ impl Fixture {
                 run.tokens.push(selection.token);
                 run.logprobs.push(selection.logprobs.clone());
                 run.text.push_str(&String::from_utf8_lossy(&selection.piece));
+                run.pieces.push(String::from_utf8_lossy(&selection.piece).into_owned());
                 n += 1;
             }
             run.stopped = step.stop;
+            run.lookup += step.lookup_tokens;
+            run.lookup_accepted += step.lookup_accepted_tokens;
             if step.selections.is_empty() && !step.stop {
                 break;
             }
@@ -268,6 +299,318 @@ fn speculative_off_leaves_the_drafter_idle() {
             sampler.accept(selection.token).unwrap();
         }
     }
+}
+
+/// A failed epoch ends the model, a refused one does not (upstream's
+/// `TestFailedModelIsLost`).
+#[test]
+fn a_failed_model_is_lost() {
+    for refused in [true, false] {
+        let runtime = runtime(Arc::new(peak));
+        let f = Fixture::new(&runtime, false, 2, Some(HERMES_CHAT));
+        assert_eq!(f.runner.poll_device(), DeviceStatus::Usable, "a loaded model is usable");
+        let mut state = f.state(0);
+        f.start(&mut state, &default_request());
+        // Loom checks a plan before it submits anything; other errors come
+        // from submitted work (release builds keep only the status code).
+        runtime.state().decode_error = if refused {
+            "model.c:1340: INVALID_ARGUMENT; invalid text epoch span 0".into()
+        } else {
+            "UNKNOWN".into()
+        };
+        let mut sampler = SamplerState::new(greedy(), &[]).unwrap();
+        let step = {
+            let mut decodes =
+                [TextRunnerDecode { state: &mut state, max_tokens: 8, sampler: &mut sampler }];
+            f.runner.decode_batch(&mut decodes).unwrap().pop().unwrap()
+        };
+        assert!(step.is_err(), "the epoch failed");
+        assert_eq!(
+            f.runner.poll_device(),
+            if refused { DeviceStatus::Usable } else { DeviceStatus::Lost },
+            "{}",
+            if refused { "a refused plan keeps the model" } else { "the model is lost" }
+        );
+    }
+}
+
+/// The package's rendering as text, and the prompt's token count
+/// (upstream's `TestRenderAndCount`).
+#[test]
+fn render_and_count() {
+    let runtime = runtime(Arc::new(peak));
+    let f = Fixture::new(&runtime, false, 2, Some(HERMES_CHAT));
+    let request = default_request();
+    let prepared = f.runner.prepare_prompt(&request).unwrap().unwrap();
+    let text = f.runner.render_prompt(&request).unwrap().unwrap();
+    assert!(text.starts_with("PROMPT:"), "the chat program's rendering: {text}");
+    assert_eq!(
+        f.runner.count_prompt_tokens(&request).unwrap(),
+        Some(prepared.tokens.len()),
+        "counted as prepared"
+    );
+}
+
+/// The prefix new conversations share: the leading system turns, up to
+/// where the first user turn's content starts; none without system turns or
+/// tools (upstream's `TestSharedPrefix`).
+#[test]
+fn the_shared_prefix_ends_after_the_system_turns() {
+    let runtime = runtime(Arc::new(peak));
+    let f = Fixture::new(&runtime, false, 2, None);
+    let request = ChatRequest::new(vec![
+        ChatMessage::new(ChatRole::System, "Q7shared9 rules"),
+        ChatMessage::new(ChatRole::User, "Hi there"),
+    ]);
+    let prompt = f.runner.prepare_prompt(&request).unwrap().unwrap();
+    let shared = prompt.shared_prefix_tokens;
+    assert!(
+        shared > 0 && shared < prompt.cache_prefix_tokens,
+        "between the system turn and the assistant framing: {shared}"
+    );
+    let head = String::from_utf8(f.runner.decode(&prompt.tokens[..shared]).unwrap()).unwrap();
+    assert!(
+        head.contains("Q7shared9 rules") && !head.contains("Hi there"),
+        "it holds the system turn, not the user's: {head}"
+    );
+    let plain = ChatRequest::new(vec![ChatMessage::new(ChatRole::User, "Q7shared9 Hi")]);
+    assert_eq!(
+        f.runner.prepare_prompt(&plain).unwrap().unwrap().shared_prefix_tokens,
+        0,
+        "no system turns and no tools: nothing shared"
+    );
+}
+
+const DOC: &str = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi \
+                   omicron pi rho sigma tau upsilon phi chi psi omega";
+
+fn copy_request() -> ChatRequest {
+    ChatRequest::new(vec![ChatMessage::new(ChatRole::User, "Q7copy9")])
+}
+
+/// Copy drafts: a response repeating its prompt verifies copied proposals
+/// in place of the drafter's, and the text is the model's own (upstream's
+/// `TestCopyDrafts`).
+#[test]
+fn copy_drafts_verify_repeated_context() {
+    for depth in [3, 0] {
+        let runtime = runtime(Arc::new(peak));
+        runtime.state().draft_depth = depth;
+        runtime.state().copy_text = DOC.into();
+        let f = Fixture::new(&runtime, false, 2, Some(HERMES_CHAT));
+        let request = copy_request();
+        let base = f.runner.prepare_prompt(&request).unwrap().unwrap().tokens.len() as i32;
+        // The model writes the document again, then stops.
+        runtime.state().script = scripted(base, DOC);
+        let run = f.generate(0, greedy(), 400, &request);
+        assert_eq!(run.text, DOC, "the model's own text");
+        if depth == 0 {
+            assert_eq!(run.lookup, 0, "no drafter: nothing is verified");
+            continue;
+        }
+        assert!(
+            run.lookup > 0 && 2 * run.lookup_accepted > run.lookup,
+            "copies are proposed and mostly kept: {} of {}",
+            run.lookup_accepted,
+            run.lookup
+        );
+    }
+    // One batch: two rows that could copy their prompt's document, and a
+    // third (another prompt, nothing to copy). While rows share an epoch none
+    // copies (CopyGate); each row's text is what it writes alone.
+    let runtime = runtime(Arc::new(peak));
+    runtime.state().draft_depth = 3;
+    runtime.state().copy_text = DOC.into();
+    let f = Fixture::new(&runtime, false, 3, Some(HERMES_CHAT));
+    let base = f.runner.prepare_prompt(&copy_request()).unwrap().unwrap().tokens.len() as i32;
+    runtime.state().script = scripted(base, DOC);
+    let requests = [copy_request(), copy_request(), default_request()];
+    let alone = f.generate(2, greedy(), 150, &requests[2]).text;
+    let mut states: Vec<_> = (0..3).map(|row| f.state(row)).collect();
+    let mut samplers: Vec<_> = (0..3).map(|_| SamplerState::new(greedy(), &[]).unwrap()).collect();
+    for (state, request) in states.iter_mut().zip(&requests) {
+        f.start(state, request);
+    }
+    let mut texts = [String::new(), String::new(), String::new()];
+    let mut left = [150; 3];
+    let mut done = [false; 3];
+    let mut copied = 0;
+    for _ in 0..200 {
+        let which: Vec<usize> = (0..3).filter(|&r| !done[r]).collect();
+        if which.is_empty() {
+            break;
+        }
+        let steps = {
+            let mut decodes: Vec<_> = states
+                .iter_mut()
+                .zip(samplers.iter_mut())
+                .enumerate()
+                .filter(|(r, _)| !done[*r])
+                .map(|(r, (state, sampler))| TextRunnerDecode {
+                    state,
+                    max_tokens: left[r],
+                    sampler,
+                })
+                .collect();
+            f.runner.decode_batch(&mut decodes).unwrap()
+        };
+        for (step, &r) in steps.into_iter().zip(&which) {
+            let step = step.unwrap();
+            if which.len() > 1 {
+                copied += step.lookup_tokens;
+            }
+            for selection in &step.selections {
+                samplers[r].accept(selection.token).unwrap();
+                texts[r].push_str(&String::from_utf8_lossy(&selection.piece));
+                left[r] -= 1;
+            }
+            done[r] = step.stop || left[r] == 0 || (step.selections.is_empty() && !step.stop);
+        }
+    }
+    assert_eq!([texts[0].as_str(), texts[1].as_str()], [DOC, DOC], "copying rows in a batch");
+    assert_eq!(texts[2], alone, "the drafter's row beside them");
+    assert_eq!(copied, 0, "no copies beside other rows");
+}
+
+/// The copy gate: copies that make epochs slower back off, copies that make
+/// them faster keep going, with short drafting runs to keep measuring
+/// (upstream's `TestCopyGate`).
+#[test]
+fn the_copy_gate_keeps_copies_only_where_they_pay() {
+    // Feeds `epochs` eligible epochs at width 2: copying epochs run at
+    // `copy_rate` tokens/ms, the others at `plain_rate`. Returns how many
+    // copied.
+    let run = |gate: &mut CopyGate, copy_rate: f64, plain_rate: f64, epochs: usize| {
+        let mut copied = 0;
+        for _ in 0..epochs {
+            let copy = gate.allow(2);
+            copied += usize::from(copy);
+            gate.observe(2, copy, if copy { copy_rate } else { plain_rate }, 1.0);
+        }
+        copied
+    };
+    let mut gate = CopyGate::default();
+    let copied = run(&mut gate, 12.0, 10.0, 640);
+    // Copying runs of 56 epochs between drafting runs of 8.
+    assert!(copied >= 640 * 56 / 64 - 24, "faster copies keep copying: {copied}");
+    let mut gate = CopyGate::default();
+    let copied = run(&mut gate, 7.0, 10.0, 640);
+    assert!(copied < 640 / 4, "slower copies back off: {copied}");
+    assert!(run(&mut gate, 7.0, 10.0, 640) < 640 / 16, "and stay off while they keep losing");
+    // Width 1 learns apart from width 2.
+    let mut gate = CopyGate::default();
+    run(&mut gate, 7.0, 10.0, 640);
+    let mut alone = 0;
+    for _ in 0..64 {
+        let copy = gate.allow(1);
+        alone += usize::from(copy);
+        gate.observe(1, copy, if copy { 12.0 } else { 10.0 }, 1.0);
+    }
+    assert!(alone >= 48, "another width copies on its own measure: {alone}");
+}
+
+/// Kernels the compiler rejects at the sessions' span count: one retry with
+/// a multiple of 8, and a model that loads (upstream's
+/// `TestSpanCapacityRetry`).
+#[test]
+fn a_span_count_loom_cannot_compile_is_widened_once() {
+    let runtime = runtime(Arc::new(peak));
+    runtime.state().reject_spans_below = 8;
+    let f = Fixture::new(&runtime, false, 4, Some(HERMES_CHAT));
+    assert_eq!(runtime.state().opened_spans, 8, "reopened with room for 8 spans");
+    assert_eq!(f.runner.model().info().rows, 4, "still four sessions");
+    let fits = self::runtime(Arc::new(peak));
+    fits.state().reject_spans_below = 2;
+    let _f = Fixture::new(&fits, false, 2, Some(HERMES_CHAT));
+    assert_eq!(fits.state().opened_spans, 2, "a span count that compiles stays");
+}
+
+/// llm_config's `extra_eos_ids` end a response, on the device and on the
+/// host (upstream's `TestExtraStops`).
+#[test]
+fn extra_stops_end_a_response() {
+    for logits in [false, true] {
+        let free_run = {
+            let runtime = runtime(Arc::new(peak));
+            let f = Fixture::new(&runtime, logits, 2, Some(HERMES_CHAT));
+            f.generate(0, greedy(), 24, &default_request()).tokens
+        };
+        assert_eq!(free_run.len(), 24);
+        // The first token that does not appear before position 6 stops there.
+        let at = (6..free_run.len())
+            .find(|&at| !free_run[..at].contains(&free_run[at]))
+            .expect("a token new after position 6");
+        let stop = free_run[at];
+        let runtime = runtime(Arc::new(peak));
+        let f = Fixture::with_config(
+            &runtime,
+            logits,
+            2,
+            HERMES_CHAT,
+            &format!(r#""extra_eos_ids":[{stop}]"#),
+        );
+        assert!(f.runner.is_stop_token(stop), "an extra stop is a stop token");
+        let run = f.generate(0, greedy(), 24, &default_request());
+        assert!(run.stopped, "the response stops");
+        assert_eq!(
+            run.tokens,
+            free_run[..at],
+            "{}: the same tokens up to the stop",
+            if logits { "logits" } else { "device" }
+        );
+    }
+}
+
+/// tool_choice none renders no tools; the package would render them
+/// anyway (upstream's `TestToolChoiceNone`).
+#[test]
+fn tool_choice_none_keeps_the_tools_out_of_the_prompt() {
+    let runtime = runtime(Arc::new(peak));
+    let f = Fixture::new(&runtime, false, 2, Some(HERMES_CHAT));
+    let mut request = weather_request(ToolChoice::Auto);
+    request.messages = vec![ChatMessage::new(ChatRole::User, "Q7shared9")];
+    let with_tools = f.runner.render_prompt(&request).unwrap().unwrap();
+    assert!(with_tools.contains("get_weather"), "auto renders the tools: {with_tools}");
+    request.tool_choice = ToolChoice::None;
+    let without = f.runner.render_prompt(&request).unwrap().unwrap();
+    assert!(
+        !without.contains("get_weather") && !without.contains("tool_choice"),
+        "none renders none: {without}"
+    );
+}
+
+/// Under pool pressure the least recently used checkpoint goes first: a
+/// prefix every request restores outlives ones captured after it
+/// (upstream's `TestCheckpointRelease`).
+#[test]
+fn checkpoints_are_released_least_recently_used_first() {
+    let runtime = runtime(Arc::new(peak));
+    {
+        let f = Fixture::new(&runtime, false, 2, Some(HERMES_CHAT));
+        let mut inner = f.runner.model().lock();
+        let (shared, first, second) =
+            (FakeCheckpoint(0x10), FakeCheckpoint(0x20), FakeCheckpoint(0x30));
+        let shared_id = inner.keep(shared);
+        let first_id = inner.keep(first);
+        inner.keep(second);
+        assert_eq!(
+            inner.checkpoints.use_checkpoint(shared_id),
+            Some(&shared),
+            "a restore finds it"
+        );
+        assert!(inner.release_least_recent());
+        assert!(inner.release_least_recent());
+        assert_eq!(runtime.state().released, [first, second], "captured-only checkpoints go first");
+        assert_eq!(inner.checkpoints.use_checkpoint(first_id), None, "a released one misses");
+        assert_eq!(
+            inner.checkpoints.use_checkpoint(shared_id),
+            Some(&shared),
+            "the restored one stays"
+        );
+        assert!(inner.release_least_recent());
+        assert!(!inner.release_least_recent(), "none left");
+    }
+    assert_eq!(runtime.state().released.len(), 3, "nothing is released twice at close");
 }
 
 #[test]
@@ -409,6 +752,130 @@ fn weather_grammar(syntax: Option<&ToolSyntax>, required: bool) -> Arc<JsonConst
         }
     };
     grammar.unwrap().unwrap()
+}
+
+/// A script where the model writes `plan` from prompt position `base` on,
+/// then its stop token.
+fn scripted(base: i32, plan: &str) -> Script {
+    let plan = plan.as_bytes().to_vec();
+    Arc::new(move |last, position, out: &mut [f32]| {
+        peak(last, position, out);
+        let Ok(index) = usize::try_from(position - base) else {
+            return;
+        };
+        out[..fake::BYTES as usize].fill(-20.0);
+        out[plan.get(index).map_or(EOS as usize, |&byte| usize::from(byte))] = 5.0;
+    })
+}
+
+/// The index of the piece that completes `needle` in the streamed text.
+fn streamed_at(run: &Run, needle: &str) -> usize {
+    let mut streamed = String::new();
+    for (i, piece) in run.pieces.iter().enumerate() {
+        streamed.push_str(piece);
+        if streamed.contains(needle) {
+            return i;
+        }
+    }
+    run.pieces.len()
+}
+
+/// The server's parser reads Hermes and Qwen calls as they stream
+/// (upstream's `TestRawCalls`; the end-of-response markup is
+/// `chat::tests::tool_markup_spells_qwen_where_its_tags_can`).
+#[test]
+fn raw_calls_stream_to_the_parser() {
+    let call = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
+    let qwen = r#"{"call_format":"qwen_xml","call_marker":"<tool_call>","think_open":"<think>\n","think_end":"</think>"}"#;
+    for tools in [true, false] {
+        let runtime = runtime(Arc::new(peak));
+        runtime.state().withhold_calls = true;
+        let f = Fixture::new(&runtime, false, 2, Some(qwen));
+        assert_eq!(f.runner.tool_format(), ToolFormat::Qwen, "Qwen XML packages parse Qwen");
+        assert!(f.runner.tool_dialect().is_none(), "a built-in dialect");
+        let request = if tools { weather_request(ToolChoice::Auto) } else { default_request() };
+        let base = f.runner.prepare_prompt(&request).unwrap().unwrap().tokens.len() as i32;
+        runtime.state().script = scripted(base, &format!("ok {call}"));
+        let run = f.generate(0, greedy(), 200, &request);
+        if !tools {
+            // Without tools the package's reader keeps its say: calls
+            // withheld.
+            assert_eq!(run.text, "ok ", "no tools, no raw calls");
+            continue;
+        }
+        assert_eq!(run.text, format!("ok {call}"), "the call once, raw");
+        // The call's arguments arrive while the model writes them, not at
+        // EOS.
+        assert!(
+            streamed_at(&run, "Paris") + 10 < run.pieces.len(),
+            "arguments stream before the call ends"
+        );
+    }
+    // Hermes: two calls with text between them, after content that ends in
+    // the marker's first byte. Each call streams raw exactly once.
+    let runtime = runtime(Arc::new(peak));
+    runtime.state().withhold_calls = true;
+    let f = Fixture::new(
+        &runtime,
+        false,
+        2,
+        Some(
+            r#"{"call_format":"hermes","call_marker":"<tool_call>","think_open":"<think>\n","think_end":"</think>"}"#,
+        ),
+    );
+    assert_eq!(f.runner.tool_format(), ToolFormat::Json, "Hermes packages parse JSON");
+    let request = weather_request(ToolChoice::Auto);
+    let hermes = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Oslo\"}}\n</tool_call>";
+    let plan = format!("x <{hermes}\nthen {hermes}");
+    let base = f.runner.prepare_prompt(&request).unwrap().unwrap().tokens.len() as i32;
+    runtime.state().script = scripted(base, &plan);
+    let run = f.generate(0, greedy(), 300, &request);
+    assert_eq!(run.text, plan, "both calls raw, the content intact");
+}
+
+/// A package's response: an Inkling 2 call's header streams raw only once
+/// its invoke marker shows it is a call, and not inside reasoning (the
+/// runner's side of upstream's `TestScannedInkling2`).
+#[test]
+fn inkling2_calls_stream_from_their_header() {
+    let call = r#"<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>"#;
+    let thought = "<|message_model|><|content_thinking|>maybe \
+                   <|message_model|>f<|content_invoke_tool_json|> later<|end_message|>";
+    for tools in [true, false] {
+        let runtime = runtime(Arc::new(peak));
+        runtime.state().withhold_calls = true;
+        runtime.state().call_marker = "<|message_model|>".into();
+        let f = Fixture::new(
+            &runtime,
+            false,
+            2,
+            Some(
+                r#"{"call_format":"inkling2","call_marker":"<|content_invoke_tool_json|>","think_open":"<|message_model|><|content_thinking|>","think_end":"<|end_message|>","thinking":"toggle"}"#,
+            ),
+        );
+        assert_eq!(
+            f.runner.tool_dialect().map(|d| d.id().to_owned()).as_deref(),
+            Some("loom-inkling2"),
+            "Inkling 2 packages parse their own dialect"
+        );
+        let request = if tools { weather_request(ToolChoice::Auto) } else { default_request() };
+        let base = f.runner.prepare_prompt(&request).unwrap().unwrap().tokens.len() as i32;
+        runtime.state().script = scripted(base, &format!("ok {thought}{call}{call}"));
+        let run = f.generate(0, greedy(), 400, &request);
+        if !tools {
+            assert_eq!(run.text, "ok ", "no tools, no raw calls");
+            continue;
+        }
+        assert_eq!(
+            run.text,
+            format!("ok {call}{call}"),
+            "both calls raw from their header, the thought not"
+        );
+        assert!(
+            streamed_at(&run, "Paris") + 10 < run.pieces.len(),
+            "arguments stream before the calls end"
+        );
+    }
 }
 
 #[test]
@@ -593,8 +1060,12 @@ fn each_row_reports_the_epoch_it_ran_in() {
     };
     assert_eq!(run(0, 2, 0, &[]), [2, 2], "two device rows: one width-2 epoch");
     assert_eq!(run(2, 0, 0, &[]), [2, 2], "two hosted rows: one width-2 epoch");
-    assert_eq!(run(2, 2, 0, &[]), [2, 2, 2, 2], "mixed: two width-2 epochs, not one of 4");
-    assert_eq!(run(1, 1, 0, &[]), [1, 1], "one of each: two serial epochs");
+    assert_eq!(
+        run(2, 2, 0, &[]),
+        [4, 4, 4, 4],
+        "mixed, undrafted: hosted and device rows in one width-4 epoch"
+    );
+    assert_eq!(run(1, 1, 0, &[]), [2, 2], "one of each: one width-2 epoch");
     assert_eq!(
         run(0, 3, 0, &[4, 0, 4]),
         [2, 1, 2],
@@ -746,7 +1217,18 @@ fn dialects_follow_the_package() {
             "{format}: auto tool use on the device"
         );
         let runtime = runtime(Arc::new(peak));
+        // Formats the server parses raw: the package's reader withholds
+        // their calls.
+        runtime.state().withhold_calls =
+            matches!(format, "qwen_xml" | "hermes" | "gemma4" | "inkling2");
+        runtime.state().call_marker = open.into();
         let f = Fixture::new(&runtime, true, 2, Some(chat));
+        let scanned = match format {
+            "gemma4" => Some("loom-gemma4"),
+            "inkling2" => Some("loom-inkling2"),
+            _ => None,
+        };
+        assert_eq!(f.runner.tool_dialect().map(|d| d.id().to_owned()).as_deref(), scanned);
         let syntax = f
             .runner
             .tool_grammar_syntax(&ChatRequest::default())
