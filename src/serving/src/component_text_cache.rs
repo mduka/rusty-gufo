@@ -5002,9 +5002,9 @@ impl<R: TextModelRunner> FrontierTask<R> {
             metrics: ComponentCacheMetrics::default(),
             account: None,
         };
-        let captured = task
-            .capture_reporting()
-            .map(|frontier| task.publish_snapshot(self.live, Arc::new(frontier), false));
+        let captured = task.capture_reporting().and_then(|frontier| {
+            task.publish_snapshot(self.live, Arc::new(frontier), false).map_err(CaptureError::from)
+        });
         let history = task.history.take();
         let slot = task.slot.take();
         lock(&shared.state).entries[self.index].history = history;
@@ -5901,8 +5901,14 @@ impl<R: TextModelRunner> ComponentLease<R> {
 
     /// New payload capacity a capture of the current frontier adds.
     pub fn capture_bytes(&self) -> Result<usize> {
+        Ok(self.frontier_payload_bytes()?)
+    }
+
+    /// [`capture_bytes`](Self::capture_bytes) in the cache's terms; fails
+    /// for a state invalidated or rewound since its last capture.
+    fn frontier_payload_bytes(&self) -> CacheResult<usize> {
         let positions = self.shared.adapter().positions(self.slot_ref()?);
-        Ok(self.history()?.new_payload_bytes(&positions)?)
+        self.history()?.new_payload_bytes(&positions)
     }
 
     /// New payload capacity an in-pass capture at `boundary` adds.
@@ -6891,26 +6897,29 @@ impl<R: TextModelRunner> ComponentLease<R> {
 
     /// Retains `snapshot` for `tokens` and queues it for disk; the bytes
     /// retained.
+    ///
+    /// Admission weighs what a capture of the slot's current frontier would
+    /// add (`Lease::Impl::Retain`), so publication fails when that frontier
+    /// cannot be measured: invalidated, or rewound below the last capture.
+    /// A request cancelled inside a step invalidates its state before it
+    /// commits, and so keeps no prompt snapshot.
     pub fn publish_snapshot(
         &mut self,
         tokens: Vec<Token>,
         snapshot: Arc<ComponentSnapshot>,
         fallback: bool,
-    ) -> usize {
+    ) -> CacheResult<usize> {
         let shared = self.shared.clone();
         if let Some(durable) = &snapshot.durable {
             let started = Instant::now();
             self.metrics.disk_queued_bytes += shared.persist_durable(durable).unwrap_or(0);
             self.metrics.disk_enqueue_ms += elapsed_ms(started);
-            return 0;
+            return Ok(0);
         }
         let Some(checkpoint) = &snapshot.checkpoint else {
-            return 0;
+            return Ok(0);
         };
-        let new_payload_bytes = match self.capture_bytes() {
-            Ok(bytes) => bytes,
-            Err(_) => snapshot.bytes,
-        };
+        let new_payload_bytes = self.frontier_payload_bytes()?;
         let mut retain = retention_request(
             shared.compatibility(self.adapted.as_deref()),
             &self.input,
@@ -6928,17 +6937,17 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let admitted = lock(&shared.state).retention.admit(&retain, &mut || Ok(checkpoint.clone()));
         shared.drain_demotion();
         if !admitted {
-            return 0;
+            return Ok(0);
         }
         if self.purpose == SnapshotPurpose::History {
             if self.edit_boundaries.len() == RetentionPolicy::RECORD_LIMIT {
                 logging::warn("cache", "too many edit boundaries in one turn");
-                return snapshot.bytes;
+                return Ok(snapshot.bytes);
             }
             self.edit_boundaries.push(checkpoint.id());
         }
         if !self.persist {
-            return snapshot.bytes;
+            return Ok(snapshot.bytes);
         }
         let started = Instant::now();
         let grid = self.disk_grid(checkpoint.boundary() as usize);
@@ -6949,7 +6958,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             }
         }
         self.metrics.disk_enqueue_ms += elapsed_ms(started);
-        snapshot.bytes
+        Ok(snapshot.bytes)
     }
 
     /// Publishes `snapshot` (if any) for `tokens` and keeps the live
@@ -6965,7 +6974,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             return Ok(0);
         }
         let bytes = match snapshot {
-            Some(snapshot) => self.publish_snapshot(tokens, snapshot, true),
+            Some(snapshot) => self.publish_snapshot(tokens, snapshot, true)?,
             None => 0,
         };
         if live_tokens.is_empty() {
@@ -7000,14 +7009,15 @@ impl<R: TextModelRunner> ComponentLease<R> {
             self.capture_boundary = live_tokens.len();
             self.purpose = SnapshotPurpose::Continuation;
             self.preserve_source = false;
-            match self.capture_reporting() {
-                Ok(frontier) => {
-                    let _ = self.publish_snapshot(live_tokens.clone(), Arc::new(frontier), false);
-                }
-                Err(error) => logging::info(
+            let published = self.capture_reporting().and_then(|frontier| {
+                self.publish_snapshot(live_tokens.clone(), Arc::new(frontier), false)
+                    .map_err(CaptureError::from)
+            });
+            if let Err(error) = published {
+                logging::info(
                     "cache",
                     &format!("event=frontier_capture_refused {}", error.frontier_refusal()),
-                ),
+                );
             }
         }
         let mut slot = self.slot.take().ok_or(Error::logic("inactive component lease"))?;

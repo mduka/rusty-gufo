@@ -74,7 +74,8 @@ pub struct TurnPolicy {
 
 /// An engine's draft-and-verify rounds.
 pub trait Speculation<S>: Send + Sync {
-    /// Most tokens one round emits.
+    /// Most tokens one round emits. Above one the engine drafts, and its
+    /// decode steps emit several tokens (`multi_token_decode`).
     fn max_tokens(&self) -> u32;
     /// Rows past the frontier a round may write: its verified block.
     fn round_rows(&self) -> usize;
@@ -84,9 +85,12 @@ pub trait Speculation<S>: Send + Sync {
     /// reset.
     fn rounds(&self, lanes: &mut [RoundLane<'_, S>]) -> Vec<Result<Round>>;
     /// The first token the lane's next round emits, as a round of it,
-    /// without emitting it: the lane's sampler is a copy the host drops, and
-    /// the round draws the same token. `None`: the engine previews nothing.
-    /// Asked of engines that decode in rounds
+    /// without emitting it (`SelectNext`). For a first-token preview the
+    /// lane's sampler is a copy the host drops, and the round draws the same
+    /// token; in the single-token steps of an engine without a drafter it is
+    /// the request's sampler, and [`Engine::decode`](crate::Engine::decode)
+    /// runs the token. `None`: the engine previews nothing. Asked of engines
+    /// that decode in rounds
     /// ([`EngineInfo::decode_in_rounds`](crate::EngineInfo::decode_in_rounds)).
     fn preview(&self, lane: &mut RoundLane<'_, S>) -> Result<Option<Round>> {
         let _ = lane;

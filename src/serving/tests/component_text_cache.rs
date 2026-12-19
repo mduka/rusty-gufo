@@ -56,7 +56,7 @@ fn publish(lease: &mut ComponentLease<FakeRunner>, tokens: &[Token]) -> usize {
         tokens
     ));
     let snapshot = lease.capture().expect("capture");
-    lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false)
+    lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false).expect("publish")
 }
 
 fn guard_rows(runner: &FakeRunner, lease: &mut ComponentLease<FakeRunner>, rows: usize) {
@@ -654,6 +654,56 @@ fn completed_cancelled_prompt_gets_a_retry_snapshot() {
     assert_eq!(replay.cached_prompt_tokens(), prompt.len());
     assert_eq!(generate(&mut replay), expected);
     replay.invalidate();
+}
+
+/// Fails every advance while set, as a step that cancellation interrupts.
+struct InterruptedSteps(Arc<std::sync::atomic::AtomicBool>);
+
+impl Hooks for InterruptedSteps {
+    fn advance(
+        &self,
+        _runner: &FakeRunner,
+        _state: &mut gufo_cache::testing::FakeSlot,
+        _token: Token,
+    ) -> Option<gufo_core::text::Result<()>> {
+        self.0
+            .load(Ordering::SeqCst)
+            .then(|| Err(gufo_core::text::Error::runtime("generation cancelled")))
+    }
+}
+
+#[test]
+fn cancel_inside_a_step_keeps_no_prompt_snapshot() {
+    // A cancel between steps publishes the complete prompt's snapshot,
+    // taken at the first token. One inside a step finds no reusable state
+    // and invalidates it first; publication then weighs a frontier rewound
+    // below the snapshot's capture (`Lease::Impl::Retain`) and fails, and
+    // the cancel keeps and reports nothing, as Gufo's `Request::Cancel`
+    // falls back to `Invalidate`. Only the stable boundary prefill
+    // published serves the next prompt.
+    for interrupted in [false, true] {
+        let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let runner = Arc::new(FakeRunner::with_hooks(InterruptedSteps(interrupt.clone())));
+        let pool = pool(&runner, 1);
+        let prompt = iota(40, 10);
+        let mut cancelled = request(&pool, &prompt, options(true, 35));
+        prefill(&mut cancelled);
+        generate(&mut cancelled);
+        if interrupted {
+            interrupt.store(true, Ordering::SeqCst);
+            cancelled.select_next().expect("select");
+            assert!(cancelled.advance().is_err());
+        }
+        let metrics = cancelled.cancel();
+        assert_eq!(metrics.component_cache.is_none(), interrupted);
+        assert_eq!(metrics.snapshot_bytes == 0, interrupted);
+        interrupt.store(false, Ordering::SeqCst);
+        let mut edited = prompt.clone();
+        edited.push(999);
+        let mut next = request(&pool, &edited, options(true, 40));
+        assert_eq!(next.cached_prompt_tokens(), if interrupted { 35 } else { prompt.len() });
+        next.invalidate();
+    }
 }
 
 /// Fails the next transfer once the test's own thread takes a transfer
@@ -1496,7 +1546,9 @@ fn capture_with(
     let bytes = lease.capture_bytes().expect("capture bytes");
     assert!(lease.try_reserve_snapshot(bytes, tokens.len(), false, purpose, &[]));
     let snapshot = lease.capture().expect("capture");
-    assert!(lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false) != 0);
+    assert!(
+        lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false).expect("publish") != 0
+    );
 }
 
 #[test]
@@ -1822,7 +1874,9 @@ fn fragmented_backing_keeps_complete_prompt() {
         &[]
     ));
     let snapshot = lease.capture().expect("fragmented backing rejected a complete prompt");
-    assert!(lease.publish_snapshot(prompt.to_vec(), Arc::new(snapshot), false) != 0);
+    assert!(
+        lease.publish_snapshot(prompt.to_vec(), Arc::new(snapshot), false).expect("publish") != 0
+    );
     assert_eq!(failed.load(Ordering::Relaxed), 0);
     lease.invalidate();
     let mut restored = acquire(&cache, &prompt, true);
@@ -2873,7 +2927,12 @@ fn grid_does_not_suppress_first_disk_prompt() {
         let bytes = lease.capture_bytes().expect("capture bytes");
         assert!(lease.try_reserve_snapshot(bytes, 40, true, SnapshotPurpose::History, &[]));
         let snapshot = lease.capture().expect("capture");
-        assert!(lease.publish_snapshot(prompt[..40].to_vec(), Arc::new(snapshot), false) != 0);
+        assert!(
+            lease
+                .publish_snapshot(prompt[..40].to_vec(), Arc::new(snapshot), false)
+                .expect("publish")
+                != 0
+        );
         assert!(lease.has_snapshot_for(&prompt[..40]));
         assert_eq!(lease.metrics().disk_queued_bytes, 0);
         append(&runner, &mut lease, &prompt[40..]);
@@ -3040,7 +3099,10 @@ fn windowed_deep_rows_survive_disk_restart(private_state: bool) {
             prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(lease.publish_snapshot(prompt.to_vec(), Arc::new(snapshot), false), 0);
+        assert_eq!(
+            lease.publish_snapshot(prompt.to_vec(), Arc::new(snapshot), false).expect("publish"),
+            0
+        );
         assert!(lease.metrics().disk_queued_bytes > 40000);
         lease.commit(prompt.to_vec(), None, prompt.to_vec()).expect("commit");
     };
@@ -3186,7 +3248,10 @@ fn unbacked_deep_rows_survive_disk_restart() {
         ));
         // Over 40,000 logical row bytes exceed the 32,768-byte row pool.
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
+        assert_eq!(
+            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false).expect("publish"),
+            0
+        );
         assert!(lease.metrics().disk_queued_bytes > 40000);
         assert!(wait_signal(&gate.reading, std::time::Duration::from_secs(5)));
         let pending =
@@ -3257,7 +3322,10 @@ fn unbacked_deep_rows_survive_disk_restart() {
             &prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
+        assert_eq!(
+            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false).expect("publish"),
+            0
+        );
         assert!(lease.metrics().disk_queued_bytes > 40000);
         lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         cache.flush_disk();
@@ -3312,22 +3380,24 @@ fn over_ram_capture_stages_private_state_under_pressure(protect: bool) {
     let log = capture_logs(|| {
         let cache = ComponentTextCache::new(runner.clone(), 1, RAM, Some(&disk), false, 0, true)
             .expect("cache");
-        let history = |lease: &mut ComponentLease<FakeRunner>,
-                       tokens: &[Token],
-                       boundary: usize| {
-            let bytes = lease.capture_bytes().expect("capture bytes");
-            assert!(lease.try_reserve_snapshot(
-                bytes,
-                boundary,
-                false,
-                SnapshotPurpose::History,
-                &[]
-            ));
-            let snapshot = lease.capture().expect("capture");
-            assert!(
-                lease.publish_snapshot(tokens[..boundary].to_vec(), Arc::new(snapshot), false) != 0
-            );
-        };
+        let history =
+            |lease: &mut ComponentLease<FakeRunner>, tokens: &[Token], boundary: usize| {
+                let bytes = lease.capture_bytes().expect("capture bytes");
+                assert!(lease.try_reserve_snapshot(
+                    bytes,
+                    boundary,
+                    false,
+                    SnapshotPurpose::History,
+                    &[]
+                ));
+                let snapshot = lease.capture().expect("capture");
+                assert!(
+                    lease
+                        .publish_snapshot(tokens[..boundary].to_vec(), Arc::new(snapshot), false)
+                        .expect("publish")
+                        != 0
+                );
+            };
         let prompt = iota(65536, 10);
         if !protect {
             // The cache may reclaim another conversation's history.
@@ -3619,7 +3689,10 @@ fn ram_refusal_names_ram_or_disk_step() {
                 &[]
             ));
             let snapshot = lease.capture().expect("capture");
-            assert!(lease.publish_snapshot(head.to_vec(), Arc::new(snapshot), false) != 0);
+            assert!(
+                lease.publish_snapshot(head.to_vec(), Arc::new(snapshot), false).expect("publish")
+                    != 0
+            );
             append(&runner, &mut lease, &prompt[64..]);
             bytes = lease.capture_bytes().expect("capture bytes");
             assert!(bytes != 0 && bytes <= RAM);
@@ -3859,7 +3932,12 @@ fn over_budget_capture_reclaims_for_its_metadata() {
             append(&runner, &mut lease, &tokens[end..]);
             reserve(&mut lease, tokens);
             let snapshot = lease.capture().expect("capture");
-            assert!(lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false) != 0);
+            assert!(
+                lease
+                    .publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false)
+                    .expect("publish")
+                    != 0
+            );
             lease.commit(Vec::new(), None, tokens.to_vec()).expect("commit");
             let ids = lease.metrics().captured_checkpoint_ids;
             assert_eq!(ids.len(), 1);
@@ -3882,7 +3960,10 @@ fn over_budget_capture_reclaims_for_its_metadata() {
             lease.capture().expect("capture")
         };
         assert!(snapshot.payload_bytes() > RAM);
-        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
+        assert_eq!(
+            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false).expect("publish"),
+            0
+        );
         lease.commit(Vec::new(), None, prompt.clone()).expect("commit");
         assert_eq!(
             cache.cached_prefix_tokens(&other, None, &RequestLora::default(), false),
@@ -3993,7 +4074,10 @@ fn ram_cache_off_commits_no_backing_and_keeps_live_frontiers() {
             if reserved {
                 let snapshot = lease.capture().expect("capture");
                 assert!(
-                    lease.publish_snapshot(conversation.clone(), Arc::new(snapshot), false) != 0
+                    lease
+                        .publish_snapshot(conversation.clone(), Arc::new(snapshot), false)
+                        .expect("publish")
+                        != 0
                 );
             }
             let metrics = lease.metrics();
@@ -4085,7 +4169,10 @@ fn retokenized_answer_continues_the_live_frontier() {
             tokens
         ));
         let snapshot = lease.capture().expect("capture");
-        assert!(lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false) != 0);
+        assert!(
+            lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false).expect("publish")
+                != 0
+        );
     };
     {
         // A retained generated frontier aligns a prompt after its slot was
@@ -4384,7 +4471,10 @@ fn retokenized_answer_moves_later_images() {
             tokens
         ));
         let snapshot = lease.capture().expect("capture");
-        assert!(lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false) != 0);
+        assert!(
+            lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false).expect("publish")
+                != 0
+        );
     };
     // Commits `frontier`, whose reply the model generated from `reply` on.
     let commit = |cache: &ComponentTextCache<FakeRunner>,
@@ -4738,7 +4828,10 @@ fn ram_cache_off_with_disk_commits_only_staging_backing() {
         assert!(queued > 0);
         // Nothing stays in RAM; the checkpoint goes to disk alone, and
         // publication queues it no second time.
-        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
+        assert_eq!(
+            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false).expect("publish"),
+            0
+        );
         assert_eq!(lease.metrics().disk_queued_bytes, queued);
         lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         cache.flush_disk();
@@ -4851,7 +4944,10 @@ fn host_below_reserve_refuses_unless_ram_cache_off() {
             &prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
+        assert_eq!(
+            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false).expect("publish"),
+            0
+        );
         assert!(lease.metrics().disk_queued_bytes > 0);
         lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         cache.flush_disk();
@@ -4907,7 +5003,9 @@ fn ram_cache_off_refuses_captures_within_the_disk_step() {
             if reserved {
                 // Only the RAM cache retains it; off sends it to disk alone.
                 let snapshot = lease.capture().expect("capture");
-                let retained = lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false);
+                let retained = lease
+                    .publish_snapshot(prompt.clone(), Arc::new(snapshot), false)
+                    .expect("publish");
                 assert_eq!(retained != 0, enabled);
             }
             lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");

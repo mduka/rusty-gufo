@@ -42,7 +42,7 @@ mod qwen4;
 use crate::bench::cpp_double;
 use crate::exit::ExitCode;
 use crate::host::text;
-use crate::sampling_options::{sampling_of, text_preset_of};
+use crate::sampling_options::{provider_preset_of, sampling_of};
 use crate::speculative::{
     SpeculativeConfig, default_mtp_model_path, refuse_driver_without_draft, speculative_config_for,
 };
@@ -188,18 +188,19 @@ fn parse_effort(value: &str) -> Option<ReasoningEffort> {
     }
 }
 
-/// `PromptReasoningOptions`.
-/// `ResolvePromptSampling`: the model's recommended sampling for the
-/// thinking mode under the options given on the command line.
+/// `ResolvePromptSampling`: the sampling the model's provider recommends
+/// for the thinking mode under the options given on the command line; a
+/// provider without defaults (Inkling 2 Mini's) keeps the command line's.
 fn resolve_sampling(options: &mut PromptOptions) {
     options.sampling = resolve_text_sampling(
-        text_preset_of(Path::new(&options.model_path)),
+        provider_preset_of(Path::new(&options.model_path)),
         reasoning(options).enabled,
         &options.sampling,
         &options.sampling_supplied,
     );
 }
 
+/// `PromptReasoningOptions`.
 fn reasoning(options: &PromptOptions) -> ReasoningOptions {
     let mut reasoning = ReasoningOptions::default();
     match options.reasoning_mode.as_str() {
@@ -362,9 +363,11 @@ pub fn run(command: TextCommand, request: &Request) -> (ExitCode, bool) {
 /// `prompt` or `chat` with text adapters (`RunRunnerPrompt`,
 /// `RunRunnerChat`): the model's runner on the server's backend
 /// in-process, with one session of `--context` tokens (0: the model's
-/// native context); requests apply the adapters' default scales and, as
-/// without adapters, the model's recommended sampling (`RunPrompt` and
-/// `RunChat` resolve it for `opt.lora`).
+/// native context); requests apply the adapters' default scales and the
+/// sampling defaults of the model's provider, which `RunPrompt` and
+/// `RunChat` resolve for `opt.lora` (Qwen's, Flash-Next's and
+/// Qwen4-35B-A3B's; Inkling 2 Mini's provider has none, so it keeps the
+/// command line's sampling, as without adapters).
 fn run_adapted(
     o: &mut PromptOptions,
     lora: &gufo_core::text::lora::TextLoraOptions,
@@ -865,9 +868,8 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
     }
     let model_load_start = Instant::now();
     // A model directory the Loom provider claims runs on the server's
-    // backend (`RunRunnerPrompt`).
+    // backend (`RunRunnerPrompt`) with the command line's sampling.
     if loom::supports(&o) {
-        resolve_sampling(&mut o);
         return loom::run_prompt(&o, model_load_start);
     }
     if let Some(code) = loom::refuse_directory(&o) {
@@ -884,9 +886,9 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
         return code;
     }
     // Inkling 2 Mini has no driver of its own: the server's backend runs it
-    // (`RunRunnerPrompt`).
+    // (`RunRunnerPrompt`) with the command line's sampling, which Gufo
+    // resolves only for a driver or adapters.
     if inkling2::supports(&o) {
-        resolve_sampling(&mut o);
         return inkling2::run_prompt(&o, model_load_start);
     }
     if let Some(code) = o.refuse_driver_options(driver_id, model_load_start) {
@@ -1067,7 +1069,6 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
     }
     let model_load_start = Instant::now();
     if loom::supports(&o) {
-        resolve_sampling(&mut o);
         return loom::run_chat(&o, model_load_start);
     }
     if let Some(code) = loom::refuse_directory(&o) {
@@ -1084,9 +1085,8 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
         return code;
     }
     // Inkling 2 Mini has no driver of its own: the server's backend runs it
-    // (`RunRunnerChat`).
+    // (`RunRunnerChat`) with the command line's sampling.
     if inkling2::supports(&o) {
-        resolve_sampling(&mut o);
         return inkling2::run_chat(&o, model_load_start);
     }
     if let Some(code) = o.refuse_driver_options(driver_id, model_load_start) {
@@ -1338,6 +1338,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A GGUF whose only metadata is `general.architecture`.
+    fn architecture_gguf(dir: &Path, architecture: &str) -> String {
+        let string = |bytes: &mut Vec<u8>, text: &str| {
+            bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        };
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        string(&mut bytes, "general.architecture");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        string(&mut bytes, architecture);
+        let path = dir.join(format!("{architecture}.gguf"));
+        std::fs::write(&path, bytes).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The sampling `prompt` and `chat` resolve (`ResolvePromptSampling`):
+    /// the defaults of the model's provider under the options given, for
+    /// its driver and, with adapters, its runner. Inkling 2 Mini's provider
+    /// has none, so `-s 42` alone stays greedy, with or without adapters, as
+    /// in Gufo; `serve` keeps its runner's defaults (temperature 1).
+    #[test]
+    fn sampling_follows_the_providers_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = |architecture: &str, flags: &[&str]| {
+            let model = architecture_gguf(dir.path(), architecture);
+            let mut args = vec!["--model", model.as_str()];
+            args.extend_from_slice(flags);
+            let [prompt, chat] = ["prompt", "chat"].map(|command| {
+                let mut o = parse(&args, command).unwrap().unwrap();
+                resolve_sampling(&mut o);
+                o.sampling
+            });
+            assert_eq!(prompt, chat, "{args:?}");
+            prompt
+        };
+        let sampled = |temperature, top_k, top_p| SamplingConfig {
+            temperature,
+            top_k,
+            top_p,
+            seed: 42,
+            ..SamplingConfig::default()
+        };
+        let inkling2 = architecture_gguf(dir.path(), "inkling2_loop");
+        assert_eq!(
+            crate::sampling_options::text_preset_of(Path::new(&inkling2)),
+            gufo_core::sampling::TextModelPreset::Inkling2
+        );
+        assert_eq!(resolved("inkling2_loop", &["-s", "42"]), sampled(0.0, 0, 1.0));
+        assert_eq!(
+            resolved("inkling2_loop", &["--think", "off", "-s", "42"]),
+            sampled(0.0, 0, 1.0)
+        );
+        assert_eq!(resolved("inkling2_loop", &["-s", "42", "-t", "0.7"]), sampled(0.7, 0, 1.0));
+        // Qwen3.6 35B-A3B's provider recommends nothing either.
+        assert_eq!(resolved("qwen35moe", &["-s", "42"]), sampled(0.0, 0, 1.0));
+        // Flash-Next and Qwen4-35B-A3B (`qwen4exp`).
+        assert_eq!(resolved("qwen4exp", &["-s", "42"]), sampled(1.0, 20, 0.95));
+        assert_eq!(
+            resolved("qwen4exp", &["--think", "off", "-s", "42"]),
+            SamplingConfig { presence_penalty: 1.5, ..sampled(0.7, 20, 0.8) }
+        );
+        assert_eq!(resolved("deepseek4", &["-s", "42"]), sampled(1.0, 0, 0.95));
+        assert_eq!(resolved("nemotron_h_moe", &["-s", "42"]), sampled(1.0, 0, 0.95));
+        assert_eq!(resolved("gemma4", &["-s", "42"]), sampled(1.0, 64, 0.95));
+        assert_eq!(resolved("gemma4", &["-s", "42", "-t", "0"]), sampled(0.0, 64, 0.95));
     }
 
     /// `--image` has no count limit, but needs a path.

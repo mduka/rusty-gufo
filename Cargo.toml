@@ -102,9 +102,11 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-# Gufo 0.34.0's component cache (`src/cache`): lineage, retention, disk tier.
+# Gufo's component cache, ported from 0.34.0's `src/cache` and kept at
+# 0.43.0's `src/runtime/cache` without TP=2's parts: lineage, retention, disk
+# tier.
 gufo-cache = { path = "src/runtime/cache" }
-# Gufo 0.40.0's command lines of every gufo command, parsed with clap,
+# Gufo 0.43.0's command lines of every gufo command, parsed with clap,
 # without its C ABI: the binary implements the host.
 gufo-cli = { path = "src/cli/dispatch" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
@@ -129,32 +131,32 @@ gufo-ext-video = { path = "src/ext/video" }
 # audio, ASR uploads, and the strict WAV reader of serve, Qwen3-ASR and
 # Qwen3-TTS.
 gufo-audio-decode = { path = "src/formats/audio_decode" }
-# Gufo 0.39.0's resampler (soxr HQ response), verbatim: audio inputs and
+# Gufo 0.41.0's resampler (soxr HQ response), verbatim: audio inputs and
 # VoxCPM2 references.
 gufo-resample = { path = "src/formats/resample" }
 # Gufo 0.39.0's strict WAV reader, verbatim, behind gufo-audio-decode.
 gufo-wav-decode = { path = "src/formats/wav_decode" }
-# Gufo 0.39.0's base64 codec, verbatim: audio, image and embedding payloads
+# Gufo 0.41.0's base64 codec, verbatim: audio, image and embedding payloads
 # and the WebSocket handshake.
 gufo-base64 = { path = "src/formats/base64" }
 # Gufo 0.39.0's request heads, query parameters and header tokens, verbatim.
 gufo-http = { path = "src/protocol/http" }
-# Gufo 0.39.0's PNG codec, verbatim: chat and image-edit inputs, generated
+# Gufo 0.41.0's PNG codec, verbatim: chat and image-edit inputs, generated
 # images.
 gufo-png = { path = "src/formats/png" }
 # Gufo 0.39.0's safetensors header reader, verbatim: the checkpoints of
 # Qwen3-ASR, Qwen3-TTS, EmbeddingGemma 2, Qwen-Image and its LoRA adapters.
 gufo-safetensors = { path = "src/formats/safetensors" }
-# Gufo 0.39.0's SHA-1: the WebSocket accept key and Git blob IDs.
+# Gufo 0.41.0's SHA-1: the WebSocket accept key and Git blob IDs.
 gufo-sha1 = { path = "src/platform/sha1" }
 # Gufo 0.39.0's tokenizer.json reader, verbatim: EmbeddingGemma 2 and
 # Qwen-Image tokenizers.
 gufo-tokenizer-json = { path = "src/formats/tokenizer_json" }
 # Gufo 0.39.0's WebSocket frame reader and accept key, verbatim.
 gufo-websocket = { path = "src/protocol/websocket" }
-# Gufo 0.39.0's disk manifest codec and CRC-64 of the component cache.
+# Gufo 0.41.0's disk manifest codec and CRC-64 of the component cache.
 gufo-cache-manifest = { path = "src/runtime/cache/cache_manifest" }
-# Gufo 0.39.0's GGUF header reader, verbatim.
+# Gufo 0.42.0's GGUF header reader, verbatim.
 gufo-gguf = { path = "src/formats/gguf" }
 # Gufo 0.39.0's JPEG decoder and EXIF orientation, verbatim: chat and
 # image-edit inputs.
@@ -162,7 +164,7 @@ gufo-jpeg-decode = { path = "src/formats/jpeg_decode" }
 # Gufo 0.39.0's chat response encoders, verbatim: JSON and SSE of every text
 # endpoint.
 gufo-chat-response = { path = "src/protocol/chat_response" }
-# Gufo 0.39.0's chat request decoders, verbatim: Chat Completions,
+# Gufo 0.42.0's chat request decoders, verbatim: Chat Completions,
 # Responses and Messages bodies.
 gufo-chat-request = { path = "src/protocol/chat_request" }
 # Gufo 0.39.0's embedding request decoder, verbatim: `/v1/embeddings`,
@@ -170,7 +172,7 @@ gufo-chat-request = { path = "src/protocol/chat_request" }
 gufo-embedding-request = { path = "src/protocol/embedding_request" }
 # Gufo 0.39.0's speech request decoder, verbatim: `/v1/audio/speech` bodies.
 gufo-speech-request = { path = "src/protocol/speech_request" }
-# Gufo 0.39.0's image request decoder, verbatim: `/v1/images/*` and
+# Gufo 0.43.0's image request decoder, verbatim: `/v1/images/*` and
 # `/sdapi/v1/txt2img` and `img2img` bodies.
 gufo-image-request = { path = "src/protocol/image_request" }
 # Gufo 0.40.0's video request decoder, verbatim: `/v1/videos` JSON and
@@ -179,31 +181,31 @@ gufo-video-request = { path = "src/protocol/video_request" }
 # Gufo 0.39.0's speech stream session, verbatim: the
 # `/v1/audio/speech/stream` WebSocket protocol.
 gufo-speech-stream = { path = "src/protocol/speech_stream" }
-# Gufo 0.39.0's realtime sessions, verbatim: the
+# Gufo 0.43.0's realtime sessions, verbatim: the
 # `/v1/realtime?intent=transcription` WebSocket protocol.
 gufo-realtime-voice = { path = "src/protocol/realtime_voice" }
-# Gufo 0.39.0's HTTP client, verbatim: outgoing requests (eval, image and
+# Gufo 0.41.0's HTTP client, verbatim: outgoing requests (eval, image and
 # model downloads) over hyper, tokio and rustls.
 gufo-http-client = { path = "src/protocol/http_client" }
-# Gufo 0.39.0's HTTP server transport without its C ABI: `gufo serve` over
+# Gufo 0.42.0's HTTP server transport without its C ABI: `gufo serve` over
 # hyper and tokio.
 gufo-http-server = { path = "src/protocol/http_server" }
-# Gufo 0.39.0's generated-text parser, verbatim: reasoning, content and tool
+# Gufo 0.43.0's generated-text parser, verbatim: reasoning, content and tool
 # calls of every text endpoint.
 gufo-generation-parse = { path = "src/serving/text/generation_parse" }
 # Gufo 0.39.0's Prometheus registry, verbatim: `/metrics` of every server.
 gufo-metrics = { path = "src/serving/metrics" }
-# Gufo 0.41.0's video job service without its C interface: the queue, worker,
+# Gufo 0.42.0's video job service without its C interface: the queue, worker,
 # job directories and recovery of `gufo serve video`.
 gufo-video-jobs = { path = "src/serving/vision/video_jobs" }
-# Gufo 0.39.0's JSON parser, value tree and writer, verbatim: requests, tool
+# Gufo 0.41.0's JSON parser, value tree and writer, verbatim: requests, tool
 # calls and model files.
 gufo-json = { path = "src/formats/json" }
-# Gufo 0.39.0's JSON Schema compiler (patterns, string keywords and formats,
+# Gufo 0.41.0's JSON Schema compiler (patterns, string keywords and formats,
 # the number lexeme), verbatim: constrained decoding.
 gufo-json-schema = { path = "src/runtime/constraint/json_schema" }
 gufo-deepseek-v4-flash-kernels = { path = "src/models/deepseek_v4_flash/kernels" }
-# Gufo 0.40.0's `gufo eval`, verbatim: the pinned capability questions
+# Gufo 0.41.0's `gufo eval`, verbatim: the pinned capability questions
 # against an OpenAI-compatible server.
 gufo-eval = { path = "src/tooling/eval" }
 gufo-ffmpeg = { path = "src/ffmpeg" }
@@ -215,19 +217,21 @@ gufo-kernel-build = { path = "src/kernel_build" }
 gufo-lora = { path = "src/runtime/lora" }
 # Their kernels (`low_rank.hip`, `steering.hip`) behind checked launchers.
 gufo-lora-kernels = { path = "src/runtime/lora/kernels" }
-# Gufo 0.36.0's demand-mapped state memory (`src/mem`): the state ledger, host
-# floors, state declarations, session accounts and the remap barrier.
+# Gufo's demand-mapped state memory, ported from 0.36.0's `src/mem` and kept
+# at 0.43.0's `src/runtime/mem`: the state ledger, host floors, state
+# declarations, session accounts and the remap barrier.
 gufo-mem = { path = "src/runtime/mem" }
 # The Loom runtime (libloom_text_embed), loaded on first use.
 gufo-loom-embed = { path = "src/models/loom/embed" }
-# Gufo 0.40.0's `gufo model` in Rust (src/ext/extension_manager), without
-# its C ABI and the extension commands: the catalog, store and commands.
+# Gufo 0.43.0's `gufo model` in Rust (src/ext/extension_manager), without
+# its C ABI, the extension commands and #1233's components in a subdirectory
+# of the model: the catalog, store and commands.
 gufo-extension-manager = { path = "src/ext/extension_manager" }
 # `gufo model`'s host: console, Hugging Face downloads and model sources.
 gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
 gufo-serve = { path = "src/serving" }
-# The command lines Gufo 0.40.0 parses with clap, pinned and with the
+# The command lines Gufo 0.43.0 parses with clap, pinned and with the
 # features as upstream sets them.
 clap = { version = "=4.5.61", default-features = false, features = ["std", "error-context", "help", "usage", "string"] }
 # WebP decoding of chat images (libwebp in C++), pure Rust.

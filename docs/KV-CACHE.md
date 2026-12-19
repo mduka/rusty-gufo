@@ -141,6 +141,14 @@ Qwen models return a pass the cancellation cut short to its start
 has no next token yet, so a prompt that ends exactly at it is served from an
 earlier boundary instead.
 
+A request cancelled inside a decode step keeps nothing of its session
+(Gufo #573): the interrupted step leaves the state unusable, so the cancel
+discards it, and with it the checkpoint of the complete prompt that the
+request captured at its first token. The checkpoints its prefill published
+stay: the prompt sent again restores the deepest one retained, such as its
+stable boundary, and prefills the rest. A request cancelled between steps
+keeps its frontier and its complete prompt.
+
 A **checkpoint** is an immutable retained boundary. Reusing one means
 restoring it into a session: its private state and the rows the session does
 not hold already are copied in, while rows of a shared execution history stay

@@ -1,4 +1,4 @@
-//! What `gufo model` asks of its host (Gufo 0.40.0's C host,
+//! What `gufo model` asks of its host (Gufo 0.43.0's C host,
 //! `src/ext/extension_manager/src/abi/host.rs`, over
 //! `src/cli/extension_host/extension_host.cpp`): the console, the store lock,
 //! SHA-256, the Hugging Face API and file reads, the downloads

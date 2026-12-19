@@ -181,7 +181,8 @@ fn capture_boundary<R: TextModelRunner>(
             return Ok(());
         }
         let snapshot = lease.capture()?;
-        outcome.snapshot_bytes += lease.publish_snapshot(prefix.to_vec(), Arc::new(snapshot), true);
+        outcome.snapshot_bytes +=
+            lease.publish_snapshot(prefix.to_vec(), Arc::new(snapshot), true)?;
         reserved = false;
         Ok(())
     })();
@@ -665,11 +666,18 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             && self.retain_snapshot
             && let Some(lease) = self.lease.as_mut()
         {
-            self.snapshot_metrics.snapshot_bytes += lease.publish_snapshot(
+            match lease.publish_snapshot(
                 self.snapshot_tokens.clone(),
                 snapshot,
                 self.fallback_position != 0,
-            );
+            ) {
+                Ok(bytes) => self.snapshot_metrics.snapshot_bytes += bytes,
+                Err(_) => lease.skip_snapshot(
+                    SnapshotEventReason::CaptureFailure,
+                    self.snapshot_bytes,
+                    self.snapshot_tokens.len(),
+                ),
+            }
         }
         self.retain_snapshot = false;
         self.fallback_position = self.snapshot_tokens.len();
@@ -913,7 +921,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             }
             let snapshot = lease.capture()?;
             snapshot_metrics.snapshot_bytes +=
-                lease.publish_snapshot(prefix.to_vec(), Arc::new(snapshot), true);
+                lease.publish_snapshot(prefix.to_vec(), Arc::new(snapshot), true)?;
             reserved = false;
             Ok(())
         })();

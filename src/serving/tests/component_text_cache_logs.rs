@@ -482,7 +482,7 @@ fn write(
         tokens
     ));
     let snapshot = lease.capture().expect("capture");
-    let _ = lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false);
+    lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false).expect("publish");
     let mut frontier = tokens.to_vec();
     frontier.extend([4, 5]);
     runner.advance(lease.state_mut().expect("state"), 4).expect("advance");
@@ -539,7 +539,7 @@ fn yielding_writer_starts_when_the_session_ends() {
                 &prompt
             ));
             let snapshot = lease.capture().expect("capture");
-            let _ = lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false);
+            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false).expect("publish");
             assert!(lease.metrics().disk_queued_bytes > 0);
             // The write is queued and yields while the session is busy.
             std::thread::sleep(Duration::from_millis(30));
@@ -968,7 +968,7 @@ fn queue_write(
         tokens
     ));
     let snapshot = lease.capture().expect("capture");
-    let _ = lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false);
+    lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false).expect("publish");
     let mut frontier = tokens.to_vec();
     frontier.extend([4, 5]);
     runner.advance(lease.state_mut().expect("state"), 4).expect("advance");
@@ -1043,7 +1043,7 @@ fn capture_inherits_from_queued_write() {
             tokens
         ));
         let snapshot = lease.capture().expect("capture");
-        let _ = lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false);
+        lease.publish_snapshot(tokens.to_vec(), Arc::new(snapshot), false).expect("publish");
         let mut frontier = tokens.to_vec();
         frontier.extend([4, 5]);
         runner.advance(lease.state_mut().expect("state"), 4).expect("advance");

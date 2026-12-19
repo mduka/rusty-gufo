@@ -36,6 +36,15 @@ fn upload<T: DeviceCopy>(stream: &Stream, host: &[T]) -> DeviceBuffer<T> {
     buffer
 }
 
+/// A Q8 tile buffer cleared to zero: the combines leave the tiles' padding
+/// unwritten (Gufo's hc_route_ops_test clears its Q8 buffers too), so both
+/// routes compare the same bytes there.
+fn q8_tiles(stream: &Stream, bytes: usize) -> DeviceBuffer<u8> {
+    let mut buffer = stream.alloc::<u8>(bytes).unwrap();
+    stream.fill_bytes(buffer.as_mut_slice(), 0).unwrap();
+    buffer
+}
+
 fn download<T: DeviceCopy + Default + Clone>(stream: &Stream, buffer: &DeviceBuffer<T>) -> Vec<T> {
     let mut host = vec![T::default(); buffer.len()];
     stream.download(buffer.as_slice(), &mut host).unwrap();
@@ -145,7 +154,7 @@ fn combines_fold_the_write_steering() {
                 let rows = |fused: bool| {
                     let mut res = upload(&stream, &res);
                     let mut xn = stream.alloc::<f32>(n * hc).unwrap();
-                    let mut rows = stream.alloc::<u8>(k::q8_1_bytes(n, hc)).unwrap();
+                    let mut rows = q8_tiles(&stream, k::q8_1_bytes(n, hc));
                     let (block, v) =
                         if fused { (&block, Some(term.v.as_slice())) } else { (&steered, None) };
                     let launched = k::hc_combine_q8_1(
@@ -196,7 +205,7 @@ fn f16_and_deferring_combines_fold_the_write_steering() {
             let plain = |fused: bool| {
                 let mut res = upload(&stream, &res);
                 let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-                let mut xn_q8 = stream.alloc::<u8>(q8t).unwrap();
+                let mut xn_q8 = q8_tiles(&stream, q8t);
                 let block = upload(&stream, if fused { &block } else { &steered });
                 let inject = upload(&stream, &inject);
                 k::hc_combine_f16(
@@ -228,7 +237,7 @@ fn f16_and_deferring_combines_fold_the_write_steering() {
                 let mut block = upload(&stream, if fused { &block } else { &steered });
                 let mut inject = upload(&stream, &inject);
                 let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-                let mut xn_q8 = stream.alloc::<u8>(q8t).unwrap();
+                let mut xn_q8 = q8_tiles(&stream, q8t);
                 let mut defer = stream.alloc::<f32>(TOKENS * STREAMS).unwrap();
                 let launched = k::hc_combine_f16_deferred(
                     &stream,
@@ -309,7 +318,7 @@ fn fused_moe_combine_steers_its_epilogue_row() {
             let fused = |normalize: bool| {
                 let mut res = upload(&stream, &residual);
                 let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-                let mut xn_q8 = stream.alloc::<u8>(q8t).unwrap();
+                let mut xn_q8 = q8_tiles(&stream, q8t);
                 let launched = k::hc_combine_moe_f16(
                     &stream,
                     res.as_mut_slice(),
@@ -444,7 +453,7 @@ fn fused_and_eager_layer_routes() {
             let mut block = upload(&stream, &mixer);
             let mut inject = upload(&stream, &ffn_inject);
             let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-            let mut xn_q8 = stream.alloc::<u8>(q8t).unwrap();
+            let mut xn_q8 = q8_tiles(&stream, q8t);
             let mut defer = stream.alloc::<f32>(TOKENS * STREAMS).unwrap();
             let launched = k::hc_combine_f16_deferred(
                 &stream,
@@ -472,7 +481,7 @@ fn fused_and_eager_layer_routes() {
             let ffn = (half_bits(&stream, &xn), download(&stream, &xn_q8));
             let mut inject = upload(&stream, &attn_inject);
             let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-            let mut xn_q8 = stream.alloc::<u8>(q8t).unwrap();
+            let mut xn_q8 = q8_tiles(&stream, q8t);
             let launched = k::hc_combine_moe_f16_prior(
                 &stream,
                 res.as_mut_slice(),
@@ -512,7 +521,7 @@ fn fused_and_eager_layer_routes() {
             let block = mixer_term.steered(&stream, &mixer, TOKENS);
             let inject = upload(&stream, &ffn_inject);
             let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-            let mut xn_q8 = stream.alloc::<u8>(q8t).unwrap();
+            let mut xn_q8 = q8_tiles(&stream, q8t);
             k::hc_combine_f16(
                 &stream,
                 res.as_mut_slice(),
@@ -550,7 +559,7 @@ fn fused_and_eager_layer_routes() {
             let steered = zero_addition.steered(&stream, &download(&stream, &steered), TOKENS);
             let inject = upload(&stream, &attn_inject);
             let mut xn = stream.alloc::<F16>(TOKENS * hc).unwrap();
-            let mut xn_q8 = stream.alloc::<u8>(q8t).unwrap();
+            let mut xn_q8 = q8_tiles(&stream, q8t);
             k::hc_combine_f16(
                 &stream,
                 res.as_mut_slice(),

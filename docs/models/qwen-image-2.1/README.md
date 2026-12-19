@@ -215,12 +215,12 @@ memory are the base model's, and without `--lora` generation is unchanged.
 ## Verification
 
 Every observed tensor and the image of the parity cases match fixtures
-recorded from Gufo's C++ engine bit for bit, guided, image to image and
-multi-reference requests included, as does the PNG decoding of the image
-inputs. Against Gufo 0.35.0's C++ server, Turbo generations and edits,
-guided and image to image requests, A1111 requests, and generations and edits
-with the published DoRA adapter `e-n-v-y/Qwen-Image-2.1-Fix` give the same
-pixels for the same seeds, and
+recorded from Gufo's C++ engine bit for bit, guided, image to image,
+inpainting and multi-reference requests included, as does the PNG decoding
+of the image inputs. Against Gufo 0.35.0's C++ server, Turbo generations
+and edits, guided and image to image requests, A1111 requests, and
+generations and edits with the published DoRA adapter
+`e-n-v-y/Qwen-Image-2.1-Fix` give the same pixels for the same seeds, and
 merged LoRA weights equal the C++ engine's bit for bit on synthetic adapters
 that cover every merge path. The checks are listed in
 [Qwen-Image-2.1 checks](../../development/models/qwen-image-2.1/CHECKS.md).

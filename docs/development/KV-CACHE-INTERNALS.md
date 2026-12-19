@@ -293,6 +293,16 @@ prefill shapes can change rounding.
 **Admission is advisory, never fatal.** A refused reservation or a failed
 capture is a skipped optimisation. The request must still complete.
 
+**Publishing a snapshot weighs the live frontier.** Its admission counts what
+a capture of the slot's current frontier would add (`Lease::Impl::Retain`),
+so `ComponentLease::publish_snapshot` fails when that frontier cannot be
+measured: invalidated, or rewound below the last capture. A request
+cancelled inside a decode step invalidates its state before it commits, so
+the complete prompt's snapshot it took at the first token is not kept, and
+the cancel reports nothing, as Gufo's `Cancel` does (#573). Weighing the
+snapshot's own bytes instead would keep a checkpoint at the prompt's end that
+Gufo does not keep.
+
 **Eviction cannot skip a victim.** If removing an entry fails, the eviction
 loop stops rather than trying the next candidate, in both tiers.
 
@@ -644,8 +654,9 @@ cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing --test ca
 - `component_text_cache` ports `tests/cli/component_text_cache_test.cpp`:
   live, RAM, disk and mixed restores, captures, persistence, retention under
   byte and record pressure, window rows, in-pass checkpoints, prefill
-  lookahead and prompt end, indivisible inputs, the RAM cache off and the
-  re-tokenized live frontier (#1158). Its cases that read the log lines of
+  lookahead and prompt end, indivisible inputs, the RAM cache off, the
+  re-tokenized live frontier (#1158) and a cancel inside a decode step,
+  which keeps no prompt snapshot (#573). Its cases that read the log lines of
   the cache's worker threads (the persistence queue's refusals and the
   in-place write waits of #1480) are in `component_text_cache_logs`, one at a
   time, since they capture the process-wide log sink.

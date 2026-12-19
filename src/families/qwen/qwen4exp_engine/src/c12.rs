@@ -288,10 +288,11 @@ mod gpu {
         let stream = Stream::new().unwrap();
         let mut seed = 2002;
         for (m, kk) in [(1030usize, 2048usize), (515, 8192)] {
-            // Every 97th block holds a zero, which the copy keeps whole.
+            // Every 151st block holds a zero, which the copy keeps whole
+            // (Gufo's C12Case escapes as often): under the side table's 1 %.
             let values: Vec<u16> = (0..m * kk)
                 .map(|i| {
-                    if i / 32 % 97 == 5 && i % 32 == 7 {
+                    if i / 32 % 151 == 5 && i % 32 == 7 {
                         0
                     } else {
                         (uniform(&mut seed, 0.25).to_bits() >> 16) as u16

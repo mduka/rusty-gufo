@@ -103,8 +103,11 @@ The model's own DSpark drafter (Unsloth's
 
 ## Sampling and thinking
 
-The defaults are the upstream `generation_config.json`'s: temperature 1 and
-no top-k, top-p or min-p truncation. Requests can override each value.
+The server's defaults are the upstream `generation_config.json`'s:
+temperature 1 and no top-k, top-p or min-p truncation. Requests can override
+each value. `gufo prompt` and `gufo chat` keep the command line's sampling
+instead, greedy unless `--temperature` is given, with or without adapters,
+as in Gufo: the model registers no sampling defaults for these commands.
 
 Thinking is on by default at effort `high`. `reasoning_effort` and
 `chat_template_kwargs.enable_thinking` follow the

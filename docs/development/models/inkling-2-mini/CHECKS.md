@@ -116,6 +116,11 @@ checkpoints), the library tests, `conformance`, `dflash2_model`,
 `draft_policy`, `probe`, `spec_model`, `text_model`, `text`,
 `weights_model`, `engine_model` and `vision_model` pass.
 
+2026-12-19, against Gufo v0.43.0's release binary: `gufo prompt -s 42`, with
+and without `--lora`, prints the C++ build's standard output. Both keep the
+command line's sampling, greedy without `--temperature`: the model registers
+no sampling defaults for `prompt` and `chat`.
+
 Gufo #1589 changed the prefill's arithmetic (F16 copies of the finished
 blocks, the messages and the expert rows, BF16 WMMA controllers, one-exp
 tanh and SITU); the vision encoder did not change. The results below are

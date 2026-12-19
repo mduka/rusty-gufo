@@ -29,12 +29,15 @@ Notable user-facing changes are recorded here. Versions follow
   model. Other models refuse an adapter file before they load (`PATH:
   runner does not support text LoRA`, or `steering vectors`, exit status
   1). With adapters, `prompt`, `chat` and `bench` run the server's backend
-  in-process with one session, and `prompt` and `chat` take the model's
-  recommended sampling for the options left unset.
+  in-process with one session, and `prompt` and `chat` fill the options
+  left unset from the sampling the model recommends for these commands, as
+  without adapters (none on Inkling 2 Mini, which stays greedy unless
+  `--temperature` is given).
 * **Breaking:** transcriptions carry Gufo 0.43.0's timed result (#1869):
   `verbose_json`, the streamed `transcript.text.done` event and `gufo
   transcribe --format json`, whose schema is now `gufo.transcription.v1`
-  (was `gufo.qwen3-asr.transcription.v1`) with the model's `backend`, report
+  (was `gufo.qwen3-asr.transcription.v1`) with the model's `backend` and
+  without `generated_ids` (the count stays in `generated_tokens`), report
   `duration`, and timed `segments` and `words` with optional speakers, their
   timestamp sources, alignment status and the model's inference provenance
   where a model provides them; Qwen3-ASR and Nemotron 3.5 ASR give no times
@@ -432,7 +435,12 @@ Notable user-facing changes are recorded here. Versions follow
 * A conversation whose streamed reply was cancelled during a speculative step
   (MTP or DFlash2, as with Qwen4 35B-A3B and Qwen3.8 Flash-Next) keeps its
   cached prefix for the next request, as in Gufo: the cancelled step no
-  longer discards the checkpoints that share the session's rows.
+  longer discards the checkpoints that share the session's rows. As in Gufo
+  (#573), a request cancelled inside a decode step keeps no checkpoint of
+  its own beyond those its prefill published: the interrupted step leaves
+  its state unusable, so neither its reply's frontier nor its complete
+  prompt is kept (after a cancelled MTP tool stream, the next request
+  restores 560 tokens, as Gufo's does, not the 568 of that prompt's end).
 * llama.cpp-style `timings` carry the component cache's report
   (`timings.component_cache`) again, as Gufo's do.
 * Qwen4 35B-A3B (Qwen), as in Gufo 0.40.0 (#1614, #1624): Unsloth's
@@ -480,7 +488,10 @@ Notable user-facing changes are recorded here. Versions follow
   thinking levels per reasoning effort and its tool-call dialect; long
   prefills pause between layer groups so other sessions keep decoding, and
   run in passes of up to 6,144 tokens with Gufo #1589's faster kernels
-  (256-token tiles, fused loop controllers, F16 intermediate rows).
+  (256-token tiles, fused loop controllers, F16 intermediate rows). `serve`
+  samples at the model's temperature 1 by default, while `prompt` and
+  `chat` keep the command line's sampling, greedy unless `--temperature` is
+  given, as Gufo's do.
 * With reasoning off, a model whose prompt leaves the choice to it (a Loom
   package that reports the automatic output state) may still think before
   constrained output, and a reasoning budget waits for its start tag, as in

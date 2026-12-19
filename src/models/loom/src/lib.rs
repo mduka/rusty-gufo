@@ -1,8 +1,9 @@
 //! Loom packages: the text models published by loom-fun, compiled for AMD's
 //! Loom and served on Loom's own kernels and driver (libamdf over KFD), with
 //! no ROCm. The port of Gufo v0.36.0's `src/models/loom` (Gufo #1315, which
-//! started as the community loom-gufo-extension 0.3.6), built into
-//! rusty-gufo as a model crate rather than an extension.
+//! started as the community loom-gufo-extension 0.3.6) with its changes
+//! through v0.43.0, built into rusty-gufo as a model crate rather than an
+//! extension.
 //!
 //! - [`probe`]: a directory (or its model.json) is a Loom text package.
 //! - [`load`]: opens a package on the Loom runtime ([`gufo_loom_embed`],

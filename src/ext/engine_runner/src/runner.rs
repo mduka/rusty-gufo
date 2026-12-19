@@ -654,12 +654,59 @@ impl<E: Engine> EngineRunner<E> {
                 || slot.engine.has_pending_token())
     }
 
-    /// An engine that decodes in rounds selects its tokens itself.
-    fn require_host_selection(&self) -> Result<()> {
-        if self.engine.info().decode_in_rounds {
-            return Err(Error::logic("engine selects its tokens in its decode rounds"));
+    /// The engine drafts: its rounds may emit several tokens, so its decode
+    /// steps are multi-token (`multi_token_decode`). Without a drafter it
+    /// decodes one token per step, as Gufo's runners do.
+    fn drafts(&self) -> bool {
+        self.engine.speculation().is_some_and(|speculation| speculation.max_tokens() > 1)
+    }
+
+    /// Who selects in single-token steps (`SelectNext`, `Advance`): the host
+    /// (`None`), or an engine that decodes in rounds of one token, through
+    /// its preview. A drafting engine takes multi-token steps only.
+    fn single_token_selector(&self) -> Result<Option<&dyn Speculation<E::State>>> {
+        if !self.engine.info().decode_in_rounds {
+            return Ok(None);
         }
-        Ok(())
+        match self.engine.speculation() {
+            Some(speculation) if speculation.max_tokens() <= 1 => Ok(Some(speculation)),
+            _ => Err(Error::logic("engine selects its tokens in its decode rounds")),
+        }
+    }
+
+    /// The engine's own selection (`SelectNext`): the first token its next
+    /// round would emit ([`Speculation::preview`]), drawn with `sampler`;
+    /// `None` when it previews nothing.
+    fn select_in_rounds(
+        &self,
+        speculation: &dyn Speculation<E::State>,
+        slot: &mut EngineSlot<E>,
+        sampler: &mut SamplerState,
+    ) -> Result<Option<TextDecodeSelection>> {
+        slot.require_unpaused()?;
+        if slot.engine.position() >= self.context() {
+            return Ok(Some(TextDecodeSelection { stop: true, ..TextDecodeSelection::default() }));
+        }
+        if slot.engine.position() == 0 {
+            return Err(Error::logic("engine selection before its frontier"));
+        }
+        let stop_at_eos = slot.stop_at_eos;
+        let mut lane = RoundLane { state: &mut slot.engine, budget: 1, sampler, stop_at_eos };
+        let Some(round) = speculation.preview(&mut lane)? else {
+            return Ok(None);
+        };
+        let mut step = self.round_step(round, stop_at_eos);
+        Ok(if step.stop {
+            Some(TextDecodeSelection {
+                stop: true,
+                logprobs: step.terminal_logprobs,
+                ..TextDecodeSelection::default()
+            })
+        } else if step.selections.is_empty() {
+            None
+        } else {
+            Some(step.selections.swap_remove(0))
+        })
     }
 
     /// A speculation round of one state: the engine drafts, verifies the
@@ -882,18 +929,18 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
 
     fn descriptor(&self) -> TextRunnerDescriptor {
         let info = self.engine.info();
-        let drafting = self.engine.speculation().is_some();
+        let drafting = self.drafts();
         TextRunnerDescriptor {
             model_id: info.model_id.clone(),
             state_abi: info.state_abi.clone(),
             max_context: info.max_context,
             capabilities: TextRunnerCapabilities {
                 incremental_prefill: true,
-                final_token_advance_required: !info.pending_tokens && !info.decode_in_rounds,
+                final_token_advance_required: !info.pending_tokens,
                 incremental_text_is_exact: info.incremental_text_is_exact,
                 multi_token_decode: drafting,
                 // Concurrent drafting requests decode together.
-                batched_multi_token_decode: drafting,
+                batched_multi_token_decode: drafting && info.max_batch > 1,
                 batched_multi_token_decode_max_width: if drafting { info.max_batch } else { 0 },
                 prefix_reuse: true,
                 in_pass_checkpoint: info.in_pass_checkpoints != InPassCheckpoints::None,
@@ -1087,35 +1134,7 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         let Some(speculation) = self.engine.speculation() else {
             return Ok(None);
         };
-        self.fenced(slot, |slot| {
-            slot.require_unpaused()?;
-            if slot.engine.position() >= self.context() {
-                return Ok(Some(TextDecodeSelection {
-                    stop: true,
-                    ..TextDecodeSelection::default()
-                }));
-            }
-            if slot.engine.position() == 0 {
-                return Err(Error::logic("engine selection before its frontier"));
-            }
-            let stop_at_eos = slot.stop_at_eos;
-            let mut lane = RoundLane { state: &mut slot.engine, budget: 1, sampler, stop_at_eos };
-            let Some(round) = speculation.preview(&mut lane)? else {
-                return Ok(None);
-            };
-            let mut step = self.round_step(round, stop_at_eos);
-            Ok(if step.stop {
-                Some(TextDecodeSelection {
-                    stop: true,
-                    logprobs: step.terminal_logprobs,
-                    ..TextDecodeSelection::default()
-                })
-            } else if step.selections.is_empty() {
-                None
-            } else {
-                Some(step.selections.swap_remove(0))
-            })
-        })
+        self.fenced(slot, |slot| self.select_in_rounds(speculation, slot, sampler))
     }
 
     fn prepare_prefix_reuse(&self, slot: &mut EngineSlot<E>, prefix: &[Token]) -> Result<()> {
@@ -1212,17 +1231,26 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         })
     }
 
+    /// The host's draw from the frontier, or the selection of an engine that
+    /// decodes in rounds of one token, which [`advance`](Self::advance) then
+    /// runs, as Gufo's runners without a drafter step.
     fn select_next(
         &self,
         slot: &mut EngineSlot<E>,
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeSelection> {
-        self.require_host_selection()?;
-        self.fenced(slot, |slot| self.select(slot, sampler))
+        let Some(speculation) = self.single_token_selector()? else {
+            return self.fenced(slot, |slot| self.select(slot, sampler));
+        };
+        self.fenced(slot, |slot| {
+            slot.want = RowWant::for_sampler(sampler.config());
+            self.select_in_rounds(speculation, slot, sampler)?
+                .ok_or_else(|| Error::logic("engine selected no token"))
+        })
     }
 
     fn advance(&self, slot: &mut EngineSlot<E>, token: Token) -> Result<()> {
-        self.require_host_selection()?;
+        self.single_token_selector()?;
         self.fenced(slot, |slot| self.advance_one(slot, token))
     }
 
@@ -1302,7 +1330,7 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         &self,
         advances: &mut [TextRunnerAdvance<'_, EngineSlot<E>>],
     ) -> Result<Vec<Result<()>>> {
-        self.require_host_selection()?;
+        self.single_token_selector()?;
         match advances.len() {
             0 => Ok(Vec::new()),
             n if n > self.max_batch() => Ok(text::default_advance_batch(self, advances)),
@@ -1398,5 +1426,354 @@ mod tests {
         assert_eq!(config.reasoning_budget.as_ref().map(|b| b.tokens), Some(10));
         assert_eq!(cover_reasoning_header(&config, 0).reasoning_budget.map(|b| b.tokens), Some(10));
         assert!(cover_reasoning_header(&SamplingConfig::default(), 2).reasoning_budget.is_none());
+    }
+
+    /// The decode capabilities follow Gufo's runners: an engine decodes
+    /// several tokens per step only while it drafts; otherwise the host
+    /// steps one token at a time, through the engine's own selection when
+    /// it decodes in rounds.
+    mod single_token_steps {
+        use std::sync::Mutex;
+
+        use gufo_core::sampling::{SamplerState, SamplingConfig};
+        use gufo_core::text::{Result, TextModelRunner, TextRunnerAdvance, Token};
+        use gufo_ext_llm::{
+            Concurrency, DecodeLane, Embedding, Engine, EngineInfo, EngineResources, EngineState,
+            FrontierRow, ImagesPrompt, Inventory, NO_HEAD, NoImages, PassInput, PassProgress,
+            PromptFormat, Round, RoundLane, Speculation, Tokenizer,
+        };
+        use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
+
+        use crate::{EngineRunner, EngineSlot};
+
+        const VOCAB: &[u8] = b"abcdefghijklmnop";
+        const STOP: Token = 15;
+
+        /// One byte per token; the last token stops.
+        struct Bytes;
+
+        impl Tokenizer for Bytes {
+            fn vocab_size(&self) -> usize {
+                VOCAB.len()
+            }
+
+            fn token_bytes(&self, token: Token) -> &[u8] {
+                &VOCAB[token as usize..=token as usize]
+            }
+
+            fn is_stop(&self, token: Token) -> bool {
+                token == STOP
+            }
+
+            fn encode(&self, _: &str) -> Vec<Token> {
+                Vec::new()
+            }
+        }
+
+        /// A state with a fixed frontier row; the engine's selection stays
+        /// pending until a decode runs it.
+        #[derive(Default)]
+        struct State {
+            position: u32,
+            row: Vec<f32>,
+            pending: Option<Token>,
+        }
+
+        impl EngineState for State {
+            fn position(&self) -> u32 {
+                self.position
+            }
+
+            fn frontier(&mut self) -> Result<FrontierRow<'_>> {
+                Ok(FrontierRow { logits: &self.row, head: &NO_HEAD })
+            }
+
+            fn has_paused_pass(&self) -> bool {
+                false
+            }
+
+            fn invalidate(&mut self) {}
+
+            fn needs_reset(&self) -> bool {
+                false
+            }
+
+            fn reset(&mut self) -> Result<()> {
+                *self = Self::default();
+                Ok(())
+            }
+
+            fn device(&self, _: u32, _: u32) -> Option<DeviceSlice<'_, u8>> {
+                None
+            }
+
+            fn device_mut(&mut self, _: u32, _: u32) -> Option<DeviceSliceMut<'_, u8>> {
+                None
+            }
+
+            fn begin_restore(&mut self, _: u32, _: &[u32]) -> Result<()> {
+                Ok(())
+            }
+
+            fn finish_restore(&mut self, _: u32, _: &[u8]) -> bool {
+                false
+            }
+        }
+
+        /// An engine that computes nothing: rounds of at most `rounds`
+        /// tokens (no speculation without), grammar spans without a drafter
+        /// when `constrained`, and the width of every decode recorded.
+        struct Fake {
+            info: EngineInfo,
+            inventory: Inventory,
+            rounds: Option<u32>,
+            constrained: bool,
+            decodes: Mutex<Vec<usize>>,
+        }
+
+        impl Engine for Fake {
+            type State = State;
+            type Images = NoImages;
+
+            fn info(&self) -> &EngineInfo {
+                &self.info
+            }
+
+            fn resources(&self) -> EngineResources {
+                EngineResources::default()
+            }
+
+            fn tokenizer(&self) -> &dyn Tokenizer {
+                &Bytes
+            }
+
+            fn prompt_format(&self) -> &dyn PromptFormat<ImagesPrompt<Self>> {
+                unreachable!("no prompts")
+            }
+
+            fn inventory(&self) -> &Inventory {
+                &self.inventory
+            }
+
+            fn cache_identity(&self) -> Vec<u8> {
+                vec![1]
+            }
+
+            fn new_state(&self) -> Result<State> {
+                Ok(State::default())
+            }
+
+            fn begin_pass(
+                &self,
+                _: &mut State,
+                _: PassInput<'_, Embedding<Self>>,
+                _: usize,
+            ) -> Result<PassProgress> {
+                unreachable!("no passes")
+            }
+
+            fn resume_pass(&self, _: &mut State) -> Result<PassProgress> {
+                unreachable!("no passes")
+            }
+
+            /// Runs the tokens: each state moves on and its pending
+            /// selection is evaluated.
+            fn decode(&self, lanes: &mut [DecodeLane<'_, State>]) -> Vec<Result<()>> {
+                self.decodes.lock().unwrap().push(lanes.len());
+                lanes
+                    .iter_mut()
+                    .map(|lane| {
+                        lane.state.position += 1;
+                        lane.state.pending = None;
+                        Ok(())
+                    })
+                    .collect()
+            }
+
+            fn speculation(&self) -> Option<&dyn Speculation<State>> {
+                self.rounds.map(|_| self as &dyn Speculation<State>)
+            }
+
+            fn constrained_speculation(&self) -> Option<&dyn Speculation<State>> {
+                self.constrained.then_some(self as &dyn Speculation<State>)
+            }
+
+            fn with_stream<T>(&self, _: impl FnOnce(&Stream) -> T) -> T {
+                unreachable!("no device work")
+            }
+        }
+
+        impl Speculation<State> for Fake {
+            fn max_tokens(&self) -> u32 {
+                self.rounds.unwrap_or(1)
+            }
+
+            fn round_rows(&self) -> usize {
+                1
+            }
+
+            fn concurrency(&self) -> Concurrency {
+                Concurrency::Shared
+            }
+
+            fn rounds(&self, _: &mut [RoundLane<'_, State>]) -> Vec<Result<Round>> {
+                unreachable!("single-token steps run no rounds")
+            }
+
+            /// `SelectNext`: a draw from the frontier row, kept pending.
+            fn preview(&self, lane: &mut RoundLane<'_, State>) -> Result<Option<Round>> {
+                let token = lane.sampler.sample(&lane.state.row)?;
+                lane.state.pending = Some(token);
+                Ok(Some(Round { tokens: vec![token], ..Round::default() }))
+            }
+        }
+
+        fn runner(
+            rounds: Option<u32>,
+            decode_in_rounds: bool,
+            pending_tokens: bool,
+            max_batch: usize,
+        ) -> EngineRunner<Fake> {
+            let info = EngineInfo {
+                max_context: 64,
+                logit_width: VOCAB.len(),
+                max_batch,
+                decode_in_rounds,
+                pending_tokens,
+                // No stream to fence calls on.
+                calls_end_settled: true,
+                ..EngineInfo::default()
+            };
+            EngineRunner::new(Fake {
+                info,
+                inventory: Inventory::new(64, 1),
+                rounds,
+                constrained: false,
+                decodes: Mutex::default(),
+            })
+        }
+
+        /// A slot at `position` whose frontier's best token is `best`.
+        fn slot(runner: &EngineRunner<Fake>, position: u32, best: Token) -> EngineSlot<Fake> {
+            let mut slot = EngineSlot::create(runner.engine().as_ref()).unwrap();
+            slot.engine.position = position;
+            slot.engine.row = (0..VOCAB.len() as Token)
+                .map(|t| if t == best { 4.0 } else { 0.1 * t as f32 })
+                .collect();
+            slot
+        }
+
+        fn greedy() -> SamplerState {
+            SamplerState::new(SamplingConfig { temperature: 0.0, ..SamplingConfig::default() }, &[])
+                .unwrap()
+        }
+
+        /// (multi_token_decode, batched_multi_token_decode, its width,
+        /// final_token_advance_required) of an engine.
+        fn decoding(
+            rounds: Option<u32>,
+            decode_in_rounds: bool,
+            pending_tokens: bool,
+            max_batch: usize,
+        ) -> (bool, bool, usize, bool) {
+            let c = runner(rounds, decode_in_rounds, pending_tokens, max_batch)
+                .descriptor()
+                .capabilities;
+            (
+                c.multi_token_decode,
+                c.batched_multi_token_decode,
+                c.batched_multi_token_decode_max_width,
+                c.final_token_advance_required,
+            )
+        }
+
+        #[test]
+        fn engines_decode_several_tokens_per_step_only_while_drafting() {
+            // The 27B, dense Qwen3.5 and Qwen3.6 35B-A3B without a drafter:
+            // one token per step, the final one advanced too
+            // (`speculative_enabled` false), and /slots reports no
+            // speculation.
+            assert_eq!(decoding(Some(1), true, false, 8), (false, false, 0, true));
+            // With DFlash2 or MTP: verified blocks, batched while the context
+            // holds two sessions' rows (`MaximumDecodeBatchWidth() > 1`).
+            assert_eq!(decoding(Some(u32::MAX), true, true, 8), (true, true, 8, false));
+            assert_eq!(decoding(Some(u32::MAX), true, true, 1), (true, false, 1, false));
+            // Inkling 2 Mini on weights without the batched kernels
+            // (`batch_capable` false): one token per step.
+            assert_eq!(decoding(Some(1), true, true, 8), (false, false, 0, false));
+            // DeepSeek V4 Flash, Gemma 4 and qwen4exp without a drafter.
+            assert_eq!(decoding(None, false, true, 8), (false, false, 0, false));
+            // Nemotron 3.5 Bolt advances the final token, drafting or not.
+            assert_eq!(decoding(None, false, false, 8), (false, false, 0, true));
+            assert_eq!(decoding(Some(5), false, false, 8), (true, true, 8, true));
+        }
+
+        #[test]
+        fn grammar_spans_need_an_engine_without_a_drafter() {
+            let constrained = |rounds| {
+                let mut runner = runner(rounds, rounds.is_some(), true, 8);
+                runner.engine_mut().unwrap().constrained = true;
+                runner.descriptor().capabilities.constrained_multi_token_decode
+            };
+            assert!(constrained(None));
+            assert!(!constrained(Some(u32::MAX)));
+        }
+
+        #[test]
+        fn an_engine_without_a_drafter_selects_and_the_host_advances() {
+            let runner = runner(Some(1), true, false, 8);
+            let mut slots = [slot(&runner, 5, 3), slot(&runner, 9, 7)];
+            // A sampled selection draws with the request's own sampler.
+            let config = SamplingConfig { temperature: 1.0, seed: 7, ..SamplingConfig::default() };
+            let mut sampler = SamplerState::new(config, &[]).unwrap();
+            let mut expected = sampler.clone();
+            let token = expected.sample(&slots[0].engine.row).unwrap();
+            let selection = runner.select_next(&mut slots[0], &mut sampler).unwrap();
+            assert!(!selection.stop);
+            assert_eq!(selection.token, token);
+            assert_eq!(selection.piece, Bytes.token_bytes(token));
+            assert_eq!(sampler.rng_state(), expected.rng_state(), "the request's draw was lost");
+            assert_eq!(slots[0].engine.pending, Some(token), "the engine did not select");
+            runner.advance(&mut slots[0], token).unwrap();
+            assert_eq!((slots[0].engine.position, slots[0].engine.pending), (6, None));
+            // Concurrent requests advance in one decode (`AdvanceBatch`).
+            let tokens: Vec<Token> = slots
+                .iter_mut()
+                .map(|slot| runner.select_next(slot, &mut greedy()).unwrap().token)
+                .collect();
+            assert_eq!(tokens, [3, 7]);
+            let mut advances: Vec<TextRunnerAdvance<'_, EngineSlot<Fake>>> = slots
+                .iter_mut()
+                .zip(&tokens)
+                .map(|(state, &token)| TextRunnerAdvance { state, token })
+                .collect();
+            let results = runner.advance_batch(&mut advances).unwrap();
+            assert!(results.iter().all(std::result::Result::is_ok));
+            assert_eq!(*runner.engine().decodes.lock().unwrap(), [1, 2]);
+            assert_eq!(slots.map(|slot| slot.engine.position), [7, 10]);
+            // A stop token ends the request unadvanced.
+            let mut stopping = slot(&runner, 5, STOP);
+            assert!(runner.select_next(&mut stopping, &mut greedy()).unwrap().stop);
+        }
+
+        #[test]
+        fn a_drafting_engine_takes_no_single_token_steps() {
+            let runner = runner(Some(u32::MAX), true, true, 8);
+            let mut slot = slot(&runner, 5, 3);
+            assert!(runner.select_next(&mut slot, &mut greedy()).is_err());
+            assert!(runner.advance(&mut slot, 3).is_err());
+            let mut advances = [TextRunnerAdvance { state: &mut slot, token: 3 }];
+            assert!(runner.advance_batch(&mut advances).is_err());
+        }
+
+        #[test]
+        fn the_host_selects_for_an_engine_that_does_not_decode_in_rounds() {
+            let runner = runner(None, false, false, 8);
+            let mut slot = slot(&runner, 5, 3);
+            assert_eq!(runner.select_next(&mut slot, &mut greedy()).unwrap().token, 3);
+            assert_eq!(slot.engine.pending, None);
+            runner.advance(&mut slot, 3).unwrap();
+            assert_eq!(slot.engine.position, 6);
+        }
     }
 }

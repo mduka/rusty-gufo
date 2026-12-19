@@ -1,5 +1,5 @@
 //! Parallel, resumable downloads of pinned Hugging Face files into the model
-//! store's blobs, and the Hub's settings and reads: Gufo 0.40.0's
+//! store's blobs, and the Hub's settings and reads: Gufo 0.43.0's
 //! `src/ext/extension_manager/src/transfer/{download,hub,sha256}.rs` (Gufo
 //! #1582, which ported `src/cli/model/download.cpp` to Rust), ported over
 //! the [`Environment`] the host is handed instead of the process's. Each

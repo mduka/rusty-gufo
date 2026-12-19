@@ -851,7 +851,10 @@ impl DeepSeekEngine {
             lookahead_rows: 0,
             in_pass_checkpoints: InPassCheckpoints::None,
             whole_images: false,
-            pending_tokens: false,
+            // A session stays a valid continuation beside a selection the
+            // host has not advanced: Gufo's runner needs no final advance,
+            // with DSpark or without.
+            pending_tokens: true,
             decode_in_rounds: speculative,
             retains_cancelled_prefill: false,
             prefill_rollback: false,

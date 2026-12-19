@@ -3,14 +3,16 @@
 //! (`src/cli/serve/inference_backend.cpp`), autoregressive or with DFlash2
 //! speculation, with the 27B's vision sidecar.
 //!
-//! Every decode is a round of the engine's own (`decode_in_rounds`): the
-//! runner's selection samples on the device (`SampleLastLogits`) or takes
-//! the argmax frontier its forward computed, which the host's sampler would
-//! not reproduce draw for draw. An autoregressive round selects one token
-//! and runs it, as `SelectNext` and `Advance` did; a DFlash2 round publishes
-//! the frontier once and verifies a block (`DecodeSpeculative`), the
-//! correction staying the pending frontier. Concurrent requests share one
-//! batched forward or one verification. A prompt step runs as one pass
+//! The engine selects every token itself (`decode_in_rounds`): the runner's
+//! selection samples on the device (`SampleLastLogits`) or takes the argmax
+//! frontier its forward computed, which the host's sampler would not
+//! reproduce draw for draw. Without a drafter the host steps one token at a
+//! time, as the C++ runner's descriptor has it: the engine's preview selects
+//! (`SelectNext`) and its decode runs the token (`Advance`, or `AdvanceBatch`
+//! in one batched forward for concurrent requests). A DFlash2 round
+//! publishes the frontier once and verifies a block (`DecodeSpeculative`),
+//! the correction staying the pending frontier; concurrent requests share
+//! one verification. A prompt step runs as one pass
 //! split into layer groups, or with in-pass checkpoints as consecutive
 //! passes ending at each boundary (`PrefillThrough`), where the state reads
 //! as the frontier the pass left. The request's cancellation rolls a step
@@ -1913,6 +1915,9 @@ impl QwenEngine {
             lookahead_rows: 0,
             in_pass_checkpoints: InPassCheckpoints::Views { max: MAX_IN_PASS_CHECKPOINTS },
             whole_images: false,
+            // A speculative round leaves its correction pending; without a
+            // drafter every selection is advanced, the final one included
+            // (`final_token_advance_required = !speculative_enabled`).
             pending_tokens: core.dflash.is_some(),
             decode_in_rounds: true,
             // A cancelled step keeps every completed one and rolls back to
@@ -2121,9 +2126,8 @@ impl Engine for QwenEngine {
             .then_some(0)
     }
 
-    /// Tokens the host selected: the rounds select every token of a
-    /// request, so only direct drivers advance this way (`Advance`,
-    /// `AdvanceBatch`).
+    /// The tokens of single-token steps, which the engine's preview
+    /// selected (`Advance`, `AdvanceBatch`); a drafting round runs its own.
     fn decode(&self, lanes: &mut [DecodeLane<'_, QwenSequence>]) -> Vec<Result<()>> {
         if let [lane] = lanes {
             return vec![self.core.advance(lane.state, lane.token)];
@@ -2240,10 +2244,11 @@ impl EngineLora<QwenSequence> for QwenEngine {
     }
 }
 
-/// Every decode is a round: autoregressive, one selected token run with
-/// decode arithmetic; with DFlash2, the frontier published once and a
-/// verified block whose correction stays pending. Concurrent requests share
-/// one forward or one verification.
+/// A round: with DFlash2, every decode, the frontier published once and a
+/// verified block whose correction stays pending; without, one selected
+/// token run with decode arithmetic, though the host's single-token steps
+/// select through the preview and run the token through `decode` instead.
+/// Concurrent requests share one forward or one verification.
 impl Speculation<QwenSequence> for QwenEngine {
     /// One token autoregressively. A DFlash2 round emits its verified block,
     /// whose drafts the request's budget bounds, so the host passes the
@@ -2284,9 +2289,9 @@ impl Speculation<QwenSequence> for QwenEngine {
         }
     }
 
-    /// `SelectNext` as a preview: the frontier's token, kept pending as the
-    /// runner kept it; the round selects it again with the request's
-    /// sampler.
+    /// `SelectNext`: the frontier's token, kept pending as the runner kept
+    /// it. As a first-token preview the round selects it again with the
+    /// request's sampler; in a single-token step `decode` runs it.
     fn preview(&self, lane: &mut RoundLane<'_, QwenSequence>) -> Result<Option<Round>> {
         lane.state.stop_at_eos = lane.stop_at_eos;
         self.core.select_next(lane.state, lane.sampler).map(|emitted| Some(emitted.finish()))

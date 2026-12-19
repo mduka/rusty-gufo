@@ -1,6 +1,6 @@
 //! Image request bodies (OpenAI `/v1/images/generations` and
 //! `/v1/images/edits`, A1111 `/sdapi/v1/txt2img` and `img2img`) decoded into
-//! the values the server builds its image request from: Gufo 0.39.0's
+//! the values the server builds its image request from: Gufo 0.43.0's
 //! `src/protocol/image_request`, whose decoder (`fields.rs`, `form.rs`,
 //! `loras.rs`, `openai.rs`, `sdapi.rs`, `size.rs` and `decode` below) is taken
 //! verbatim with the checks, check order and error messages of the handlers

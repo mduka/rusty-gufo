@@ -675,8 +675,8 @@ pub fn check_constrained_steps<E: Engine>(
     let (stepped, _) = decode(1);
     let (spanned, widest) = decode(budget);
     assert_eq!(spanned, stepped, "a constrained greedy request diverged in wider steps");
-    let drafts = runner.engine().speculation().is_some_and(|rounds| rounds.max_tokens() > 1);
-    if drafts || runner.descriptor().capabilities.constrained_multi_token_decode {
+    let capabilities = runner.descriptor().capabilities;
+    if capabilities.multi_token_decode || capabilities.constrained_multi_token_decode {
         assert!(widest > 1, "no step verified several tokens of the constrained request");
     }
     println!(

@@ -1,4 +1,4 @@
-//! `gufo model`'s host: rusty-gufo's side of Gufo 0.40.0's `gufo model`,
+//! `gufo model`'s host: rusty-gufo's side of Gufo 0.43.0's `gufo model`,
 //! whose commands run in gufo-extension-manager (`src/ext/extension_manager`,
 //! Gufo #1522, #1582) as they do in Gufo. This crate is what Gufo's host
 //! provides there (the C host `abi/host.rs` with its `transfer` modules, and
@@ -7,7 +7,7 @@
 //! Hugging Face transfers.
 //!
 //! - [`download`]: parallel, ranged and resumable downloads hashed with
-//!   SHA-256, and the reuse of the Hugging Face cache (Gufo 0.40.0's
+//!   SHA-256, and the reuse of the Hugging Face cache (Gufo 0.43.0's
 //!   `transfer/download.rs` and `transfer/hub.rs`, over
 //!   `gufo-http-client`).
 //! - [`source`]: the model sources that resolve a Hugging Face owner's

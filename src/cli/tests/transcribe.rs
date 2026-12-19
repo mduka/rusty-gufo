@@ -56,7 +56,7 @@ fn top_level_help_and_serve_without_a_model() {
 
 #[cfg(feature = "gpu")]
 #[test]
-fn json_report_carries_the_reference_token_ids() {
+fn json_report_matches_the_reference_transcript_without_token_ids() {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap());
     let model = std::env::var_os("QWEN3_ASR_MODEL_ROOT").map_or_else(
         || {
@@ -87,7 +87,8 @@ fn json_report_carries_the_reference_token_ids() {
     .unwrap();
     assert_eq!(report["schema"], "gufo.transcription.v1");
     assert_eq!(report["backend"], "native-hip");
-    assert_eq!(report["generated_ids"], fixture["generated_ids"]);
+    // Gufo's report carries the count, not the token IDs.
+    assert!(report.get("generated_ids").is_none(), "{report}");
     assert_eq!(report["text"], fixture["text"]);
     assert_eq!(report["generated_tokens"], 49);
     assert_eq!(report["runs"].as_array().unwrap().len(), 2);

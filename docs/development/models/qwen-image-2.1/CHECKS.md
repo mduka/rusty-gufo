@@ -18,7 +18,7 @@ and fail without them.
 | --- | --- | --- |
 | Base model bit for bit against C++ v0.35.0: generations, edits of one and two references (the two-reference cases through the chunked condition prefill), true CFG with and without a negative prompt (every tensor of both passes), a guided one-reference and a guided two-reference edit (shared condition rows, three key segments), image to image with and without references | `tests/parity.rs` | No |
 | Guidance and strength contracts: `StrengthTail` sizes, Turbo truncation, the start image's noise seed, `ResolveGuidance`, invalid requests | `tests/units.rs` | Yes |
-| Inpainting (Gufo #2081) bit for bit against C++ v0.43.0: a mask at full strength on a start image of another size (`inpaint`) and below full strength (`inpaint-img2img`); the cases fail until `qwen-image-parity.json` is recorded again from the v0.43.0 build of `tests/reference/cpp_reference.cpp`, and the other cases must keep their recorded hashes | `tests/parity.rs` | No |
+| Inpainting (Gufo #2081) bit for bit against C++ v0.43.0: a mask at full strength on a start image of another size (`inpaint`) and below full strength (`inpaint-img2img`), both recorded into `qwen-image-parity.json` from the v0.43.0 build of `tests/reference/cpp_reference.cpp`; the 13 earlier cases kept their records | `tests/parity.rs` | No |
 | Inpainting masks: the start image's size, the 16 × 16 token grid after the Lanczos resize, the threshold and the refusals (Gufo's `model_test.cpp`) | `tests/units.rs` `inpainting_masks` | Yes |
 | Segmented attention over three head-major key segments with padded strides equals the contiguous kernel bit for bit, masked and unmasked (Gufo's `kernel_test.hip` `Fused`) | `tests/attention_kernel.rs` | Device only |
 | Turbo schedule and step resolution (Gufo #784) | `tests/units.rs` `turbo_schedule_comes_from_the_checkpoint` | Yes |
@@ -79,8 +79,8 @@ both servers.
 The packed 3x3 convolution (`src/models/qwen_image_21/hip/convolution.hip`)
 keeps each weight fragment in a struct of its own, as Gufo 0.39.0 does
 (#1410), so that clang 24 does not rebuild the fragments' register halves on
-every load; each WMMA takes the operands it took before. Not rerun on the
-device since.
+every load; each WMMA takes the operands it took before. Every case of
+`tests/parity.rs` passes with it, the masked ones of v0.43.0 included.
 
 Not checked: merges of the other published layouts Gufo qualified
 (`prithivMLmods/Qwen-Image-2.1-Voxel-Style`, `Danrisi/samsung_qwen2.1`,

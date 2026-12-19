@@ -1,7 +1,7 @@
 [package]
 name = "gufo-extension-manager"
 version = "0.1.0"
-description = "`gufo model`: the models on offer, their store, install, update, remove, verify, list and `--model <ID>` (Gufo 0.40.0's src/ext/extension_manager without its C ABI, `gufo extension` and the transfers its C host runs: cli.rs, config.rs, error.rs, fields.rs, fs.rs, digest.rs, store.rs and model/ verbatim but for the lines marked rusty-gufo: built-in models only, no --registry, stricter checks of installed.json and of resolved repositories and LFS digests)"
+description = "`gufo model`: the models on offer, their store, install, update, remove, verify, clean, list and `--model <ID>` (Gufo 0.43.0's src/ext/extension_manager without its C ABI, `gufo extension`, the transfers its C host runs and #1233's catalog components in a subdirectory of the model: cli.rs, config.rs, error.rs, fields.rs, fs.rs, digest.rs, store.rs and model/ verbatim but for the lines marked rusty-gufo: built-in models only, no --registry, stricter checks of installed.json and of resolved repositories and LFS digests)"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

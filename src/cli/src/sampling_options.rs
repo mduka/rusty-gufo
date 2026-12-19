@@ -53,6 +53,20 @@ pub fn text_preset_of(path: &Path) -> TextModelPreset {
     Gguf::parse(file.bytes()).map(|gguf| text_preset(&gguf)).unwrap_or_default()
 }
 
+/// The sampling defaults of the text provider that claims the model at
+/// `path` (`TextProvider::sampling_defaults`), which `prompt` and `chat`
+/// resolve on a model's own driver and with text adapters
+/// (`ResolvePromptSampling`): the model's preset, but none for Inkling 2
+/// Mini. Its provider registers no defaults; its runner's, the preset,
+/// reach only `serve`'s requests, so its `prompt` and `chat` keep the
+/// command line's sampling, greedy unless `--temperature` is given.
+pub fn provider_preset_of(path: &Path) -> TextModelPreset {
+    match text_preset_of(path) {
+        TextModelPreset::Inkling2 => TextModelPreset::Unspecified,
+        preset => preset,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

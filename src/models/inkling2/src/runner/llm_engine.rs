@@ -613,7 +613,9 @@ impl Inkling2Engine {
             lookahead_rows: 0,
             in_pass_checkpoints: InPassCheckpoints::Views { max: MAX_PASS_CHECKPOINTS },
             whole_images: false,
-            pending_tokens: false,
+            // The cycle keeps its next selection unevaluated until the next
+            // round: Gufo's runner needs no final advance.
+            pending_tokens: true,
             decode_in_rounds: true,
             retains_cancelled_prefill: false,
             prefill_rollback: false,

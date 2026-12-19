@@ -62,7 +62,9 @@ of text, images, video and audio.
   creative ones. Greedy decoding is the low extreme. Unset sampling options
   follow the model's recommended preset for the thinking mode (Qwen3.8:
   1.0 / top-p 0.95 / top-k 20 with thinking, 0.7 / 0.8 / 20 with presence
-  penalty 1.5 without); `bench` stays greedy.
+  penalty 1.5 without); `bench` stays greedy, and so do `prompt` and `chat`
+  on Inkling 2 Mini, whose temperature 1 applies to `serve` alone, as in
+  Gufo ([sampling](models/inkling-2-mini/README.md#sampling-and-thinking)).
 - `--top-p` — only consider the smallest set of tokens whose probabilities add
   up to P (nucleus sampling). In practice: a "keep only plausible tokens"
   filter; lower means safer output.

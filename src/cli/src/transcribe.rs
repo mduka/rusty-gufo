@@ -252,7 +252,6 @@ fn json_report(
     load_ms: f64,
 ) -> Result<Value, String> {
     let total_ms: f64 = runs.iter().map(|t| t.total_ms).sum();
-    let ids: Vec<Value> = result.generated_ids.iter().map(|&id| id.into()).collect();
     let mut report = Value::object()
         .with("schema", "gufo.transcription.v1")
         .with("backend", runtime.backend_name())
@@ -264,7 +263,6 @@ fn json_report(
         .with("audio_tokens", result.audio_tokens)
         .with("prompt_tokens", result.prompt_tokens)
         .with("generated_tokens", result.generated_tokens())
-        .with("generated_ids", ids)
         .with("chunks", result.chunks)
         .with("timings", timings_json(&result.timings, load_ms))
         .with("runs", runs.iter().map(|t| timings_json(t, 0.0)).collect::<Vec<_>>())

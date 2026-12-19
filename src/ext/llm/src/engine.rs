@@ -53,15 +53,20 @@ pub struct EngineInfo {
     /// or before the token that closes it (the prompt context's prefill
     /// stops).
     pub whole_images: bool,
-    /// A round may leave its last emitted token unevaluated; the next round
-    /// or pass evaluates it ([`EngineState::has_pending_token`]), so a
-    /// request needs no final advance.
+    /// A request needs no final advance (`final_token_advance_required`
+    /// false, as the model's Gufo runner declares it): the state stays a
+    /// valid continuation while the last token it emitted is unevaluated, as
+    /// when a round leaves that token for the next round or pass to evaluate
+    /// ([`EngineState::has_pending_token`]).
     pub pending_tokens: bool,
-    /// Every decode, of one token or more, runs as a round of the engine's
-    /// [`Speculation`]: the engine selects its tokens with the request's
-    /// sampler and evaluates each token it emits, keeping the next selection
-    /// until the next round, so a request needs no final advance. The host
-    /// never selects for it.
+    /// The engine selects every token itself, with the request's sampler,
+    /// in the rounds of its [`Speculation`]; the host never selects for it.
+    /// A drafting engine decodes in its rounds, which evaluate each token
+    /// they emit and keep the next selection until the next round. Without
+    /// a drafter (rounds of at most one token) the host steps one token at a
+    /// time, as Gufo's runners without one do: the engine selects
+    /// ([`Speculation::preview`], `SelectNext`) and [`Engine::decode`] runs
+    /// the token (`Advance`).
     pub decode_in_rounds: bool,
     /// A prefill frontier between planned boundaries is a valid
     /// continuation: cancellation keeps it.

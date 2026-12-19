@@ -1,4 +1,4 @@
-//! Decoder tests through a fake host; Gufo 0.39.0's, without `c_abi`.
+//! Decoder tests through a fake host; Gufo 0.43.0's, without `c_abi`.
 
 use super::*;
 

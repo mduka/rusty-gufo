@@ -85,7 +85,11 @@ setting independently, including when changing thinking mode.
 | Nemotron 3.5 Bolt (NVIDIA's recommendation) | 1.0 | 0.95 | 0 | 0 |
 
 Qwen3.6 35B-A3B has no defaults, as in its extension: without sampling
-settings it decodes greedily.
+settings it decodes greedily. Inkling 2 Mini's defaults (temperature 1, no
+truncation) apply to `serve` alone: its `prompt` and `chat` keep the command
+line's sampling, greedy unless `--temperature` is given, with or without
+adapters, as in Gufo: these commands take the defaults of the model's
+provider, and Inkling's provider registers none.
 Min-p and frequency penalty default to zero; repetition penalty is 1.0.
 AR and DFlash2/MTP/DSpark use the same target defaults.
 Use `--temperature 0` or request `"temperature": 0` for greedy
@@ -1926,7 +1930,12 @@ and Caddy append the header by default.
 Cancellation retains the last successfully executed conversation frontier,
 on some models also a prompt's completed prefill passes
 ([text serving](#text-serving)), and the immutable prompt snapshot. It does
-not execute a selected but unfinished token to populate the cache. A failed
+not execute a selected but unfinished token to populate the cache. A
+cancellation that interrupts a decode step keeps neither the frontier nor
+the prompt snapshot, as in Gufo: the interrupted step leaves the session's
+state unusable, so only checkpoints published before it, such as the
+prompt's stable boundary, serve the next request
+([KV cache](KV-CACHE.md#finding-reuse)). A failed
 model operation invalidates its mutable state; the prompt snapshot remains
 available for safe replay. Image identity, positions and speculative state
 participate in restoration and cache isolation.

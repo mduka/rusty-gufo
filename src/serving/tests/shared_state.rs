@@ -217,7 +217,10 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             &prompt
         ));
         let snapshot = lease.capture().expect("capture");
-        assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
+        assert_eq!(
+            lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false).expect("publish"),
+            0
+        );
         // The disk write reads the slot's rows in place and is held there.
         assert!(gate.wait_entered(Duration::from_secs(5)));
         let pending = cache
