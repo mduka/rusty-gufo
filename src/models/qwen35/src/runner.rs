@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use gufo_core::gguf::Gguf;
 use gufo_core::gguf_identity;
@@ -350,22 +350,55 @@ fn copy_rows_for(
 /// so captures read it without the lock.
 pub(crate) struct DFlash {
     pub(crate) model: DFlashModel,
-    pub(crate) config: DraftConfig,
+    /// The draft's configuration before the copy width
+    /// ([`DFlash::config`] applies it).
+    config: DraftConfig,
     pub(crate) min_draft_tokens: u32,
     pub(crate) max_draft_tokens: u32,
     history_capacity: u32,
     /// Rows a lookup copy of a request decoding alone may verify
     /// (`copy_rows_`, [`DraftConfig::max_copy_rows`]); the ring it needs is
-    /// part of the resource claim.
-    pub(crate) copy_rows: u32,
+    /// part of the resource claim. Fit at load and again after adapter
+    /// registrations, before any state exists (`FinalizeRegistration`).
+    copy_rows: AtomicU32,
 }
 
 impl DFlash {
     /// Per-session scratch beyond the state: the draft table
     /// (`DraftTableBytes`) and the wider replay ring of wide copies
     /// (`ResourceClaim`).
-    fn scratch_bytes(&self, config: &ModelConfig) -> usize {
-        DraftSession::table_bytes(&self.model) + wide_copy_bytes(config, self.copy_rows)
+    pub(crate) fn scratch_bytes(&self, config: &ModelConfig) -> usize {
+        DraftSession::table_bytes(&self.model) + wide_copy_bytes(config, self.copy_rows())
+    }
+
+    pub(crate) fn copy_rows(&self) -> u32 {
+        self.copy_rows.load(Ordering::Relaxed)
+    }
+
+    /// The draft's configuration at the fitted copy width.
+    pub(crate) fn config(&self) -> DraftConfig {
+        self.config.with_max_copy_rows(self.copy_rows())
+    }
+
+    /// Fits the copy width to `sessions` states of `state_bytes` in the
+    /// device memory free now (`FitVerifierRows`).
+    pub(crate) fn fit_copy_rows(
+        &self,
+        config: &ModelConfig,
+        sessions: usize,
+        state_bytes: usize,
+        demand_mapped_bytes: usize,
+    ) {
+        let free = gufo_hip::device_memory().ok().map(|(free, _)| free);
+        let rows = copy_rows_for(
+            config,
+            sessions.max(1),
+            state_bytes,
+            DraftSession::table_bytes(&self.model),
+            demand_mapped_bytes,
+            free,
+        );
+        self.copy_rows.store(rows, Ordering::Relaxed);
     }
 }
 
@@ -461,7 +494,7 @@ pub fn load(options: &RunnerOptions) -> Result<QwenRunner> {
                     min_draft_tokens: dflash.min_draft_tokens.clamp(1, max_draft_tokens),
                     max_draft_tokens,
                     history_capacity,
-                    copy_rows: MAX_WIDE_VERIFY_ROWS as u32,
+                    copy_rows: AtomicU32::new(MAX_WIDE_VERIFY_ROWS as u32),
                 }),
                 Some(DraftExec { stream, scratch }),
             )
@@ -498,22 +531,11 @@ pub fn load(options: &RunnerOptions) -> Result<QwenRunner> {
     // Each session's wide copies need a larger SSM replay ring. Narrow the
     // width until the configured sessions fit, rather than refusing a
     // session count the ordinary verification width fits.
-    let mut dflash = dflash;
-    if let Some(d) = dflash.as_mut() {
-        let free = gufo_hip::device_memory().ok().map(|(free, _)| free);
-        d.copy_rows = copy_rows_for(
-            &config,
-            options.sessions.max(1),
-            state_bytes,
-            DraftSession::table_bytes(&d.model),
-            demand_mapped_bytes,
-            free,
-        );
-        d.config = d.config.with_max_copy_rows(d.copy_rows);
+    if let Some(d) = dflash.as_ref() {
+        d.fit_copy_rows(&config, options.sessions, state_bytes, demand_mapped_bytes);
     }
     let state_abi =
         format!("{}-component-v2", if dflash.is_some() { DFLASH_STATE_ABI } else { STATE_ABI });
-    let scratch_bytes = dflash.as_ref().map_or(0, |d| d.scratch_bytes(&config));
     // `--draft-tokens` as configured, before the draft's block clamp
     // (`QwenDFlashGpuDraftConfig::max_draft_tokens`).
     let max_draft_tokens = dflash.as_ref().map_or(0, |d| d.max_draft_tokens);
@@ -528,14 +550,7 @@ pub fn load(options: &RunnerOptions) -> Result<QwenRunner> {
         demand_mapped_bytes,
         vision,
     };
-    let engine = QwenEngine::new(
-        core,
-        tokenizer,
-        state_abi,
-        component_identity,
-        scratch_bytes,
-        max_draft_tokens,
-    )?;
+    let engine = QwenEngine::new(core, tokenizer, state_abi, component_identity, max_draft_tokens)?;
     Ok(EngineRunner::new(engine))
 }
 

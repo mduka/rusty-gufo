@@ -14,6 +14,9 @@
 //! - A greedy request under a JSON schema emits the same tokens in steps of
 //!   many tokens, its drafts or the grammar's forced tokens verified in one
 //!   pass, as in one-token steps ([`check_constrained_steps`]).
+//! - An adapter selection that changes a populated slot's plan resets it,
+//!   one that keeps the plan does not, and stock afterwards is stock again
+//!   ([`check_text_lora`]).
 
 // Test code: a failed step is a failed check.
 #![allow(clippy::unwrap_used)]
@@ -27,6 +30,7 @@ use gufo_cache::{
 };
 use gufo_core::json_constraint::{JsonConstraint, TokenConstraint};
 use gufo_core::sampling::{SamplerState, SamplingConfig};
+use gufo_core::text::lora::{TextLoraCapability, TextLoraSelection};
 use gufo_core::text::{
     TextModelRunner, TextPrefillPass, TextPrefillProgress, TextRunnerDecode, TextRunnerState, Token,
 };
@@ -301,6 +305,41 @@ pub fn sync_in_groups<E: Engine>(
 
 fn slot<E: Engine>(adapter: &InventoryAdapter<E>, guard: &Arc<Guard>) -> EngineSlot<E> {
     adapter.create_slot(guard.clone()).unwrap()
+}
+
+/// Installs `selection` on a cache slot as the host does before a request
+/// (`TextLoraCapability::Install`): a changed plan resets the populated
+/// slot, whose prompt then runs under the selection, an unchanged one keeps
+/// it, and stock afterwards gives stock's frontier row bit for bit.
+pub fn check_text_lora<E: Engine>(
+    runner: &EngineRunner<E>,
+    identity: &[u8],
+    selection: Arc<TextLoraSelection>,
+    tokens: usize,
+) {
+    let lora: &dyn TextLoraCapability<EngineSlot<E>> =
+        runner.text_lora().expect("the engine has text adapters");
+    let adapter = InventoryAdapter::new(Arc::clone(runner.engine()), identity.to_vec()).unwrap();
+    let guard = Arc::new(Guard::default());
+    let mut s = slot(&adapter, &guard);
+    let p = prompt(runner, tokens, 0x10AA);
+    sync(runner, &mut s, &p);
+    let stock = row(runner, &mut s);
+    lora.install(&mut s, Some(Arc::clone(&selection))).unwrap();
+    assert_eq!(s.engine.position(), 0, "a changed selection kept the populated slot");
+    sync(runner, &mut s, &p);
+    let adapted = row(runner, &mut s);
+    assert_ne!(bits(&adapted), bits(&stock), "the selection left the frontier row unchanged");
+    lora.install(&mut s, Some(selection)).unwrap();
+    assert_eq!(s.engine.position() as usize, p.len(), "the same selection reset the slot");
+    lora.install(&mut s, None).unwrap();
+    assert_eq!(s.engine.position(), 0, "stock kept the adapted slot");
+    sync(runner, &mut s, &p);
+    assert_eq!(bits(&row(runner, &mut s)), bits(&stock), "stock changed after a selection");
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|value| value.to_bits()).collect()
 }
 
 pub fn check_round_trip<E: Engine>(

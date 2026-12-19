@@ -50,6 +50,8 @@ members = [
   "src/runtime/quant",
   "src/runtime/hip",
   "src/runtime/hip/smoke",
+  "src/runtime/lora",
+  "src/runtime/lora/kernels",
   "src/kernel_build",
   "src/runtime/mem",
   "src/models/deepseek_v4_flash",
@@ -208,6 +210,11 @@ gufo-ffmpeg = { path = "src/ffmpeg" }
 gufo-formats = { path = "src/runtime/quant" }
 gufo-hip = { path = "src/runtime/hip" }
 gufo-kernel-build = { path = "src/kernel_build" }
+# Gufo 0.43.0's request-scoped text adapters (`src/runtime/lora`): the
+# adapter and control-vector readers, the device factors and selection plans.
+gufo-lora = { path = "src/runtime/lora" }
+# Their kernels (`low_rank.hip`, `steering.hip`) behind checked launchers.
+gufo-lora-kernels = { path = "src/runtime/lora/kernels" }
 # Gufo 0.36.0's demand-mapped state memory (`src/mem`): the state ledger, host
 # floors, state declarations, session accounts and the remap barrier.
 gufo-mem = { path = "src/runtime/mem" }

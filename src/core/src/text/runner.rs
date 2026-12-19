@@ -798,6 +798,12 @@ pub trait TextModelRunner: Send + Sync + 'static {
         DeviceStatus::Usable
     }
 
+    /// The runner's text adapter capability (`TextLora`), or `None` when it
+    /// applies no adapters: the host then refuses adapter files.
+    fn text_lora(&self) -> Option<&dyn super::lora::TextLoraCapability<Self::State>> {
+        None
+    }
+
     /// Each token's bytes and whether it stops generation, for structured
     /// output; built only when a request first needs a grammar
     /// (`BuildConstraintVocabulary`).

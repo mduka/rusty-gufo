@@ -5,27 +5,30 @@ use super::*;
 
 impl<R: TextModelRunner> TextRunnerPool<R> {
     /// The longest prefix of `prompt` retained in RAM that an acquire could
-    /// reuse, without leasing a state; an upper bound, since acquire may
-    /// still prefer a shorter one.
+    /// reuse in `lora`'s selection, without leasing a state; an upper bound,
+    /// since acquire may still prefer a shorter one.
     pub fn cached_prefix_tokens(
         &self,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
     ) -> usize {
-        self.cache.cached_prefix_tokens(prompt, context, false)
+        self.cache.cached_prefix_tokens(prompt, context, lora, false)
     }
 
-    /// The deepest checkpoint still being written to disk that `prompt`
-    /// extends; a first query (`checkpoint` `None`) wants a large saving
-    /// over the prefix [`cached_prefix_tokens`](Self::cached_prefix_tokens)
-    /// reuses now, a follow-up names its checkpoint.
+    /// The deepest checkpoint of `lora`'s selection still being written to
+    /// disk that `prompt` extends; a first query (`checkpoint` `None`) wants
+    /// a large saving over the prefix
+    /// [`cached_prefix_tokens`](Self::cached_prefix_tokens) reuses now, a
+    /// follow-up names its checkpoint.
     pub fn pending_publication(
         &self,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         checkpoint: Option<u64>,
     ) -> Option<PendingPublication> {
-        self.cache.pending_publication(prompt, context, checkpoint.unwrap_or(0))
+        self.cache.pending_publication(prompt, context, lora, checkpoint.unwrap_or(0))
     }
 
     /// Starts reading the disk-only checkpoint `prompt` would restore into
@@ -34,10 +37,11 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         &self,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         stable: usize,
         beside_after: std::time::Duration,
     ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        self.cache.warm_disk(prompt, context, stable, beside_after)
+        self.cache.warm_disk(prompt, context, lora, stable, beside_after)
     }
 
     /// Whether a restore's copies may run beside decoders
@@ -102,6 +106,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             capture,
             mut state,
             waited_checkpoint,
+            lora,
         } = options;
         sampling.validate()?;
         if prompt.is_empty() {
@@ -132,6 +137,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             }),
             waited_checkpoint,
             capture,
+            &lora,
         )?
         else {
             return Ok(PoolRequest::empty());
@@ -145,6 +151,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             prompt,
             &sampling,
             context.clone(),
+            lora.clone(),
             cache_prefix_tokens,
             shared_prefix_tokens,
             self.cache.capacity() > 1,
@@ -160,7 +167,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
         // shares none.
         if reuse_prompt && capture {
             let common =
-                self.cache.cached_prefix_tokens(request.prompt(), context.as_deref(), true);
+                self.cache.cached_prefix_tokens(request.prompt(), context.as_deref(), &lora, true);
             if common >= request.prefill_position() + SHARED_BRANCH_MIN_TOKENS
                 && (common + SHARED_CHECKPOINT_SLACK < request.prompt_tokens()
                     || (self.shared_prefix_max_boundaries != 0
@@ -179,11 +186,13 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     /// `cache_prefix_tokens` with the rewrite, and image positions through
     /// [`PromptContext::realigned`](gufo_core::text::PromptContext::realigned)
     /// (Gufo #1539); `chat_template` allows whitespace the template trimmed
-    /// from the edges of a reply.
+    /// from the edges of a reply. Only frontiers that ran `selection`
+    /// ([`RequestLora::selection`], empty for stock) count (Gufo #1536).
     pub fn align_to_live_frontier(
         &self,
         prompt: &mut Vec<Token>,
         context: &mut Option<Arc<R::PromptContext>>,
+        selection: &[u8],
         cache_prefix_tokens: &mut usize,
         chat_template: bool,
     ) -> bool {
@@ -193,6 +202,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             cache_prefix_tokens,
             self.validated.descriptor.max_context as usize,
             chat_template,
+            selection,
         )
     }
 }

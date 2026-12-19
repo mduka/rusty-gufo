@@ -31,7 +31,9 @@ bool HcMixQ8FusedRows(const void* down, const void* up, float* res,
                       std::uint32_t streams, std::uint32_t rank, float eps,
                       float scale, const void* next, std::size_t next_bytes,
                       std::uint32_t* state, std::size_t state_words,
-                      std::uint32_t n_tokens, hipStream_t stream) {
+                      std::uint32_t n_tokens, const float* steer_v,
+                      float steer_coefficient, bool steer_ablate,
+                      hipStream_t stream) {
   if (state_words * sizeof(std::uint32_t) <
       Ops().hc_mix_q8_fused_state_bytes()) {
     return false;
@@ -44,6 +46,7 @@ bool HcMixQ8FusedRows(const void* down, const void* up, float* res,
       hidden,   streams,      rank,     eps,
       scale};
   SetMixNext(&mix, next, next_bytes);
+  mix.steer = {steer_v, steer_coefficient, steer_ablate};
   return Ops().hc_mix_q8_fused(state, mix, n_tokens, stream);
 }
 
@@ -56,7 +59,8 @@ bool HcMixQ8FusedMoeRows(
     const void* next, std::size_t next_bytes, const float* moe_out,
     const float* moe_weights, const float* moe_shared, const float* moe_gate,
     std::uint32_t moe_gate_stride, std::uint32_t moe_k, std::uint32_t* state,
-    std::size_t state_words, std::uint32_t n_tokens, hipStream_t stream) {
+    std::size_t state_words, std::uint32_t n_tokens, const float* steer_v,
+    float steer_coefficient, bool steer_ablate, hipStream_t stream) {
   if (state_words * sizeof(std::uint32_t) <
       Ops().hc_mix_q8_fused_state_bytes()) {
     return false;
@@ -69,6 +73,7 @@ bool HcMixQ8FusedMoeRows(
       hidden,   streams,      rank,     eps,
       scale};
   SetMixNext(&mix, next, next_bytes);
+  mix.steer = {steer_v, steer_coefficient, steer_ablate};
   mix.moe_out = moe_out;
   mix.moe_block_out = block_out;
   mix.moe_weights = moe_weights;

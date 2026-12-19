@@ -29,6 +29,7 @@ use crate::component_text_cache::{ComponentCacheMetrics, ComponentTextCache, Slo
 use crate::continuation_types::{ContinuationLookup, SnapshotEventReason, SnapshotPurpose};
 use crate::logging;
 use crate::publication_wait::PendingPublication;
+use crate::text_lora::RequestLora;
 
 mod acquire;
 mod batch;
@@ -191,6 +192,10 @@ pub struct AcquireOptions<C> {
     /// set it only when the caller already waited for that write as long as
     /// it is worth, else 0 (Gufo #1480).
     pub waited_checkpoint: u64,
+    /// The request's adapter selection (Gufo #1536): the cache keys, keeps
+    /// and restores its prompt in that selection's partition, and the lease
+    /// installs it on the state. The default is stock.
+    pub lora: RequestLora,
 }
 
 impl<C> Default for AcquireOptions<C> {
@@ -207,6 +212,7 @@ impl<C> Default for AcquireOptions<C> {
             capture: true,
             state: None,
             waited_checkpoint: 0,
+            lora: RequestLora::default(),
         }
     }
 }
@@ -524,17 +530,20 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
 
     /// Reserves `tokens` of state for a request about to be admitted
     /// (`ReserveState`): with `reuse_prompt`, the idle live frontier
-    /// `prompt` continues (up to its stable boundary `cache_prefix_tokens`)
-    /// is credited and pinned, so only the growth is reserved (Gufo #1716);
+    /// `prompt` continues in `lora`'s selection (up to its stable boundary
+    /// `cache_prefix_tokens`) is credited and pinned, so only the growth is
+    /// reserved (Gufo #1716, #1536);
     /// idle sessions' state is reclaimed when short. A read-only request
     /// (`capture` false) first tries to fit beside that frontier (Gufo
     /// #1773). `None` when they do not fit now. Call where no model work is
     /// in flight.
+    #[allow(clippy::too_many_arguments)]
     pub fn reserve_state(
         &self,
         tokens: usize,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         reuse_prompt: bool,
         cache_prefix_tokens: usize,
         capture: bool,
@@ -544,6 +553,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             bytes,
             prompt,
             context,
+            lora,
             ComponentTextCache::<R>::STATE_WRITE_WAIT,
             reuse_prompt,
             cache_prefix_tokens,
@@ -558,9 +568,14 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
     }
 
     /// Raises a running request's claim to `tokens`, reclaiming idle
-    /// sessions' state when short (`ExtendState`). False when it does not
-    /// fit now.
-    pub fn extend_state(&self, request: &PoolRequest<R>, tokens: usize) -> bool {
+    /// sessions' state when short (`ExtendState`); `lora` is the request's
+    /// selection, whose frontier it keeps. False when it does not fit now.
+    pub fn extend_state(
+        &self,
+        request: &PoolRequest<R>,
+        lora: &RequestLora,
+        tokens: usize,
+    ) -> bool {
         let Some(account) = request.state_account() else {
             return true;
         };
@@ -580,6 +595,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             needed,
             request.prompt(),
             request.prompt_context(),
+            lora,
             Duration::ZERO,
             true,
             usize::MAX,

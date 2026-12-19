@@ -23,6 +23,7 @@
 //!   the tokens and draws are the C++'s.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -171,8 +172,18 @@ pub fn native_context(gguf: &Gguf<'_>) -> u32 {
 fn engine_error(e: engine::Error) -> Error {
     match e {
         engine::Error::Cancelled => Error::runtime("generation cancelled"),
+        engine::Error::Nonfinite => Error::runtime(e.to_string()),
+        engine::Error::Invalid(why) => Error::invalid(why),
         engine::Error::Failed(why) => Error::runtime(why),
     }
+}
+
+/// The outcome slots of a step's lanes (`failures`), one per session.
+type LaneFailures = [Option<engine::Error>; MAX_DECODE_BATCH];
+
+/// Whether lane `k` of a step failed.
+fn lane_failed(failures: Option<&[Option<engine::Error>]>, k: usize) -> bool {
+    failures.is_some_and(|f| f[k].is_some())
 }
 
 fn engine_token(token: Token) -> Result<i32> {
@@ -291,8 +302,8 @@ enum CalKind {
     CopiedSampled,
 }
 
-/// The draft width policy, shared by the requests (what `dsp_mutex_`
-/// guards).
+/// The draft width policy of the stock requests or of one adapter
+/// selection's (`Feedback`, what `dsp_mutex_` guards).
 struct Policy {
     cal: DraftCalibration,
     cal_coupled: DraftCalibration,
@@ -348,6 +359,51 @@ impl Policy {
             CalKind::Copied => &mut self.cal_copy,
             CalKind::CopiedSampled => &mut self.cal_copy_sampled,
         }
+    }
+}
+
+/// Selections whose policies are kept (`SelectionFeedback`).
+const SELECTION_POLICIES: usize = 4;
+
+/// The policies of the most recently used adapter selections, by
+/// selection identity, most recent first (`SelectionFeedback`).
+struct SelectionPolicies {
+    has_drafter: bool,
+    recent: VecDeque<(Vec<u8>, Arc<Mutex<Policy>>)>,
+}
+
+impl SelectionPolicies {
+    /// The selection's policy, made fresh for a new one (`For`).
+    fn of(&mut self, selection: &[u8]) -> Arc<Mutex<Policy>> {
+        if let Some(i) = self.recent.iter().position(|(s, _)| s.as_slice() == selection) {
+            if let Some(entry) = self.recent.remove(i) {
+                self.recent.push_front(entry);
+            }
+        } else {
+            let fresh = Arc::new(Mutex::new(Policy::new(self.has_drafter)));
+            self.recent.push_front((selection.to_vec(), fresh));
+            self.recent.truncate(SELECTION_POLICIES);
+        }
+        Arc::clone(&self.recent[0].1)
+    }
+}
+
+/// The policy a cycle teaches (`FeedbackOf`): the stock requests', or its
+/// selection's, which the cycle holds until it ends, so an overlapping
+/// cycle of another selection cannot write into it.
+enum Feedback<'a> {
+    Stock(&'a Mutex<Policy>),
+    Adapted(Arc<Mutex<Policy>>),
+}
+
+impl Feedback<'_> {
+    /// The policy, locked inside the engine's lock (`Engine::propose` asks
+    /// it), never the other way round.
+    fn lock(&self) -> MutexGuard<'_, Policy> {
+        slot(match self {
+            Self::Stock(policy) => policy,
+            Self::Adapted(policy) => policy,
+        })
     }
 }
 
@@ -604,7 +660,10 @@ pub struct Inkling2Runner {
     has_drafter: bool,
     /// Context rows the drafter reads (copies from beyond them: `CopyFar`).
     draft_window: usize,
+    /// The stock requests' width policy and the adapter selections'
+    /// (`stock_feedback_`, `active_feedback_`).
     policy: Mutex<Policy>,
+    selection_policies: Mutex<SelectionPolicies>,
     /// Threads beside the caller for the requests' host selections (up to
     /// eight rows a step): `min(7, cores - 1)`.
     selection_threads: usize,
@@ -702,6 +761,10 @@ impl Inkling2Runner {
             has_drafter,
             draft_window: if has_drafter { drafter::WINDOW } else { 0 },
             policy: Mutex::new(Policy::new(has_drafter)),
+            selection_policies: Mutex::new(SelectionPolicies {
+                has_drafter,
+                recent: VecDeque::new(),
+            }),
             selection_threads: std::thread::available_parallelism()
                 .map_or(1, usize::from)
                 .saturating_sub(1)
@@ -737,10 +800,12 @@ impl Inkling2Runner {
         continuation::lock(&self.engine)
     }
 
-    /// The width policy (`dsp_mutex_`). Taken inside the engine's lock
-    /// (`Engine::propose` asks it), never the other way round.
-    fn policy(&self) -> MutexGuard<'_, Policy> {
-        slot(&self.policy)
+    /// The width policy of the session's selection (`FeedbackOf`).
+    fn feedback_of(&self, session: &Session) -> Feedback<'_> {
+        if !session.adapted() {
+            return Feedback::Stock(&self.policy);
+        }
+        Feedback::Adapted(slot(&self.selection_policies).of(session.selection_identity()))
     }
 
     /// Runs `f(0 .. n)`, of which `sampled` make a host sampler pass over
@@ -1641,6 +1706,7 @@ impl Inkling2Runner {
         sampler: &mut SamplerState,
     ) -> Result<TextDecodeStep> {
         let mut step = TextDecodeStep::default();
+        let feedback = self.feedback_of(&state.session);
         let mut working = sampler.clone();
         let anchor = self.take_anchor(&mut self.lock(), state, &mut working)?;
         if anchor.stop {
@@ -1714,7 +1780,7 @@ impl Inkling2Runner {
                 &mut copy_start,
             );
             if c > 0 {
-                let policy = self.policy();
+                let policy = feedback.lock();
                 copy_width = choose_draft_width(
                     &conf[..c],
                     &policy.cal_copy_sampled,
@@ -1740,7 +1806,7 @@ impl Inkling2Runner {
                 if n > 0 {
                     // stop once the width policy would not verify another
                     let mut more = |i: usize, p: &[f32]| {
-                        let policy = self.policy();
+                        let policy = feedback.lock();
                         choose_draft_width(&p[..i], policy.cal(cal), &policy.costs, None) == i
                     };
                     n = engine
@@ -1759,7 +1825,7 @@ impl Inkling2Runner {
         }
         let t1 = Instant::now();
         let mut width = {
-            let mut policy = self.policy();
+            let mut policy = feedback.lock();
             if n > 0 && !copied {
                 policy.costs.observe_draft(n, ms(t1 - t0));
             }
@@ -1827,6 +1893,7 @@ impl Inkling2Runner {
                     &[host],
                     &mut amax[..1],
                     use_gpu_linear.then_some((&ls[..1], &mut gpu_samp[..1])),
+                    None,
                 )
             }
         } else {
@@ -1868,7 +1935,7 @@ impl Inkling2Runner {
         let kept = keep - 1; // proposals kept
         let drafted = if copied { 0 } else { width - copy_width };
         {
-            let mut policy = self.policy();
+            let mut policy = feedback.lock();
             if r <= policy.costs.max_rows() {
                 policy.costs.observe_verify(r, ms(t2 - t1));
             }
@@ -1932,6 +1999,8 @@ impl Inkling2Runner {
         neural: bool,
         draft_ms: f64,
         t1: Instant,
+        feedback: &Feedback<'_>,
+        mut failures: Option<&mut LaneFailures>,
     ) {
         let nl = lanes.len();
         if nl == 0 {
@@ -1966,8 +2035,10 @@ impl Inkling2Runner {
                 &host,
                 &mut argmax,
                 any_linear.then_some((&samples[..], &mut drawn[..])),
+                failures.as_deref_mut().map(|f| &mut f[..nl]),
             )
         };
+        let failures = failures.as_deref().map(|f| &f[..]);
         if let Err(e) = decoded {
             let e = engine_error(e);
             for l in lanes {
@@ -1992,6 +2063,10 @@ impl Inkling2Runner {
                 let l = &lanes[k];
                 let mut slot = slot(&slots[l.i]);
                 let LaneSlot { turn, working, step } = &mut *slot;
+                if lane_failed(failures, k) {
+                    **step = Err(engine_error(engine::Error::Nonfinite));
+                    return;
+                }
                 let selected = rows.clone().and_then(|rows| {
                     let row = RowResult {
                         argmax: argmax[k],
@@ -2015,7 +2090,7 @@ impl Inkling2Runner {
         }
         drop(engine);
         let ms = ms(t1.elapsed());
-        let mut policy = self.policy();
+        let mut policy = feedback.lock();
         if nl >= 2 {
             policy.costs_batch.observe_verify(nl, ms);
         }
@@ -2043,6 +2118,8 @@ impl Inkling2Runner {
         b: usize,
         t0: Instant,
         t1: Instant,
+        feedback: &Feedback<'_>,
+        mut failures: Option<&mut LaneFailures>,
     ) {
         let nl = lanes.len();
         let max_context = self.max_context as usize;
@@ -2088,7 +2165,9 @@ impl Inkling2Runner {
             any_host,
             any_greedy.then_some(&mut amax[..total]),
             any_gpu_lin.then_some((&ls[..total], &mut gpu_samp[..total])),
+            failures.as_deref_mut().map(|f| &mut f[..nl]),
         );
+        let failures = failures.as_deref().map(|f| &f[..]);
         if let Err(e) = verified {
             let e = engine_error(e);
             for l in lanes.iter() {
@@ -2111,6 +2190,10 @@ impl Inkling2Runner {
                 let l = &lanes[k];
                 let mut slot = slot(&slots[l.i]);
                 let LaneSlot { turn, working, step } = &mut *slot;
+                if lane_failed(failures, k) {
+                    **step = Err(engine_error(engine::Error::Nonfinite));
+                    return;
+                }
                 let resolved = out.clone().and_then(|out| {
                     let Ok(step) = &mut **step else {
                         return Ok(0);
@@ -2195,7 +2278,7 @@ impl Inkling2Runner {
                         spec.lookup.observe(l.copy_start, l.width, keep - 1);
                         spec.copy_backoff.observe(l.width, keep - 1);
                     }
-                    let mut policy = self.policy();
+                    let mut policy = feedback.lock();
                     let cal = policy.cal_mut(l.cal());
                     for (j, &p) in l.conf.iter().enumerate().take(l.width.min(keep)) {
                         cal.observe(p, j + 1 < keep);
@@ -2204,7 +2287,7 @@ impl Inkling2Runner {
             }
         }
         let ms = ms(t1.elapsed());
-        let mut policy = self.policy();
+        let mut policy = feedback.lock();
         policy.costs_batch.observe_verify(total, ms);
         let plain = policy.plain_batch_ms[nl];
         let per_request =
@@ -2407,7 +2490,13 @@ impl Inkling2Runner {
     fn advance(&self, state: &mut Inkling2State, token: Token) -> Result<()> {
         check_running(state)?;
         let id = engine_token(token)?;
-        self.lock().decode(&mut state.session, id).map_err(engine_error)?;
+        let decoded = self.lock().decode(&mut state.session, id);
+        if let Err(e) = decoded {
+            if e == engine::Error::Nonfinite {
+                gufo_ext_llm::EngineState::invalidate(state);
+            }
+            return Err(engine_error(e));
+        }
         self.commit_token(&mut state.turn, token);
         Ok(())
     }
@@ -2465,7 +2554,12 @@ impl Inkling2Runner {
         decodes: &mut [TextRunnerDecode<'_, Inkling2State, SamplerState>],
     ) -> Result<Vec<Result<TextDecodeStep>>> {
         let n = decodes.len();
-        if !(2..=MAX_DECODE_BATCH).contains(&n) || !self.batch_capable {
+        // The scheduler forms batches of one selection; a direct call of
+        // mixed ones is split before an anchor consumes framing state or
+        // teaches either policy.
+        let mut decoding = decodes.iter().filter(|d| d.max_tokens > 0).map(|d| &d.state.session);
+        let mixed = decoding.next().is_some_and(|first| decoding.any(|s| !s.same_selection(first)));
+        if !(2..=MAX_DECODE_BATCH).contains(&n) || !self.batch_capable || mixed {
             return Ok(decodes
                 .iter_mut()
                 .map(|d| self.decode_step(d.state, d.max_tokens, d.sampler))
@@ -2485,17 +2579,18 @@ impl Inkling2Runner {
         {
             let mut engine = self.lock();
             for (i, d) in decodes.iter_mut().enumerate() {
+                if d.max_tokens == 0 {
+                    continue;
+                }
                 let anchor = check_running(d.state)
                     .and_then(|()| self.take_anchor(&mut engine, d.state, &mut working[i]))
                     .and_then(|anchor| Ok((engine_token(anchor.token)?, anchor)));
                 match (anchor, &mut steps[i]) {
                     (Ok((token, anchor)), Ok(step)) => {
-                        if anchor.stop || d.max_tokens == 0 {
-                            step.stop = anchor.stop;
+                        if anchor.stop {
+                            step.stop = true;
                             step.terminal_logprobs = anchor.logprobs;
-                            if anchor.stop {
-                                d.state.turn.stopped = Some(anchor.token);
-                            }
+                            d.state.turn.stopped = Some(anchor.token);
                             continue;
                         }
                         step.selections.push(anchor);
@@ -2507,13 +2602,21 @@ impl Inkling2Runner {
             }
         }
         let b = lanes.len();
+        // The lanes' selection's policy; an adapted step reports each lane's
+        // nonfinite logits.
+        let adapted = lanes.first().is_some_and(|l| decodes[l.i].state.session.adapted());
+        let feedback = match lanes.first() {
+            Some(l) if adapted => self.feedback_of(&decodes[l.i].state.session),
+            _ => Feedback::Stock(&self.policy),
+        };
+        let mut failures: LaneFailures = Default::default();
         // Drafting: each lane proposes after its anchor, stopping once a
         // further row would cost more of the step than the tokens it is
         // expected to add.
         let (mut drafted, mut neural, mut draft_ms) = (false, false, 0.0);
         if b >= 2 && self.draft_window > 0 {
             let (draft, max_rows) = {
-                let mut policy = self.policy();
+                let mut policy = feedback.lock();
                 (policy.batch_backoff[b].draft(), policy.costs_batch.max_rows())
             };
             let mut engine = self.lock();
@@ -2589,8 +2692,9 @@ impl Inkling2Runner {
                     .map(|&k| {
                         let cal =
                             if lanes[k].mode.coupled { CalKind::Coupled } else { CalKind::Drafted };
+                        let feedback = &feedback;
                         move |i: usize, p: &[f32]| {
-                            let policy = self.policy();
+                            let policy = feedback.lock();
                             let costs = &policy.costs_batch;
                             let sv: f64 =
                                 p[..i].iter().map(|&p| policy.cal(cal).estimate(p)).product();
@@ -2643,7 +2747,7 @@ impl Inkling2Runner {
         }
         if drafted && !lanes.is_empty() {
             let w = {
-                let policy = self.policy();
+                let policy = feedback.lock();
                 let p: Vec<&[f32]> = lanes.iter().map(|l| &l.conf[..l.n]).collect();
                 let c: Vec<&DraftCalibration> = lanes.iter().map(|l| policy.cal(l.cal())).collect();
                 let mut w = [0usize; MAX_DECODE_BATCH];
@@ -2656,13 +2760,44 @@ impl Inkling2Runner {
         }
         let extra: usize = lanes.iter().map(|l| l.width).sum();
         let t1 = Instant::now();
+        let slots = adapted.then_some(&mut failures);
         if extra == 0 {
-            self.plain_batch(decodes, &mut working, &mut steps, &lanes, b, neural, draft_ms, t1);
+            self.plain_batch(
+                decodes,
+                &mut working,
+                &mut steps,
+                &lanes,
+                b,
+                neural,
+                draft_ms,
+                t1,
+                &feedback,
+                slots,
+            );
         } else {
-            self.verify_lanes(decodes, &mut working, &mut steps, &mut lanes, b, t0, t1);
+            self.verify_lanes(
+                decodes,
+                &mut working,
+                &mut steps,
+                &mut lanes,
+                b,
+                t0,
+                t1,
+                &feedback,
+                slots,
+            );
         }
-        for (d, working) in decodes.iter_mut().zip(&working) {
-            d.sampler.copy_draw_state_from(working);
+        // A lane whose adapted logits were not finite starts again; an
+        // adapted lane that failed keeps its draws.
+        for (l, failure) in lanes.iter().zip(&failures) {
+            if failure.is_some() {
+                gufo_ext_llm::EngineState::invalidate(&mut *decodes[l.i].state);
+            }
+        }
+        for ((d, working), step) in decodes.iter_mut().zip(&working).zip(&steps) {
+            if !adapted || step.is_ok() {
+                d.sampler.copy_draw_state_from(working);
+            }
         }
         Ok(steps)
     }
@@ -2673,17 +2808,23 @@ impl Inkling2Runner {
         &self,
         advances: &mut [TextRunnerAdvance<'_, Inkling2State>],
     ) -> Result<Vec<Result<()>>> {
-        if !(2..=MAX_DECODE_BATCH).contains(&advances.len()) {
+        let first = advances.first().map(|a| &a.state.session);
+        let mixed =
+            first.is_some_and(|f| advances.iter().any(|a| !a.state.session.same_selection(f)));
+        if !(2..=MAX_DECODE_BATCH).contains(&advances.len()) || mixed {
             return Ok(advances.iter_mut().map(|a| self.advance(a.state, a.token)).collect());
         }
         let ids = advances.iter().map(|a| engine_token(a.token)).collect::<Result<Vec<_>>>()?;
         for a in advances.iter() {
             check_running(a.state)?;
         }
+        let adapted = advances[0].state.session.adapted();
+        let mut failures: LaneFailures = Default::default();
         let decoded = {
             let mut sessions: Vec<&mut Session> =
                 advances.iter_mut().map(|a| &mut a.state.session).collect();
-            self.lock().decode_batch(&mut sessions, &ids)
+            let slots = adapted.then(|| &mut failures[..sessions.len()]);
+            self.lock().decode_batch(&mut sessions, &ids, slots)
         };
         // A failed step leaves the sessions unchanged or half-advanced:
         // every lane reports it.
@@ -2691,10 +2832,21 @@ impl Inkling2Runner {
             let e = engine_error(e);
             return Ok(advances.iter().map(|_| Err(e.clone())).collect());
         }
-        for a in advances.iter_mut() {
-            self.commit_token(&mut a.state.turn, a.token);
-        }
-        Ok(advances.iter().map(|_| Ok(())).collect())
+        // Every lane advanced in the engine or failed in its own slot.
+        Ok(advances
+            .iter_mut()
+            .zip(failures)
+            .map(|(a, failure)| match failure {
+                Some(e) => {
+                    gufo_ext_llm::EngineState::invalidate(&mut *a.state);
+                    Err(engine_error(e))
+                }
+                None => {
+                    self.commit_token(&mut a.state.turn, a.token);
+                    Ok(())
+                }
+            })
+            .collect())
     }
 }
 

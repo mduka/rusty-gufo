@@ -101,6 +101,48 @@ cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu,models \
   --test component_adapter --test conformance -- --test-threads 1
 ```
 
+Text adapters (`text_lora.rs`, the essentials of Gufo's
+`tests/families/qwen/qwen4exp/text_lora_test.cpp`, Gufo #1538, #1978,
+#2039, #2040): two generated adapters over every declared site change the
+prefill and decode logits repeatably, and a changed selection invalidates
+the populated session while an equivalent one keeps its plan; batched
+evaluation gives each lane's own bits, and adapted MTP and DFlash2 lanes
+decode in batches the greedy tokens they decode alone; a stock lane beside
+adapted ones is refused; a snapshot restores only under an equivalent
+selection; an ablation vector, alone or with the adapters, changes the
+logits repeatably and again with another coefficient, and passes the same
+batch and draft checks; zero-B updates at every input site leave stock's
+logits at 40 and 1,025 prompt rows and the next step's (`CheckZeroB`); the
+vector's fused combines give the same logits alone (captured decode steps)
+and beside those updates (`CheckSteeredInputs`, Gufo #2070), and that route
+and the eager one of two terms at the MoE writes each give the C++
+engine's logits of the same route; every dense site's pairs meet the FP64
+oracle in both regimes and input types (`CheckSiteOracle`); stock is stock
+again after them; and the host's runner resets a populated slot whose
+selection changes (`check_text_lora`):
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --test text_lora \
+  -- --test-threads 1
+```
+
+Gufo does not claim that the eager steering route has the fused route's
+bits: it materializes and steers every write and leaves the deferred MoE
+epilogues and residual updates off. The steering routes' logits therefore
+come from the C++ engine, in `cpp-steering` of `GUFO_FLASH_NEXT_FIXTURES`
+(default `target/flash-next`): write the control vectors, then run
+`tests/reference/cpp_steering_dump.cpp`, built like the other C++ dumps
+(`tests/reference/build.sh`), with `$M` the first trunk shard and `$MTP`
+the MTP sidecar:
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --test text_lora \
+  -- --ignored record_steering_vectors
+cd target/flash-next
+../../src/models/qwen38_flash_next/tests/reference/build.sh $UPSTREAM cpp_steering_dump
+./cpp_steering_dump $M $MTP cpp-steering cpp-steering
+```
+
 The shared kernel crate's GPU tests (`gufo-qwen4exp-kernels`) port the C++
 operator checks of the routes this engine shares with Gufo, among them attention chains that cross the token
 budget (`attention.rs`, `CheckBudgetRows`), the one-launch decode mixer
@@ -127,7 +169,13 @@ the end, with and without rollback rows and alpha/beta projected or given
 (`CheckChainedPasses`), the router (`CheckRouterFused`), the sparse
 indexer, the sketched draft head's exact candidate rows, argmax and counters
 (`CheckQ4KSketch`) (`fused_decode.rs`), the fused mixer with the MoE
-epilogue as its first phase (`hc_mix.rs`), and the DFlash2 drafters' kernels
+epilogue as its first phase, and steered (`hc_mix.rs`), every combine with
+its write's steering term against the standalone steer followed by the
+unsteered combine, the deferring combine's stored-back row included
+(`steered_combine.rs`, Gufo #2070; its ignored `fused_and_eager_layer_routes`
+runs one layer on each steering route's kernels, asserts the FFN norm and
+the residual after the MoE combine agree and reports the next mixer's norm,
+where Gufo's routes differ), and the DFlash2 drafters' kernels
 at both drafters' widths: context GEMV rows against their pass split
 (passes of up to eight rows, and row-invariant ones up to 64), top-k
 against a host sort and the target features, stream mean and mixed read

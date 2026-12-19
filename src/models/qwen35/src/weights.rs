@@ -17,6 +17,7 @@ use gufo_hip::{
 };
 
 use crate::config::ModelConfig;
+use crate::lora::LoraBase;
 
 /// Formats the embedding lookup decodes (`SupportsTensorType` kEmbedding).
 pub(crate) const EMBEDDING: &[GgmlType] = &[
@@ -138,6 +139,8 @@ pub struct Weights {
     /// The LM head; the embedding table when the file ties them.
     pub output: QuantTensor,
     pub layers: Vec<LayerWeights>,
+    /// What an adapter registration reads of the file.
+    pub lora: LoraBase,
 }
 
 /// A tensor queued with the loader.
@@ -253,6 +256,7 @@ impl Weights {
         }
         let config = ModelConfig::from_gguf(&gguf)?;
         let tokenizer = QwenTokenizer::from_gguf(&gguf)?;
+        let lora = LoraBase::read(&gguf, &config);
         let mut b = Binder {
             gguf: &gguf,
             file: &file,
@@ -385,6 +389,7 @@ impl Weights {
             output_norm: output_norm.float(&loaded),
             output,
             layers,
+            lora,
         })
     }
 }

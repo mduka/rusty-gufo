@@ -178,7 +178,10 @@ bool MixOut(const float* const* states, std::uint32_t n, const float* query,
 /// fast::Mix (one query) with the previous operation's post-convolution and
 /// residual (ConvResid) first: the states are st0..st5 (the given prefix),
 /// then `blk` when given, then `cur`. With `capture` (verification),
-/// `slot_rows` holds each row's index among its session's rows.
+/// `slot_rows` holds each row's index among its session's rows. With
+/// `steer_v` the operation's input is steered (ConvResidArgs::steer_v): by
+/// the pre-pass scales `steer_scale` (ConvResidSteerScales; a verification
+/// needs them), else by each row's own.
 bool MixConvResid(const float* st0, const float* st1, const float* st2,
                   const float* st3, const float* st4, const float* st5,
                   const float* query, float* out, std::uint32_t ostride,
@@ -186,13 +189,23 @@ bool MixConvResid(const float* st0, const float* st1, const float* st2,
                   const float* w, std::uint32_t conv_off, float scale,
                   float* cur, float* blk, float* capture,
                   const fast::SlotEntry* slots, const std::int32_t* slot_rows,
-                  std::uint32_t ntok, float eps, hipStream_t stream);
-/// fast::ConvResid (`capture` and `slot_rows` as for MixConvResid).
+                  std::uint32_t ntok, float eps, const float* steer_v,
+                  const float* steer_scale, float steer_coefficient,
+                  bool steer_ablate, hipStream_t stream);
+/// fast::ConvResid (`capture`, `slot_rows` and the steering as for
+/// MixConvResid).
 bool ConvResid(const float* x, std::uint32_t parts, const float* w,
                std::uint32_t conv_off, float scale, float* cur, float* blk,
                float* capture, const fast::SlotEntry* slots,
                const std::int32_t* slot_rows, std::uint32_t rows,
-               hipStream_t stream);
+               const float* steer_v, const float* steer_scale,
+               float steer_coefficient, bool steer_ablate, hipStream_t stream);
+/// fast::ConvResidSteerScales: the steering scales of `rows` rows of x
+/// (summed over `parts`, 1 or 8, rows per row) into `scales`.
+bool ConvResidSteerScales(const float* x, std::uint32_t parts,
+                          const float* steer_v, float steer_coefficient,
+                          bool steer_ablate, float* scales, std::uint32_t rows,
+                          hipStream_t stream);
 /// fast::CommitVerifyConv over the 48 histories of one session's table.
 bool CommitVerifyConv(const fast::SlotEntry* table, const float* capture,
                       std::uint32_t keep, std::uint32_t row0,
@@ -338,12 +351,14 @@ bool MoeDownPrefill(const void* w, int type, const float* escale,
                     const std::int32_t* route, const float* posw,
                     std::uint32_t p, std::uint32_t tile, hipStream_t stream);
 /// fast::MoeTail and fast::MoeTailStateCapture over the F16 slot rows
-/// MoeDownPrefill wrote, weighted by `sw` [t][8].
+/// MoeDownPrefill wrote, weighted by `sw` [t][8]; with `sv`, token t's slot
+/// sum steered by direction sv and scale ss[t].
 void MoeTail(const void* pairs, float* state, const float* w, float* cur, int t,
-             int c, float scale, const float* sw, hipStream_t stream);
+             int c, float scale, const float* sw, const float* sv,
+             const float* ss, hipStream_t stream);
 void MoeTailStateCapture(const void* pairs, const float* old_state,
                          float* dst_state, int t, int c, const float* sw,
-                         hipStream_t stream);
+                         const float* sv, const float* ss, hipStream_t stream);
 
 /// fast::AttnPrefill with the K/V short convolutions in the cache write: the
 /// histories are conv[0 .. 3072) (K) and conv[3072 .. 6144) (V). Queries from

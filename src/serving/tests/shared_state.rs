@@ -1,6 +1,7 @@
 //! Shared session state in the component cache (Gufo #715, the
-//! `SharedStateReclaimWaitsForDiskWrites` and
-//! `SharedStateReserveCreditsContinuedFrontier` cases of
+//! `SharedStateReclaimWaitsForDiskWrites`,
+//! `SharedStateReserveCreditsContinuedFrontier` and
+//! `SharedStateReserveCreditsAdaptedFrontier` cases of
 //! `tests/cli/component_text_cache_test.cpp`), in a process of its own: the
 //! state ledger's promise cap is the process's, and every cache created
 //! while it is set leases each slot once at load. The tests run one at a
@@ -18,8 +19,9 @@ use gufo_mem::{PAGE_BYTES, RegionShape, StateAccount, StateLedger, StateReservat
 use gufo_serve::component_text_cache::{ComponentTextCache, StateClaim};
 use gufo_serve::continuation_types::SnapshotPurpose;
 use gufo_serve::pool::TextRunnerDiskCacheOptions;
+use gufo_serve::text_lora::{RequestLora, ResolvedLora};
 
-use component_fixture::{FakeResources, FakeRunner, Hooks, lock};
+use component_fixture::{FakeContext, FakeResources, FakeRunner, Hooks, lock};
 
 /// 1,024 tokens per page, 8 pages at full context.
 const SHAPE: RegionShape =
@@ -193,6 +195,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                 }),
                 0,
                 true,
+                &RequestLora::default(),
             )
             .expect("acquire")
             .expect("not cancelled");
@@ -217,7 +220,9 @@ fn shared_state_reclaim_waits_for_disk_writes() {
         assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         // The disk write reads the slot's rows in place and is held there.
         assert!(gate.wait_entered(Duration::from_secs(5)));
-        let pending = cache.pending_publication(&prompt, None, 0).expect("a pending publication");
+        let pending = cache
+            .pending_publication(&prompt, None, &RequestLora::default(), 0)
+            .expect("a pending publication");
         assert!(pending.checkpoint_id != 0);
         lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         drop(lease);
@@ -233,10 +238,11 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             4 * PAGE,
             &other,
             None,
+            &RequestLora::default(),
             ComponentTextCache::<FakeRunner>::STATE_WRITE_WAIT,
             true,
             usize::MAX,
-            false
+            false,
         ));
         {
             let trims = lock(&trims);
@@ -245,7 +251,11 @@ fn shared_state_reclaim_waits_for_disk_writes() {
         }
         assert_eq!(account.mapped_bytes(), 5 * PAGE);
         assert_eq!(ledger.chargeable_bytes(), 2 * PAGE);
-        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_some());
+        assert!(
+            cache
+                .pending_publication(&prompt, None, &RequestLora::default(), pending.checkpoint_id)
+                .is_some()
+        );
         // A lossless reclaim (a read-only request fitting beside a frontier,
         // Gufo #1773) skips that frontier even with no wait at all, instead
         // of dropping it with its write.
@@ -253,13 +263,18 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             7 * PAGE,
             &other,
             None,
+            &RequestLora::default(),
             Duration::ZERO,
             true,
             usize::MAX,
-            true
+            true,
         ));
         assert_eq!(account.mapped_bytes(), 5 * PAGE);
-        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_some());
+        assert!(
+            cache
+                .pending_publication(&prompt, None, &RequestLora::default(), pending.checkpoint_id)
+                .is_some()
+        );
 
         // Once the write has published, the frontier goes too when the
         // whole budget is asked for.
@@ -271,6 +286,7 @@ fn shared_state_reclaim_waits_for_disk_writes() {
                 7 * PAGE,
                 &other,
                 None,
+                &RequestLora::default(),
                 ComponentTextCache::<FakeRunner>::STATE_WRITE_WAIT,
                 true,
                 usize::MAX,
@@ -281,7 +297,11 @@ fn shared_state_reclaim_waits_for_disk_writes() {
             }
         }
         assert!(reclaimed);
-        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_none());
+        assert!(
+            cache
+                .pending_publication(&prompt, None, &RequestLora::default(), pending.checkpoint_id)
+                .is_none()
+        );
         assert!(account.charged_bytes() == 0 && account.mapped_bytes() == 0);
         assert_eq!(ledger.chargeable_bytes(), 7 * PAGE);
     }
@@ -347,12 +367,22 @@ fn shared_state_reserve_credits_continued_frontier() {
                         }),
                         0,
                         true,
+                        &RequestLora::default(),
                     )
                     .expect("acquire")
                     .expect("not cancelled")
             };
         let reserve = |bytes: usize, prompt: &[Token], reuse: bool| {
-            cache.reserve_state(bytes, prompt, None, Duration::ZERO, reuse, usize::MAX, true)
+            cache.reserve_state(
+                bytes,
+                prompt,
+                None,
+                &RequestLora::default(),
+                Duration::ZERO,
+                reuse,
+                usize::MAX,
+                true,
+            )
         };
 
         let turn1 = iota(5000, 100);
@@ -386,10 +416,11 @@ fn shared_state_reserve_credits_continued_frontier() {
                 4 * PAGE,
                 &cold,
                 None,
+                &RequestLora::default(),
                 Duration::ZERO,
                 true,
                 usize::MAX,
-                false
+                false,
             ));
             // Dropping the ticket, as a cancellation before the acquire
             // does, unpins the slot and returns the 2 pages.
@@ -444,7 +475,16 @@ fn shared_state_reserve_credits_continued_frontier() {
         let cache = ComponentTextCache::new(runner.clone(), 2, 0, None, false, 0, false)
             .expect("component cache");
         let reserve = |bytes: usize, prompt: &[Token], capture: bool| {
-            cache.reserve_state(bytes, prompt, None, Duration::ZERO, true, usize::MAX, capture)
+            cache.reserve_state(
+                bytes,
+                prompt,
+                None,
+                &RequestLora::default(),
+                Duration::ZERO,
+                true,
+                usize::MAX,
+                capture,
+            )
         };
         let acquire = |prompt: &[Token],
                        claim: &mut gufo_serve::component_text_cache::ReservedState,
@@ -466,6 +506,7 @@ fn shared_state_reserve_credits_continued_frontier() {
                     }),
                     0,
                     capture,
+                    &RequestLora::default(),
                 )
                 .expect("acquire")
                 .expect("not cancelled")
@@ -510,6 +551,124 @@ fn shared_state_reserve_credits_continued_frontier() {
         let mut claim = reserve(3 * PAGE, &next, true).expect("fits");
         let lease = acquire(&next, &mut claim, true);
         assert_eq!(lease.cached_tokens(), conversation.len());
+    }
+    assert_eq!(ledger.charged_bytes(), 0);
+    ledger.set_promise_cap(0);
+}
+
+/// An adapted conversation continuing its idle live frontier over half of
+/// the shared state cap gets the same credit and pin as a stock one (Gufo
+/// #1673), from its own selection's tree. Stock, also with inputs that carry
+/// the selection's input bytes, and another selection with the same tokens
+/// get neither: they reserve the whole state and reclaim the frontier, as
+/// another conversation would (Gufo #1536,
+/// `SharedStateReserveCreditsAdaptedFrontier`).
+#[test]
+fn shared_state_reserve_credits_adapted_frontier() {
+    let _serial = serial();
+    const PAGE: usize = PAGE_BYTES;
+    let shape = RegionShape { row_bytes: PAGE / 1000, rows: 8000, segments: 1, segment_stride: 0 };
+    let selection = |identity: u8| {
+        let snapshot = ResolvedLora {
+            scales: Vec::new(),
+            terms: Some(Arc::new(Vec::new())),
+            identity: vec![identity],
+        };
+        RequestLora::new(Some(Arc::new(snapshot)), None::<&FakeContext>)
+    };
+    let (own, stock, other) = (selection(1), RequestLora::default(), selection(2));
+    // Stock inputs that carry the selection's input bytes.
+    let carried =
+        Arc::new(FakeContext { identity: own.selection().to_vec(), ..FakeContext::default() });
+    let turn1 = iota(5000, 100);
+    let mut turn2 = turn1.clone();
+    turn2.extend(iota(1500, 10000));
+    let side = [777, 778];
+    let ledger = StateLedger::process();
+    assert!(ledger.charged_bytes() == 0 && ledger.promise_cap() == 0);
+    ledger.set_promise_cap(8 * PAGE);
+    // Stock with the selection's input bytes first: without the partition
+    // key it, not the selection, would take the credit.
+    for (next, context) in
+        [(&stock, Some(carried.clone())), (&own, None), (&stock, None), (&other, None)]
+    {
+        let hooks = SharedHooks::new(shape, 8000);
+        hooks.gate.release();
+        let runner = Arc::new(FakeRunner::with_hooks(hooks));
+        let cache = ComponentTextCache::new(runner.clone(), 2, 0, None, false, 0, false)
+            .expect("component cache");
+        let acquire =
+            |prompt: &[Token],
+             context: Option<Arc<FakeContext>>,
+             lora: &RequestLora,
+             tokens: usize,
+             claim: &mut gufo_serve::component_text_cache::ReservedState| {
+                cache
+                    .acquire_claiming(
+                        prompt,
+                        None,
+                        context,
+                        true,
+                        0,
+                        true,
+                        false,
+                        None,
+                        Some(StateClaim {
+                            tokens,
+                            reservation: &mut claim.reservation,
+                            pinned_slot: &mut claim.pinned_slot,
+                        }),
+                        0,
+                        true,
+                        lora,
+                    )
+                    .expect("acquire")
+                    .expect("not cancelled")
+            };
+        let commit = |tokens: &[Token], lora: &RequestLora, pages: usize| {
+            let mut claim = cache
+                .reserve_state(
+                    pages * PAGE,
+                    tokens,
+                    None,
+                    lora,
+                    Duration::ZERO,
+                    true,
+                    usize::MAX,
+                    true,
+                )
+                .expect("fits");
+            let mut lease = acquire(tokens, None, lora, tokens.len(), &mut claim);
+            runner
+                .adapter()
+                .append(lease.state_mut().expect("state"), tokens, tokens)
+                .expect("append");
+            let account = lease.state().expect("state").account().expect("an account");
+            assert!(account.on_map(pages * PAGE));
+            lease.commit(tokens.to_vec(), None, tokens.to_vec()).expect("commit");
+        };
+        // The other selection's tree exists, with a one-page frontier of its
+        // own beside the five-page one.
+        commit(&side, &other, 1);
+        commit(&turn1, &own, 5);
+        assert_eq!(ledger.chargeable_bytes(), 2 * PAGE);
+        let mut claim = cache
+            .reserve_state(
+                7 * PAGE,
+                &turn2,
+                context.as_deref(),
+                next,
+                Duration::ZERO,
+                true,
+                usize::MAX,
+                true,
+            )
+            .expect("turn 2 fits");
+        let credited = std::ptr::eq(next, &own);
+        assert_eq!(claim.pinned_slot.is_some(), credited);
+        assert_eq!(claim.reservation.bytes(), if credited { 2 } else { 7 } * PAGE);
+        let lease = acquire(&turn2, context, next, 7000, &mut claim);
+        assert_eq!(lease.cached_tokens(), if credited { turn1.len() } else { 0 });
     }
     assert_eq!(ledger.charged_bytes(), 0);
     ledger.set_promise_cap(0);

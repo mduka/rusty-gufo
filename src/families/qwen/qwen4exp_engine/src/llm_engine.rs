@@ -42,6 +42,7 @@ use gufo_cache::{ComponentKind, CostEstimate};
 use gufo_core::json_constraint::ToolFormat;
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::sampling::{SamplerState, TokenLogprobs, collect_logprobs};
+use gufo_core::text::lora::{TextAdapterKind, TextLoraRegistration, TextLoraSelection};
 use gufo_core::text::{
     self, BatchFallbackLog, BatchFallbacks, CancellationCheck, ChatRequest,
     ContinuationInputPrefix, Error, InitialOutputState, PromptContext, ReasoningTags, Result,
@@ -49,9 +50,10 @@ use gufo_core::text::{
 };
 use gufo_engine_runner::EngineRunner;
 use gufo_ext_llm::{
-    Concurrency, DecodeLane, Encode, Engine, EngineInfo, EngineResources, EngineState, FrontierRow,
-    ImageInput, ImagePrompt, ImageSpan, InPassCheckpoints, Inventory, NO_HEAD, PassInput,
-    PassProgress, Piece, PieceMut, PromptFormat, Round, RoundLane, Speculation, Tokenizer,
+    Concurrency, DecodeLane, Encode, Engine, EngineInfo, EngineLora, EngineResources, EngineState,
+    FrontierRow, ImageInput, ImagePrompt, ImageSpan, InPassCheckpoints, Inventory, NO_HEAD,
+    PassInput, PassProgress, Piece, PieceMut, PromptFormat, Round, RoundLane, Speculation,
+    Tokenizer,
 };
 use gufo_hip::{
     DeviceBuffer, DeviceProbe, DeviceProbeStatus, DeviceSlice, DeviceSliceMut, F16, Stream,
@@ -1326,6 +1328,8 @@ pub struct Qwen4expEngine {
     /// See [`Self::ngram_table_line`].
     ngram_table: Option<(bool, String)>,
     device_probe: DeviceProbe,
+    /// Request adapters can target the model ([`Model::supports_text_lora`]).
+    text_lora: bool,
 }
 
 impl Qwen4expEngine {
@@ -1489,6 +1493,7 @@ impl Qwen4expEngine {
             dflash2_load: model.dflash2_load_line().map(str::to_owned),
             ngram_table: None,
             steps,
+            text_lora: model.supports_text_lora(),
             batch_fallbacks: model.batch_fallback_log(),
             model: Arc::new(Mutex::new(model)),
         })
@@ -1926,6 +1931,38 @@ impl Engine for Qwen4expEngine {
 
     fn batch_fallbacks(&self) -> BatchFallbacks {
         self.batch_fallbacks.snapshot()
+    }
+
+    fn text_lora(&self) -> Option<&dyn EngineLora<Qwen4expSession>> {
+        self.text_lora.then_some(self as &dyn EngineLora<Qwen4expSession>)
+    }
+}
+
+/// LoRA adapters and control vectors on the target trunk
+/// (`TextLoraCapability` of `Qwen4expTextRunner`, Gufo #1538, #1978): the
+/// MTP block and the DFlash2 drafter keep their weights and the adapted
+/// target verifies their drafts. Registrations upload under the model's
+/// lock, so each upload's memory check sees the factors uploaded before
+/// it.
+impl EngineLora<Qwen4expSession> for Qwen4expEngine {
+    fn register(&self, path: &str) -> Result<TextLoraRegistration> {
+        self.lock().register_lora(path)
+    }
+
+    fn register_steering(&self, path: &str, kind: TextAdapterKind) -> Result<TextLoraRegistration> {
+        self.lock().register_steering(path, kind)
+    }
+
+    fn install(
+        &self,
+        state: &mut Qwen4expSession,
+        selection: Option<Arc<TextLoraSelection>>,
+    ) -> Result<bool> {
+        self.lock().install_lora(&mut state.session, selection).map_err(runtime)
+    }
+
+    fn reset_refusal(&self) -> String {
+        format!("{} cannot reset a changed adapter selection", self.name)
     }
 }
 

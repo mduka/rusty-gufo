@@ -4,13 +4,22 @@
 //! between layer
 //! groups, cancellation points, in-pass checkpoints and the logits of the
 //! rows the caller asks for. With a drafter, each ubatch also captures the
-//! features of the rows the drafter takes and injects them at its end.
+//! features of the rows the drafter takes and injects them at its end. An
+//! adapted session's passes (`Ubatch<true>`) add its selection's updates
+//! and steer its writes (a steering-only plan with one term per site in the
+//! kernels that read them, Gufo #2070), and logits that are not finite fail
+//! the pass.
 
 use gufo_hip::{
     DeviceBuffer, DeviceSlice, DeviceSliceMut, Event, F16, Fork, GgmlType, LaunchError, Stream,
 };
 use gufo_inkling2_kernels as k;
+use gufo_lora::device::{
+    DeviceLoraPlan, LowRankRegime, MoeRoute, SteeringRows, SteeringTerm, steer_pair_scales,
+    steer_row_scales,
+};
 
+use super::lora::{EMBEDDING_SITE, attention_site, expert_site, fuses_steering};
 use super::model::{Layer, Model, Tensor};
 use super::scratch::{CP_CONV_FLOATS, Prefill, indices};
 use super::{
@@ -117,16 +126,53 @@ fn capture_feature(
 }
 
 /// The checkpoint captures a visit writes: `(local_t, offset)` of each
-/// interior checkpoint's histories in the storage.
+/// interior checkpoint's histories in the storage; an adapted session's
+/// selection, the ubatch's steering scales (`p_steer_scale`) and the
+/// fused steering of the write the visit's kernels read now.
 struct Captures<'c> {
     store: Option<&'c mut DeviceBuffer<f32>>,
     cps: Vec<(usize, usize)>,
+    lora: Option<&'c DeviceLoraPlan>,
+    scales: Option<&'c mut DeviceBuffer<f32>>,
+    steer: Option<SteeringTerm<'c>>,
 }
 
-impl Captures<'_> {
+/// `rows` rows of the hidden width (`SteerRows`).
+fn steer_rows(rows: usize) -> SteeringRows {
+    SteeringRows { count: rows as u32, stride: EMBD }
+}
+
+/// A steered write's direction and its tokens' scales (`sv`, `ss`).
+type Steered<'s> = (DeviceSlice<'s, f32>, DeviceSlice<'s, f32>);
+
+impl<'c> Captures<'c> {
+    /// The steering the kernels reading the current write apply, if any
+    /// (`attn_sv`/`attn_ss`, `moe_steer.v`/`moe_ss`).
+    fn steered(&self) -> Option<Steered<'_>> {
+        Some((self.steer?.v, self.scales.as_deref()?.as_slice()))
+    }
+
+    /// The term a fused steering-only plan applies at `site` as the write's
+    /// readers read it (`PrefillSteer`); none for a stock pass or any other
+    /// plan.
+    fn fused_term(&self, site: usize) -> Option<SteeringTerm<'c>> {
+        self.lora.filter(|plan| fuses_steering(plan)).and_then(|plan| plan.sole_steer(site))
+    }
+
+    /// The ubatch's steering scales (`p_steer_scale`).
+    fn scales_mut(&mut self) -> LResult<DeviceSliceMut<'_, f32>> {
+        self.scales.as_deref_mut().map(DeviceBuffer::as_mut_slice).ok_or(
+            LaunchError::InvalidArgument {
+                param: "scales",
+                reason: "a steered pass without its scales",
+            },
+        )
+    }
+
     /// Captures the history `old` of `channels` channels at `conv_off` of
-    /// visit slot `slot` after each checkpoint's tokens of `x`
-    /// (`ConvStateCapture`).
+    /// visit slot `slot` after each checkpoint's tokens of `x`, read
+    /// steered with `steered` (`ConvStateCapture`).
+    #[allow(clippy::too_many_arguments)]
     fn capture(
         &mut self,
         s: &Stream,
@@ -135,20 +181,29 @@ impl Captures<'_> {
         slot: usize,
         conv_off: usize,
         channels: usize,
+        steered: bool,
     ) -> LResult<()> {
-        let Some(store) = self.store.as_deref_mut() else {
+        let Captures { store, cps, scales, steer, .. } = self;
+        let sv =
+            steer.filter(|_| steered).zip(scales.as_deref()).map(|(t, ss)| (t.v, ss.as_slice()));
+        let Some(store) = store.as_deref_mut() else {
             return Ok(());
         };
-        for &(local_t, base) in &self.cps {
+        for &(local_t, base) in cps.iter() {
             let dst = from_mut(store, base + slot * HISTORY + conv_off * 3);
-            k::conv_state_capture(s, x, old, dst, local_t as i32, channels as i32)?;
+            let (t, c) = (local_t as i32, channels as i32);
+            match sv {
+                Some((v, ss)) => k::conv_state_capture_steered(s, x, old, dst, t, c, v, ss)?,
+                None => k::conv_state_capture(s, x, old, dst, t, c)?,
+            }
         }
         Ok(())
     }
 
     /// The expert post-convolution's history `old` of visit slot `slot`
     /// after each checkpoint's tokens of the F16 slot rows `pairs`, weighted
-    /// by `wts` (`MoeTailStateCapture`).
+    /// by `wts`, their sums steered as the tail steers them
+    /// (`MoeTailStateCapture`).
     fn capture_pairs(
         &mut self,
         s: &Stream,
@@ -157,12 +212,20 @@ impl Captures<'_> {
         old: DeviceSlice<'_, f32>,
         slot: usize,
     ) -> LResult<()> {
-        let Some(store) = self.store.as_deref_mut() else {
+        let Captures { store, cps, scales, steer, .. } = self;
+        let sv = steer.zip(scales.as_deref()).map(|(t, ss)| (t.v, ss.as_slice()));
+        let Some(store) = store.as_deref_mut() else {
             return Ok(());
         };
-        for &(local_t, base) in &self.cps {
+        for &(local_t, base) in cps.iter() {
             let dst = from_mut(store, base + slot * HISTORY + CONV_OFF_FFN * 3);
-            k::moe_tail_state_capture(s, pairs, old, dst, local_t as i32, EMBD as i32, wts)?;
+            let (t, c) = (local_t as i32, EMBD as i32);
+            match sv {
+                Some((v, ss)) => {
+                    k::moe_tail_state_capture_steered(s, pairs, old, dst, t, c, wts, v, ss)?;
+                }
+                None => k::moe_tail_state_capture(s, pairs, old, dst, t, c, wts)?,
+            }
         }
         Ok(())
     }
@@ -985,6 +1048,25 @@ fn attention(
     } else {
         gemm(s, &l.attn_output, p.ob.as_slice(), Q, p.aop.as_mut_slice(), EMBD, t, None)?;
     }
+    if let Some(plan) = cap.lora {
+        let (site, matrix) = (attention_site(ip), LowRankRegime::Matrix);
+        if l.oproj {
+            plan.add_fp16(s, site, p.ob16.as_slice(), p.aop.as_mut_slice(), t, matrix, None, None)?;
+        } else {
+            plan.add(s, site, p.ob.as_slice(), p.aop.as_mut_slice(), t, matrix, None, None)?;
+        }
+    }
+    // A steering-only plan steers the write as its consumers read it.
+    let site = attention_site(ip);
+    cap.steer = cap.fused_term(site);
+    match cap.steer {
+        Some(term) => steer_row_scales(s, p.aop.as_slice(), 1, t as u32, &term, cap.scales_mut()?)?,
+        None => {
+            if let Some(plan) = cap.lora {
+                plan.steer(s, site, p.aop.as_mut_slice(), steer_rows(t))?;
+            }
+        }
+    }
     // E. residual / block bookkeeping
     cap.capture(
         s,
@@ -993,40 +1075,35 @@ fn attention(
         slot,
         CONV_OFF_ATTN,
         EMBD,
+        true,
     )?;
     let scale = 1.0 / 5f32.sqrt();
+    let steered = cap.steered();
     let hist = from_mut_hist(ss, slot, CONV_OFF_ATTN);
+    let w = l.attn_post_conv.f()?;
+    let (ti, ci) = (t as i32, EMBD as i32);
     if !ip.is_multiple_of(c.attn_res_block as usize) {
-        k::conv_add(
-            s,
-            p.aop.as_slice(),
-            hist,
-            l.attn_post_conv.f()?,
-            from_mut(&mut p.cur, off),
-            t as i32,
-            EMBD as i32,
-            scale,
-        )?;
+        let cur = from_mut(&mut p.cur, off);
+        match steered {
+            Some((sv, sc)) => {
+                k::conv_add_steered(s, p.aop.as_slice(), hist, w, cur, ti, ci, scale, sv, sc)?;
+            }
+            None => k::conv_add(s, p.aop.as_slice(), hist, w, cur, ti, ci, scale)?,
+        }
     } else {
-        k::conv(
-            s,
-            p.aop.as_slice(),
-            hist.as_const(),
-            l.attn_post_conv.f()?,
-            None,
-            from_mut(&mut p.ao, off),
-            t as i32,
-            EMBD as i32,
-            128,
-            scale,
-        )?;
-        k::conv_state_update(
-            s,
-            p.aop.as_slice(),
-            from_mut_hist(ss, slot, CONV_OFF_ATTN),
-            t as i32,
-            EMBD as i32,
-        )?;
+        let out = from_mut(&mut p.ao, off);
+        let x = p.aop.as_slice();
+        match steered {
+            Some((sv, sc)) => {
+                k::conv_steered(s, x, hist.as_const(), w, None, out, ti, ci, 128, scale, sv, sc)?;
+            }
+            None => k::conv(s, x, hist.as_const(), w, None, out, ti, ci, 128, scale)?,
+        }
+        let hist = from_mut_hist(ss, slot, CONV_OFF_ATTN);
+        match steered {
+            Some((sv, sc)) => k::conv_state_update_steered(s, x, hist, ti, ci, sv, sc)?,
+            None => k::conv_state_update(s, x, hist, ti, ci)?,
+        }
         // The partial sum so far becomes a finished block, with the F16
         // copy the mixes read; the next one starts at the attention output.
         // Nothing before this point writes `cur`, so swapping buffers
@@ -1448,6 +1525,45 @@ fn experts<'e>(
             ),
             "moe_down_prefill",
         )?;
+        // `ye` holds unweighted F16 pair rows; the tail applies the weights.
+        if let Some(plan) = cap.lora {
+            let route = MoeRoute {
+                experts: p.ids.slice(0..pairs),
+                route: p.route.slice(0..words),
+                tile,
+                route_bound,
+            };
+            plan.add_indexed_fp16_route(
+                s,
+                expert_site(ip),
+                p.act16.as_slice(),
+                half_rows_mut(p.ye.as_mut_slice())?,
+                pairs,
+                &route,
+                LowRankRegime::Matrix,
+            )?;
+        }
+        // Expert pair rows: a fused plan steers the token's weighted sum as
+        // the tail forms it, any other the slot rows in place.
+        let site = expert_site(ip);
+        cap.steer = cap.fused_term(site);
+        match cap.steer {
+            Some(term) => {
+                let ye = half_rows(p.ye.as_slice())?;
+                steer_pair_scales(s, ye, p.wts.as_slice(), 8, t as u32, &term, cap.scales_mut()?)?;
+            }
+            None => {
+                if let Some(plan) = cap.lora {
+                    plan.steer_routed_fp16(
+                        s,
+                        site,
+                        half_rows_mut(p.ye.as_mut_slice())?,
+                        steer_rows(pairs),
+                        p.ids.slice(0..pairs),
+                    )?;
+                }
+            }
+        }
         cap.capture_pairs(
             s,
             half_rows(p.ye.as_slice())?,
@@ -1455,17 +1571,15 @@ fn experts<'e>(
             tail(ss.table.history(slot), CONV_OFF_FFN * 3),
             slot,
         )?;
-        k::moe_tail(
-            s,
-            half_rows(p.ye.as_slice())?,
-            from_mut_hist(ss, slot, CONV_OFF_FFN),
-            l.ffn_post_conv.f()?,
-            from_mut(&mut p.cur, row0),
-            t as i32,
-            EMBD as i32,
-            scale,
-            p.wts.as_slice(),
-        )?;
+        let (ye, w) = (half_rows(p.ye.as_slice())?, l.ffn_post_conv.f()?);
+        let (hist, cur) = (from_mut_hist(ss, slot, CONV_OFF_FFN), from_mut(&mut p.cur, row0));
+        let (ti, ci, wts) = (t as i32, EMBD as i32, p.wts.as_slice());
+        match cap.steered() {
+            Some((sv, sc)) => {
+                k::moe_tail_steered(s, ye, hist, w, cur, ti, ci, scale, wts, sv, sc)?;
+            }
+            None => k::moe_tail(s, ye, hist, w, cur, ti, ci, scale, wts)?,
+        }
     } else {
         // The generic expert kernels.
         let route = match p.generic_route.take() {
@@ -1478,6 +1592,7 @@ fn experts<'e>(
         };
         let (_, mut off, mut sorted) = route;
         let ff = FF as i32;
+        let plan = cap.lora;
         let result = (|| -> LResult<()> {
             k::route_build(
                 s,
@@ -1526,6 +1641,17 @@ fn experts<'e>(
                 EMBD as i32,
                 pairs as i32,
             )?;
+            if let Some(plan) = plan {
+                plan.add_indexed(
+                    s,
+                    expert_site(ip),
+                    p.act.as_slice(),
+                    p.ye.as_mut_slice(),
+                    pairs,
+                    p.ids.slice(0..pairs),
+                    None,
+                )?;
+            }
             k::moe_combine(
                 s,
                 p.ye.as_slice(),
@@ -1535,6 +1661,9 @@ fn experts<'e>(
                 t as i32,
                 8,
             )?;
+            if let Some(plan) = plan {
+                plan.steer(s, expert_site(ip), p.moe.as_mut_slice(), steer_rows(t))?;
+            }
             Ok(())
         })();
         p.generic_route = Some((pairs, off, sorted));
@@ -1546,6 +1675,7 @@ fn experts<'e>(
             slot,
             CONV_OFF_FFN,
             EMBD,
+            false,
         )?;
         let hist = from_mut_hist(ss, slot, CONV_OFF_FFN);
         k::conv(
@@ -1902,7 +2032,11 @@ fn drive(
     mut pass: Box<PausedPass>,
     mut call: PassCall<'_>,
 ) -> Result<ForwardProgress> {
-    match advance(e, s, &mut pass, &mut call) {
+    // The pass reads the session's selection beside its rows.
+    let plan = s.lora.take();
+    let advanced = advance(e, s, &mut pass, &mut call, plan.as_ref());
+    s.lora = plan;
+    match advanced {
         Ok(true) => {
             s.paused = Some(pass);
             Ok(ForwardProgress::Paused)
@@ -1959,6 +2093,7 @@ fn advance(
     s: &mut Session,
     pass: &mut PausedPass,
     call: &mut PassCall<'_>,
+    plan: Option<&DeviceLoraPlan>,
 ) -> Result<bool> {
     loop {
         if pass.ub.is_none() {
@@ -1971,18 +2106,18 @@ fn advance(
             };
             let (first, t) = (u.first, u.ub.t);
             s.before_write(s.pos, s.pos + t)?;
-            embed(e, &mut u.ub, &pass.tokens[first..first + t], first, call.rows)?;
+            embed(e, &mut u.ub, &pass.tokens[first..first + t], first, call.rows, plan)?;
         }
         let Some(u) = pass.ub.as_mut() else {
             return Err(Error::Failed("inkling2: the pass lost its ubatch".into()));
         };
-        if visits(e, s, u, &mut pass.run, call.cancelled, call.sink.is_some())? {
+        if visits(e, s, u, &mut pass.run, call.cancelled, call.sink.is_some(), plan)? {
             return Ok(true);
         }
         let Some(mut u) = pass.ub.take() else {
             return Err(Error::Failed("inkling2: the pass lost its ubatch".into()));
         };
-        let ended = end_ubatch(e, s, &mut u, call);
+        let ended = end_ubatch(e, s, &mut u, call, plan.is_some());
         let published = ended.and_then(|()| publish(e, &u, call));
         // A caller that reads the interior checkpoints after the pass takes
         // their storage (an Inkling runner step stops at each boundary).
@@ -2116,6 +2251,7 @@ fn embed(
     tok: &[i32],
     first_idx: usize,
     rows: &[InputRows<'_>],
+    plan: Option<&DeviceLoraPlan>,
 ) -> Result<()> {
     let t = ub.t;
     let eps = e.model.config.rms_eps;
@@ -2133,6 +2269,9 @@ fn embed(
         EMBD as i32,
         vocab,
     )?;
+    if let Some(plan) = plan {
+        plan.add_embedding(s, EMBEDDING_SITE, p.tok.slice(0..t), p.cur.as_mut_slice(), t)?;
+    }
     k::rms_norm_in_place(
         s,
         EMBD as i32,
@@ -2210,6 +2349,7 @@ fn visits(
     run: &mut Run,
     cancelled: Cancelled<'_>,
     has_sink: bool,
+    plan: Option<&DeviceLoraPlan>,
 ) -> Result<bool> {
     let st = Streams { s: &e.stream, side: &e.prefill_side, visits: &e.visit_events };
     let (s, m, p, taps) = (st.s, &e.model, &mut e.prefill, &mut e.tap);
@@ -2242,7 +2382,9 @@ fn visits(
     }
     let interior: Vec<(usize, usize)> =
         u.cps.iter().filter_map(|cp| cp.slot.map(|i| (cp.local_t, i * CP_CONV_FLOATS))).collect();
-    let mut cap = Captures { store: u.store.as_mut(), cps: interior };
+    let scales = e.lora.as_mut().map(|l| &mut l.steer_prefill);
+    let mut cap =
+        Captures { store: u.store.as_mut(), cps: interior, lora: plan, scales, steer: None };
     let (cs, ce, n_phys) = (c.core_start as usize, c.core_end as usize, c.n_phys as usize);
     let core_len = c.core_len() as usize;
     let core_end = cs + c.n_passes as usize * core_len;
@@ -2343,6 +2485,7 @@ fn end_ubatch(
     ss: &mut Session,
     u: &mut UbRun,
     call: &mut PassCall<'_>,
+    adapted: bool,
 ) -> Result<()> {
     let c = e.model.config.clone();
     let eps = c.rms_eps;
@@ -2427,6 +2570,9 @@ fn end_ubatch(
         launched(k::softcap(s, e.logits.as_mut_slice(), n * v, c.logit_softcap), "softcap")?;
         let mut host = vec![0f32; n * v];
         s.download(e.logits.slice(0..n * v), &mut host)?;
+        if adapted && host.iter().any(|x| !x.is_finite()) {
+            return Err(Error::Nonfinite);
+        }
         Ok(host)
     };
     if let Some(sink) = sink.as_mut() {

@@ -72,9 +72,7 @@ impl Session {
     /// it.
     pub(super) fn begin_d2_request(&mut self) {
         self.copy_trust = 1.0;
-        self.d2_cal_sampled = self.d2_costs.calibration(true);
-        self.d2_rate_sampled = Rate::new(self.d2_costs);
-        self.d2_chain_cal_sampled = Calibration::with_prior(&CHAIN_PRIOR);
+        self.d2_sampled = D2Estimates::new(self.d2_costs, true);
         self.d2_free_sampled = ChainRatio::default();
         // Whether the drafter guesses where a value ends depends on the
         // request.
@@ -141,12 +139,9 @@ impl Model {
             copy_trust: 1.0,
             d2,
             d2_costs,
-            d2_cal: d2_costs.calibration(false),
-            d2_cal_sampled: d2_costs.calibration(true),
-            d2_rate: Rate::new(d2_costs),
-            d2_rate_sampled: Rate::new(d2_costs),
-            d2_chain_cal: Calibration::with_prior(&CHAIN_PRIOR),
-            d2_chain_cal_sampled: Calibration::with_prior(&CHAIN_PRIOR),
+            d2_greedy: D2Estimates::new(d2_costs, false),
+            d2_sampled: D2Estimates::new(d2_costs, true),
+            d2_adapted: SelectionFeedback::new(D2Estimates::new(d2_costs, false)),
             d2_free: ChainRatio::default(),
             d2_free_sampled: ChainRatio::default(),
         })

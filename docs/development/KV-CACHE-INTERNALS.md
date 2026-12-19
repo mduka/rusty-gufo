@@ -26,6 +26,7 @@ logic of `text_model_runner.cpp`), the only continuation contract since Gufo
 | Serving cache: slots, leases, captures, persistence, logs | `ComponentTextCache`, `src/serving/src/component_text_cache.rs` |
 | The device in the compatibility identity | `gufo-cache`: `device_arch.rs`; `src/serving/src/device_identity.rs`, which the binary tells the device's `gcnArchName` (`record_device_arch` in `src/cli/src/serve.rs`) |
 | Text matching of a re-tokenized answer against a frontier | `frontier_text_end`, `src/serving/src/frontier_text.rs` |
+| Text adapter selections' partitions | `SelectionPartitions`, `src/serving/src/selection_partitions.rs`; `PrefixIndex::unregister` in `gufo-cache` |
 | Request logic: alignment, stops, planned and in-pass captures, commit and cancel | `PoolRequest`, `src/serving/src/pool/` (`component.rs`, `acquire.rs`, `batch.rs`) |
 | Shared types (purposes, lookup, input identity) | `src/serving/src/continuation_types.rs` |
 | Waiting for a peer's prefix | `wait_for_shared_prefix`, `src/serving/src/scheduler/admission.rs` |
@@ -191,6 +192,45 @@ present; version 2 manifests remain readable). Retention counts the window
 as a fixed cost per checkpoint, like private state, and frees a chunk once no
 checkpoint's window reaches it. Gemma 4's sessions keep the window in a ring;
 a range that wraps it copies in two pieces.
+
+## Adapter selections
+
+A request with a text adapter selection (`RequestLora`, Gufo #1536) caches
+under its own compatibility digest: the first half of the model's, then half
+a hash of the model's digest and the selection
+(`SelectionPartitions::digest_for`). Its compatibility identity is the
+model's followed by that digest, so either one names the other and recovery
+needs no selection. Its live frontiers, checkpoints and disk records keep
+their own index tree and catalog trie, apart from stock and from other
+selections, while RAM, disk and sessions stay shared. Its prompt is keyed by
+the selection's cache inputs (`RequestLora::inputs`, the model context's
+identities hashed with the selection), which the lease uses for every
+lookup, capture and frontier, and the lease installs the selection, or
+stock, on the state after each `set_prompt_context`. Recovery indexes a
+selection's disk checkpoints at startup, as it does the model's
+(`State::join`). A selection's tree is registered while it holds records or
+a session or lease holds the selection (`Entry::adapted`,
+`ComponentLease::adapted`); an empty one that nothing holds is forgotten
+when another registers (`PrefixIndex::unregister`). A queued write holds
+nothing: its publication registers its selection again if needed, and when
+that does not fit it stays untracked, as after a failed `track`, until a
+restart recovers it. A queued write counts as a request's own (its pending
+publication, its own write while it waits for a slot, a capture's spacing
+prior, `within_disk_step`) only if its manifest digest equals the request's,
+checked before its inputs or tokens. A cold acquire values another
+selection's queued write on its slot like another conversation's write that
+shares no prefix with the prompt, against that write's own tree. A request
+waits only for a prefix-sharing leader of its own selection, and a read-only
+request restores only its own selection's checkpoints. Stock charges nothing
+for selections: its sessions and leases each hold one `None`, and the
+cache's `selections` registry exists only once a selection registers.
+
+Frontier alignment (`align_to_live_frontier`) counts only frontiers that ran
+the prompt's selection, live, retained or on disk: another selection's
+frontier neither rewrites the prompt nor keeps its tokens. An adapted prompt
+with image positions is never rewritten: its selection's input identity
+covers the whole prompt, so only a context independent of the tokenization
+can follow a rewrite.
 
 ## Invariants
 
@@ -570,7 +610,9 @@ tokens to a `DiskCatalogTokens` sink, which places them in the catalog's
 tries before the catalog exists (`DiskCatalog::with_recovered_tokens` takes
 them over by store epoch, refusing another checkpoint's, count's or digest's).
 The catalog keeps one `TokenTrie` per compatibility digest (`token_trie.rs`,
-shared with the prefix index); a record keeps the node its tokens end at, and
+shared with the prefix index, which keeps one tree for the loaded model and
+one for each registered adapter selection); a record keeps the node its
+tokens end at, and
 ranking numbers the tries depth first, so prefix, branch and next-token tests
 compare intervals instead of token lists. `DiskCatalog::is_prefix_of` checks
 a durable ancestor against a capture, `visit_tokens` rebuilds one path into a

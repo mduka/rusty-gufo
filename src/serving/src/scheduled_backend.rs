@@ -3,6 +3,7 @@
 //! or prepares prompts on the calling HTTP thread, submits them to the
 //! scheduler and hands the request back; model loading is the caller's.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -11,6 +12,7 @@ use gufo_core::json_constraint::{
     ConstraintVocabulary, JsonConstraint, TokenConstraint, Tool, ToolFormat, ToolSyntax,
 };
 use gufo_core::sampling::{ReasoningBudget, SamplingConfig, SamplingOverrides, TextModelPreset};
+use gufo_core::text::lora::TextLoraScale;
 use gufo_core::text::{
     CancellationCheck, ChatMessage, ChatRequest, ChatRole, Error, GenerationErrorCode,
     InitialOutputState, ReasoningMarkup, ReasoningOptions, Result, TextModelRunner, Token,
@@ -19,13 +21,14 @@ use gufo_core::text::{
 
 use crate::backend::{
     GenerationRequest, GenerationResult, SamplingDefaults, SessionState, SharedState,
-    StreamCallbacks, TextGenerationBackend, TokenCallback,
+    StreamCallbacks, TextGenerationBackend, TokenCallback, refuse_lora,
 };
 use crate::logging;
 use crate::pool::TextRunnerPool;
 use crate::scheduler::{
     RequestMetadata, SchedulerRequest, TextGenerationScheduler, TextSchedulerPolicy,
 };
+use crate::text_lora::{LoraListing, LoraSnapshot, TextLoraRegistry};
 use crate::tool_dialects::qwen::{
     PARAMETER_CLOSE as QWEN_PARAMETER_CLOSE, PARAMETER_OPEN as QWEN_PARAMETER_OPEN,
 };
@@ -40,10 +43,15 @@ struct Settings {
     reasoning_defaults: ReasoningOptions,
 }
 
+/// The backend over one runner's scheduler. Its state sits behind shared
+/// handles, so a deferred chat holds what it needs (Gufo's `State`).
 pub struct ScheduledBackend<R: TextModelRunner> {
     scheduler: Arc<TextGenerationScheduler<R>>,
-    settings: RwLock<Settings>,
-    constraints: Mutex<ConstraintBindings>,
+    settings: Arc<RwLock<Settings>>,
+    constraints: Arc<Mutex<ConstraintBindings>>,
+    /// The text adapters of `--lora` and the steering options, when any
+    /// is registered (`State::registry`, Gufo #1536).
+    lora: Option<Arc<TextLoraRegistry>>,
 }
 
 /// The model vocabulary for grammar masks, built with the first structured
@@ -155,6 +163,46 @@ struct ScheduledGenerationRequest {
     tool_dialect: Option<&'static dyn ToolDialect>,
     reasoning_markup: ReasoningMarkup,
     reasoning_repeats: bool,
+}
+
+/// A chat whose prompt preparation failed at its start: it prepares again
+/// when waited, with the selection admitted at its start, and holds the
+/// backend's state, so it may outlive the backend (`DeferredChat`).
+struct DeferredChat<R: TextModelRunner> {
+    backend: ScheduledBackend<R>,
+    request: ChatRequest,
+    lora: LoraSnapshot,
+    max_tokens: usize,
+    sampling: SamplingConfig,
+    external_cancellation: Option<CancellationCheck>,
+    waited: bool,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl<R: TextModelRunner> GenerationRequest for DeferredChat<R> {
+    fn wait(&mut self, on_token: Option<TokenCallback<'_>>) -> Result<GenerationResult> {
+        if std::mem::replace(&mut self.waited, true) {
+            return Err(Error::logic("generation request was already consumed"));
+        }
+        let cancelled = self.cancelled.clone();
+        let external = self.external_cancellation.clone();
+        let check: CancellationCheck = Arc::new(move || {
+            cancelled.load(Ordering::Acquire) || external.as_ref().is_some_and(|c| c())
+        });
+        self.backend.chat_admitted(
+            &self.request,
+            self.lora.clone(),
+            Instant::now(),
+            self.max_tokens,
+            &self.sampling,
+            Some(&check),
+            on_token,
+        )
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 /// Whether `runner`'s model writes Qwen tool values without framing
@@ -453,16 +501,96 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         };
         Ok(Self {
             scheduler,
-            settings: RwLock::new(Settings {
+            settings: Arc::new(RwLock::new(Settings {
                 model_id,
                 extra_model_ids: Vec::new(),
                 model_path: String::new(),
                 build_info: String::new(),
                 sampling_defaults: SamplingDefaults::default(),
                 reasoning_defaults: ReasoningOptions::default(),
-            }),
-            constraints: Mutex::new(constraints),
+            })),
+            constraints: Arc::new(Mutex::new(constraints)),
+            lora: None,
         })
+    }
+
+    /// Another handle on this backend's state.
+    fn handle(&self) -> Self {
+        Self {
+            scheduler: Arc::clone(&self.scheduler),
+            settings: Arc::clone(&self.settings),
+            constraints: Arc::clone(&self.constraints),
+            lora: self.lora.clone(),
+        }
+    }
+
+    /// A chat under `lora`, the selection admitted at `request_start`
+    /// (`Chat`).
+    #[allow(clippy::too_many_arguments)]
+    fn chat_admitted(
+        &self,
+        request: &ChatRequest,
+        lora: LoraSnapshot,
+        request_start: Instant,
+        max_tokens: usize,
+        sampling: &SamplingConfig,
+        is_cancelled: Option<&CancellationCheck>,
+        on_token: Option<TokenCallback<'_>>,
+    ) -> Result<GenerationResult> {
+        let constrained = self.constrain(request, sampling)?;
+        let (request, sampling) = match &constrained {
+            Some(constrained) => (&constrained.request, &constrained.sampling),
+            None => (request, sampling),
+        };
+        let Some(prompt) = self.scheduler.runner().prepare_prompt(request)? else {
+            return Ok(GenerationResult::default());
+        };
+        if prompt.tokens.is_empty() {
+            return Ok(GenerationResult::default());
+        }
+        let budgeted = self.with_reasoning_budget(request, sampling, &prompt.tokens)?;
+        let sampling = budgeted.as_ref().unwrap_or(sampling);
+        let initial = self.scheduler.runner().initial_output_state(request);
+        let mut result = self.generate(
+            prompt.tokens,
+            request_start,
+            max_tokens,
+            sampling,
+            is_cancelled,
+            on_token,
+            &request.client_id,
+            prompt.context,
+            request.cache_prompt,
+            request.cache_persist,
+            request.cache_capture,
+            prompt.cache_prefix_tokens,
+            prompt.shared_prefix_tokens,
+            &request.stop_sequences,
+            lora,
+        )?;
+        result.reasoning_tokens = count_reasoning(
+            &result,
+            initial,
+            &self.scheduler.runner().reasoning_markup(),
+            &self.token_decoder(),
+        )?;
+        Ok(result)
+    }
+
+    /// Serves the text adapters of `registry`, which the runner registered
+    /// before its pool was created.
+    pub fn with_text_lora(mut self, registry: Arc<TextLoraRegistry>) -> Self {
+        self.lora = Some(registry);
+        self
+    }
+
+    /// The selection of a request naming `entries`, the defaults without
+    /// any (`State::Admit`).
+    fn admit(&self, entries: &[TextLoraScale]) -> Result<LoraSnapshot> {
+        match &self.lora {
+            Some(registry) => registry.admit(entries),
+            None => refuse_lora(entries).map(|()| None),
+        }
     }
 
     /// `grammar` over the model vocabulary, reusing the binding (and its
@@ -716,6 +844,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
         cache_prefix_tokens: usize,
         shared_prefix_tokens: usize,
         stop_sequences: &[String],
+        lora: LoraSnapshot,
     ) -> Result<GenerationResult> {
         let mut result = GenerationResult {
             prompt_tokens: prompt.len(),
@@ -749,6 +878,7 @@ impl<R: TextModelRunner> ScheduledBackend<R> {
                 stop_at_eos: true,
                 return_progress: false,
                 chat_template: false,
+                lora,
             },
         )?;
         request.wait(on_token)
@@ -815,6 +945,21 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         self.scheduler.fatal_failure()
     }
 
+    fn lora_count(&self) -> usize {
+        self.lora.as_ref().map_or(0, |registry| registry.len())
+    }
+
+    fn lora_adapters(&self) -> Vec<LoraListing> {
+        self.lora.as_ref().map_or_else(Vec::new, |registry| registry.list())
+    }
+
+    fn replace_lora(&self, entries: &[TextLoraScale]) -> Result<()> {
+        match &self.lora {
+            Some(registry) => registry.replace(entries),
+            None => refuse_lora(entries),
+        }
+    }
+
     fn complete(
         &self,
         prompt: &str,
@@ -829,6 +974,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         cache_capture: bool,
     ) -> Result<GenerationResult> {
         let request_start = Instant::now();
+        let lora = self.admit(&[])?;
         let tokens = self.scheduler.runner().tokenize(prompt)?;
         self.generate(
             tokens,
@@ -845,6 +991,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
             0,
             0,
             stop_sequences,
+            lora,
         )
     }
 
@@ -857,43 +1004,16 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         on_token: Option<TokenCallback<'_>>,
     ) -> Result<GenerationResult> {
         let request_start = Instant::now();
-        let constrained = self.constrain(request, sampling)?;
-        let (request, sampling) = match &constrained {
-            Some(constrained) => (&constrained.request, &constrained.sampling),
-            None => (request, sampling),
-        };
-        let Some(prompt) = self.scheduler.runner().prepare_prompt(request)? else {
-            return Ok(GenerationResult::default());
-        };
-        if prompt.tokens.is_empty() {
-            return Ok(GenerationResult::default());
-        }
-        let budgeted = self.with_reasoning_budget(request, sampling, &prompt.tokens)?;
-        let sampling = budgeted.as_ref().unwrap_or(sampling);
-        let initial = self.scheduler.runner().initial_output_state(request);
-        let mut result = self.generate(
-            prompt.tokens,
+        let lora = self.admit(&request.lora)?;
+        self.chat_admitted(
+            request,
+            lora,
             request_start,
             max_tokens,
             sampling,
             is_cancelled,
             on_token,
-            &request.client_id,
-            prompt.context,
-            request.cache_prompt,
-            request.cache_persist,
-            request.cache_capture,
-            prompt.cache_prefix_tokens,
-            prompt.shared_prefix_tokens,
-            &request.stop_sequences,
-        )?;
-        result.reasoning_tokens = count_reasoning(
-            &result,
-            initial,
-            &self.scheduler.runner().reasoning_markup(),
-            &self.token_decoder(),
-        )?;
-        Ok(result)
+        )
     }
 
     fn start_chat(
@@ -905,17 +1025,28 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         stream_output: bool,
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
         let request_start = Instant::now();
+        let lora = self.admit(&request.lora)?;
+        let (original, original_sampling) = (request, sampling);
         let constrained = self.constrain(request, sampling)?;
         let (request, sampling) = match &constrained {
             Some(constrained) => (&constrained.request, &constrained.sampling),
             None => (request, sampling),
         };
-        let Some(prompt) = self.scheduler.runner().prepare_prompt(request)? else {
-            return Ok(None);
+        let prompt = self.scheduler.runner().prepare_prompt(request)?;
+        let Some(prompt) = prompt.filter(|prompt| !prompt.tokens.is_empty()) else {
+            // As the generic fallback, prepare again when waited, keeping
+            // the selection admitted now.
+            return Ok(Some(Box::new(DeferredChat {
+                backend: self.handle(),
+                request: original.clone(),
+                lora,
+                max_tokens,
+                sampling: original_sampling.clone(),
+                external_cancellation: is_cancelled,
+                waited: false,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            })));
         };
-        if prompt.tokens.is_empty() {
-            return Ok(None);
-        }
         let budgeted = self.with_reasoning_budget(request, sampling, &prompt.tokens)?;
         let sampling = budgeted.as_ref().unwrap_or(sampling);
         let client_id = if request.client_id.is_empty() {
@@ -943,6 +1074,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 stop_at_eos: true,
                 return_progress: request.return_progress,
                 chat_template: true,
+                lora,
             },
         )?;
         Ok(Some(Box::new(ScheduledGenerationRequest {
@@ -973,8 +1105,10 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         cache_prompt: bool,
         cache_persist: bool,
         cache_capture: bool,
+        lora: &[TextLoraScale],
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
         let request_start = Instant::now();
+        let lora = self.admit(lora)?;
         let tokens = self.scheduler.runner().tokenize(prompt)?;
         let scheduled = self.scheduler.submit(
             tokens,
@@ -1000,6 +1134,7 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
                 stop_at_eos: !ignore_eos,
                 return_progress,
                 chat_template: false,
+                lora,
             },
         )?;
         Ok(Some(Box::new(ScheduledGenerationRequest {
@@ -1023,15 +1158,18 @@ impl<R: TextModelRunner> TextGenerationBackend for ScheduledBackend<R> {
         // The preparation of chat(): constrained tool or format requests add
         // prompt text before the template renders. Counting happens before
         // context admission, as in llama.cpp, so a client can size an
-        // oversized prompt; generation still enforces the context.
+        // oversized prompt; generation still enforces the context. An
+        // adapter selection chat() would refuse is refused here.
+        self.admit(&request.lora)?;
         let constrained = self.constrain(request, &SamplingConfig::default())?;
         let request = constrained.as_ref().map_or(request, |c| &c.request);
         self.scheduler.runner().count_prompt_tokens(request)
     }
 
     fn render_chat_prompt(&self, request: &ChatRequest) -> Result<Option<String>> {
-        // The same preparation as count_chat_tokens(), so the text is what
-        // chat() would tokenize.
+        // The same validation and preparation as count_chat_tokens(), so
+        // the text is what chat() would tokenize.
+        self.admit(&request.lora)?;
         let constrained = self.constrain(request, &SamplingConfig::default())?;
         let request = constrained.as_ref().map_or(request, |c| &c.request);
         self.scheduler.runner().render_prompt(request)

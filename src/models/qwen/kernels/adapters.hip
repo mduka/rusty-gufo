@@ -5,6 +5,7 @@
 
 #include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/ops/attention.hpp"
+#include "src/models/qwen/hip/ops/norm_residual.hpp"
 #include "src/models/qwen/hip/ops/ssm.hpp"
 #include "src/models/qwen/hip/ops/token.hpp"
 #include "src/models/qwen/kernels/adapters.hpp"
@@ -450,6 +451,15 @@ void LaunchGPUSortLogitsFlat(const float* logits, float* adjusted_logits,
   if (workspace.sort_temp_storage_bytes > sort_storage_bytes)
     throw std::invalid_argument("GPU candidate sort storage is too small");
   LaunchGPUSortLogits(logits, &workspace, stream, keep);
+}
+
+void LaunchSteerResidualRMSNormFlat(float* hidden, const float* update,
+                                    const float* v, float coefficient,
+                                    bool ablate, const float* weight,
+                                    float* out, std::size_t dim, float eps,
+                                    hipStream_t stream) {
+  LaunchSteerResidualRMSNorm(hidden, update, {v, coefficient, ablate}, weight,
+                             out, dim, eps, stream);
 }
 
 }  // namespace gufo::hip

@@ -23,8 +23,9 @@ use gufo_serve::pool::{
     AcquireOptions, PoolRequest, TextRunnerDiskCacheOptions, TextRunnerPool,
     TextRunnerRamCacheOptions,
 };
+use gufo_serve::text_lora::{RequestLora, ResolvedLora};
 
-use component_fixture::{FakeResources, FakeRunner, Hooks, lock};
+use component_fixture::{FakeContext, FakeResources, FakeRunner, Hooks, lock};
 
 /// One test at a time: each replaces the process's log sink.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -164,8 +165,9 @@ fn await_turn_writes(
     pool.await_frontier_captures();
     let ledger = runner.ledger();
     let pending = || {
-        captured.iter().any(|&id| pool.pending_publication(executed, None, Some(id)).is_some())
-            || ledger.snapshot().persistence_pinned_bytes != 0
+        captured.iter().any(|&id| {
+            pool.pending_publication(executed, None, &RequestLora::default(), Some(id)).is_some()
+        }) || ledger.snapshot().persistence_pinned_bytes != 0
     };
     let deadline = Instant::now() + Duration::from_secs(10);
     while pending() && Instant::now() < deadline {
@@ -703,6 +705,7 @@ fn in_place_write_wait(next: Next, cost: CostEstimate) -> WaitResult {
                         None,
                         waited,
                         true,
+                        &RequestLora::default(),
                     )
                     .expect("acquire")
             };
@@ -1562,4 +1565,98 @@ fn in_place_write_waits_for_other_conversations() {
         assert!(!log_lines(&log, "event=published tokens=300 ").is_empty(), "{log}");
         assert!(log_lines(&log, "event=disk_entry_evicted").is_empty(), "{log}");
     }
+}
+
+/// A cold acquire values another selection's queued write on its slot as
+/// another conversation's write sharing no prefix with the prompt: a stock
+/// arrival with the adapted writer's 512 tokens and input bytes waits
+/// exactly as it does for a stock writer of other tokens, and restores
+/// nothing (Gufo #1536, `ForeignWriteWaitsAsAnotherConversation`).
+#[test]
+fn foreign_write_waits_as_another_conversation() {
+    let prompt = iota(512, 10);
+    let other = iota(512, 3000);
+    let snapshot =
+        ResolvedLora { scales: Vec::new(), terms: Some(Arc::new(Vec::new())), identity: vec![1] };
+    let selection = RequestLora::new(Some(Arc::new(snapshot)), None::<&FakeContext>);
+    // The arrival's wait line from `tokens=` up to its duration.
+    let run = |adapted: bool| {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = disk(temp.path(), 1 << 24, 1);
+        let gate = Arc::new(WriteGate::default());
+        let runner = Arc::new(FakeRunner {
+            row_bytes: 64,
+            cost: Some(CostEstimate {
+                d: 0.01,
+                e: 0.0,
+                ram_bytes_per_second: 1e12,
+                disk_bytes_per_second: 1e12,
+            }),
+            ..FakeRunner::with_hooks(HeldWrites { gate: gate.clone(), engine: true })
+        });
+        let (mut cached, mut from_disk) = (usize::MAX, true);
+        let log = capture_cache_log(
+            || {
+                // A loaded host may write slower than the 1.5 s cap.
+                let _caps = WriteWaitTesting::new(Duration::from_secs(20));
+                let cache = ComponentTextCache::new(
+                    runner.clone(),
+                    1,
+                    1 << 22,
+                    Some(&disk),
+                    false,
+                    0,
+                    false,
+                )
+                .expect("cache");
+                let (tokens, lora) = if adapted {
+                    (&prompt, selection.clone())
+                } else {
+                    (&other, RequestLora::default())
+                };
+                let entered = gate.hold(true);
+                let lease = cache
+                    .acquire_claiming(
+                        tokens, None, None, true, 0, true, true, None, None, 0, true, &lora,
+                    )
+                    .expect("acquire")
+                    .expect("not cancelled");
+                queue_write(&runner, lease, tokens);
+                gate.await_reading(entered);
+                let safety = Safety::new(&gate);
+                // The wait's first cancellation check releases the write.
+                let checks = Arc::new(AtomicUsize::new(0));
+                let check: CancellationCheck = {
+                    let (checks, gate) = (checks.clone(), gate.clone());
+                    Arc::new(move || {
+                        if checks.fetch_add(1, Ordering::SeqCst) >= 2 {
+                            gate.hold(false);
+                        }
+                        false
+                    })
+                };
+                let identity = if adapted { selection.selection().to_vec() } else { Vec::new() };
+                let context = Arc::new(FakeContext { identity, ..FakeContext::default() });
+                let mut arrival = cache
+                    .acquire(&prompt, Some(&check), Some(context), true, 0, true, true)
+                    .expect("acquire")
+                    .expect("not cancelled");
+                cached = arrival.cached_tokens();
+                from_disk = arrival.restored_from_disk();
+                arrival.invalidate();
+                drop(arrival);
+                drop(safety);
+            },
+            |_| {},
+        );
+        assert!(cached == 0 && !from_disk, "{log}");
+        let waits = log_lines(&log, "event=disk_write_awaited");
+        assert!(waits.len() == 1 && waits[0].contains("outcome=published"), "{log}");
+        let from = waits[0].find("tokens=").expect("tokens");
+        let to = waits[0].find(" waited_ms=").expect("waited_ms");
+        waits[0][from..to].to_owned()
+    };
+    let control = run(false);
+    assert!(control.starts_with("tokens=512 own=0 writes=2 checkpoints=1 "), "{control}");
+    assert_eq!(run(true), control);
 }

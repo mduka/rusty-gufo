@@ -255,6 +255,14 @@ void LaunchGPUSortLogitsFlat(const float* logits, float* adjusted_logits,
                              std::size_t vocab_size, std::size_t keep,
                              hipStream_t stream);
 
+/// LaunchSteerResidualRMSNorm with the steering term as scalars: hidden +=
+/// steer(update), then out = RMSNorm(hidden) * weight, for one row of `dim`.
+void LaunchSteerResidualRMSNormFlat(float* hidden, const float* update,
+                                    const float* v, float coefficient,
+                                    bool ablate, const float* weight,
+                                    float* out, std::size_t dim, float eps,
+                                    hipStream_t stream);
+
 }  // namespace gufo::hip
 
 #endif  // GUFO_MODELS_QWEN_KERNELS_ADAPTERS_HPP_

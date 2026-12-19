@@ -788,6 +788,66 @@ mod tests {
         );
     }
 
+    /// Decode work names at least one candidate and only when the decoders
+    /// hold a row it may take: any row, or a due one for `due_only`. The
+    /// scheduler's grouped decode unit relies on it to always find a row,
+    /// over every queue shape up to three decoders and two prompts and
+    /// every flag.
+    #[test]
+    fn decode_work_always_has_an_eligible_row() {
+        let whole = Policy::new(PolicyOptions {
+            profile: TextSchedulingProfile {
+                pass_tokens: 4096,
+                max_layer_groups: 8,
+                max_yield_decode_width: 4,
+            },
+            ..PolicyOptions::default()
+        })
+        .unwrap();
+        let policies = [incremental(), profiled(4096, 4, 2), whole];
+        let short = PrefillingRequest { remaining_tokens: 1, ..Default::default() };
+        let long = PrefillingRequest { remaining_tokens: 100_000, ..Default::default() };
+        let prompts = [vec![], vec![short], vec![long], vec![long, short]];
+        let kinds = [(false, false), (false, true), (true, false), (true, true)];
+        let check = |work: DecodeWork, decoding: &[DecodingRequest], what: &str| {
+            assert!(work.candidates >= 1, "{what}: decode work without candidates");
+            assert!(
+                decoding.iter().any(|row| !work.due_only || row.due),
+                "{what}: decode work without an eligible row in {decoding:?}"
+            );
+        };
+        for policy in &policies {
+            for prefilling in &prompts {
+                for count in 0..=3u32 {
+                    for code in 0..4usize.pow(count) {
+                        let decoding: Vec<DecodingRequest> = (0..count)
+                            .map(|i| {
+                                let (due, started) = kinds[code / 4usize.pow(i) % 4];
+                                DecodingRequest { due, started }
+                            })
+                            .collect();
+                        if let Some(work) = policy.between_groups(&decoding) {
+                            check(work, &decoding, "between groups");
+                        }
+                        for flags in 0..16 {
+                            let queues = WorkQueues {
+                                prefilling,
+                                decoding: &decoding,
+                                capturing: flags & 1 != 0,
+                                forming_batch: flags & 2 != 0,
+                                after_decode: flags & 4 != 0,
+                                admission_open: flags & 8 != 0,
+                            };
+                            if let Some(Work::Decode(work)) = next(policy, queues) {
+                                check(work, &decoding, "next");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn invalid_profiles() {
         // Every runner declares a profile; the default one is empty.

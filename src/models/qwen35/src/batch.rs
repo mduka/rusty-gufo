@@ -6,11 +6,13 @@
 //! their states, in the C++ order.
 
 use gufo_hip::{DeviceBuffer, GgmlType, LaunchError, Stream};
+use gufo_lora::device::LowRankRegime;
 use gufo_qwen_kernels as k;
 
 use crate::arena::{Forward, MAX_VERIFY_ROWS, Scratch, SessionBuffers, replay_capacity};
 use crate::config::NORM_EPS;
 use crate::decode::split_k_attention;
+use crate::lora::{Adapted, Slot, has_control_inputs, site, steer_residual};
 use crate::verify::{ffn_activation, project};
 use crate::weights::Mixer;
 
@@ -24,12 +26,16 @@ pub(crate) struct Row<'a> {
 
 /// Runs the tokens already in `x.tokens` for `rows`, whose positions (for
 /// the replay capture) are in `x.positions`; leaves each row's logits in
-/// `x.verification_logits` and its greedy token in `x.sampled`.
+/// `x.verification_logits` and its greedy token in `x.sampled`. `lora`, the
+/// rows' compatible selection, applies its updates and steering
+/// (`ForwardTokenBatch`'s adapted instantiation) and marks rows whose logits
+/// are not finite.
 pub(crate) fn decode_rows(
     f: Forward<'_>,
     s: &Stream,
     x: &mut Scratch,
     rows: &mut [Row<'_>],
+    lora: Option<&mut Adapted<'_>>,
 ) -> Result<(), LaunchError> {
     if !(2..=MAX_VERIFY_ROWS).contains(&rows.len()) {
         return Err(LaunchError::InvalidArgument {
@@ -44,7 +50,7 @@ pub(crate) fn decode_rows(
         param: "verification_logits",
         reason: "allocated before the first batched step",
     })?;
-    let result = run(f, s, x, &mut buffer, rows);
+    let result = run(f, s, x, &mut buffer, rows, lora);
     x.verification_logits = Some(buffer);
     result
 }
@@ -57,6 +63,7 @@ fn run(
     x: &mut Scratch,
     logits: &mut DeviceBuffer<f32>,
     rows: &mut [Row<'_>],
+    mut lora: Option<&mut Adapted<'_>>,
 ) -> Result<(), LaunchError> {
     let (w, max_context) = (f.weights, f.max_context);
     let c = &w.config;
@@ -114,6 +121,13 @@ fn run(
                 )?;
                 project(s, &at.k, input, x.k.slice_mut(0..n * kv), n, kv, hidden)?;
                 project(s, &at.v, input, x.v.slice_mut(0..n * kv), n, kv, hidden)?;
+                if let Some(a) = lora.as_deref_mut() {
+                    let small = LowRankRegime::SmallRows;
+                    let q = x.ssm_qkv.slice_mut(0..n * 2 * attention);
+                    a.add(s, l, Slot::AttnQ, input, q, n, small)?;
+                    a.add(s, l, Slot::AttnK, input, x.k.slice_mut(0..n * kv), n, small)?;
+                    a.add(s, l, Slot::AttnV, input, x.v.slice_mut(0..n * kv), n, small)?;
+                }
                 k::batched_unpack_qg(
                     s,
                     x.ssm_qkv.slice(0..n * 2 * attention),
@@ -193,8 +207,11 @@ fn run(
                 project(s, &r.gate, input, x.ssm_gate.slice_mut(0..n * inner), n, inner, hidden)?;
                 // Adjacent Q8_0 alpha and beta form one 96-row matrix whose
                 // rows interleave `[alpha | beta]` (`LaunchSsmControls`).
+                // An alpha or beta update keeps both controls in their own
+                // rows.
                 let packed_controls = (rank == 48
                     && hidden == 5120
+                    && !lora.as_deref().is_some_and(|a| has_control_inputs(a.plan, l))
                     && r.alpha.format() == GgmlType::Q8_0
                     && x.packed.len() >= n * 2 * rank)
                     .then(|| r.alpha.join(&r.beta))
@@ -215,6 +232,14 @@ fn run(
                     project(s, &r.beta, input, x.beta.slice_mut(0..n * rank), n, rank, hidden)?;
                     rank
                 };
+                if let Some(a) = lora.as_deref_mut() {
+                    let small = LowRankRegime::SmallRows;
+                    let gate = x.ssm_gate.slice_mut(0..n * inner);
+                    a.add(s, l, Slot::SsmQkv, input, x.ssm_qkv.slice_mut(0..n * qkv), n, small)?;
+                    a.add(s, l, Slot::SsmGate, input, gate, n, small)?;
+                    a.add(s, l, Slot::SsmAlpha, input, x.alpha.slice_mut(0..n * rank), n, small)?;
+                    a.add(s, l, Slot::SsmBeta, input, x.beta.slice_mut(0..n * rank), n, small)?;
+                }
                 if n > 1 {
                     // One launch pair for every session over its state
                     // (`LaunchSSMConvRecurrenceBatch`), as C++ runs it.
@@ -371,13 +396,30 @@ fn run(
                 )?;
             }
         }
-        k::batched_residual_add(
+        if let Some(a) = lora.as_deref_mut() {
+            // Both mixers read their output projection's input from `ssm_out`.
+            let width = if matches!(layer.mixer, Mixer::Attention(_)) { attention } else { inner };
+            let attn_out = x.attn_out.slice_mut(0..n * hidden);
+            let small = LowRankRegime::SmallRows;
+            a.add(s, l, Slot::MixerOut, x.ssm_out.slice(0..n * width), attn_out, n, small)?;
+        }
+        if !steer_residual(
+            lora.as_deref().map(|a| a.plan),
             s,
-            x.attn_out.slice(0..n * hidden),
+            site(l, Slot::MixerOut),
             x.hidden.slice_mut(0..n * hidden),
+            x.attn_out.slice_mut(0..n * hidden),
             n,
             hidden,
-        )?;
+        )? {
+            k::batched_residual_add(
+                s,
+                x.attn_out.slice(0..n * hidden),
+                x.hidden.slice_mut(0..n * hidden),
+                n,
+                hidden,
+            )?;
+        }
         k::batched_rms_norm(
             s,
             x.hidden.slice(0..n * hidden),
@@ -387,7 +429,7 @@ fn run(
             hidden,
             NORM_EPS,
         )?;
-        ffn_activation(s, x, layer, n, ffn, hidden)?;
+        ffn_activation(s, x, layer, n, ffn, hidden, l, lora.as_deref_mut())?;
         project(
             s,
             &layer.ffn_down,
@@ -397,13 +439,28 @@ fn run(
             hidden,
             ffn,
         )?;
-        k::batched_residual_add(
+        if let Some(a) = lora.as_deref_mut() {
+            let ffn_out = x.ffn_out.slice_mut(0..n * hidden);
+            let small = LowRankRegime::SmallRows;
+            a.add(s, l, Slot::FfnDown, x.ffn_act.slice(0..n * ffn), ffn_out, n, small)?;
+        }
+        if !steer_residual(
+            lora.as_deref().map(|a| a.plan),
             s,
-            x.ffn_out.slice(0..n * hidden),
+            site(l, Slot::FfnDown),
             x.hidden.slice_mut(0..n * hidden),
+            x.ffn_out.slice_mut(0..n * hidden),
             n,
             hidden,
-        )?;
+        )? {
+            k::batched_residual_add(
+                s,
+                x.ffn_out.slice(0..n * hidden),
+                x.hidden.slice_mut(0..n * hidden),
+                n,
+                hidden,
+            )?;
+        }
         for (index, row) in rows.iter_mut().enumerate() {
             if let Some(tap) = row.taps.iter().position(|&t| t == l) {
                 s.copy(
@@ -441,6 +498,15 @@ fn run(
         x.ffn_out.slice_mut(0..n * hidden),
         n * hidden,
     )?;
+    if lora.is_some() {
+        gufo_lora::device::check_lora_logits(
+            s,
+            logits.slice(0..n * vocab),
+            x.sampled.slice_mut(0..n),
+            n,
+            vocab,
+        )?;
+    }
     for (index, row) in rows.iter_mut().enumerate() {
         s.copy(
             logits.slice(index * vocab..(index + 1) * vocab),

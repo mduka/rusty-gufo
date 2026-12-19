@@ -68,6 +68,8 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             last_decode_unit: (Duration::ZERO, 0),
             retained: RefCell::new(Vec::new()),
             slot_metrics: metrics::metrics().slots(pool.capacity()),
+            active_lora_residents: Cell::new(0),
+            ordinary_remaining: Cell::new(0),
         };
         let failure = shared.clone();
         let worker = std::thread::Builder::new()
@@ -312,11 +314,16 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
         let align_frontier = (metadata.cache_prompt
             && self.pool.descriptor().capabilities.incremental_text_is_exact)
             .then_some(metadata.chat_template);
+        // The selection's cache inputs hash the model context's identities
+        // once, here (Gufo #1536).
+        let lora = RequestLora::new(metadata.lora, metadata.prompt_context.as_deref());
         let mut work = Box::new(Work {
             shared: shared.clone(),
             client_id,
             prompt,
             prompt_context: metadata.prompt_context,
+            lora,
+            counted_active_lora: false,
             cache_prompt: metadata.cache_prompt,
             cache_persist: metadata.cache_persist,
             cache_capture: metadata.cache_capture,

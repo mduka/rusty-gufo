@@ -12,10 +12,13 @@ that code took from llama.cpp is listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 ## Device code
 
 - `hip/` (`kernels`, `fast`, `q8_ops`, `dflash2`, `.hip` and `.hpp`):
-  Gufo's files byte for byte; `fast.hip` and `fast.hpp` are v0.41.0's
-  (#1618, `f51d1c48`: `PadRowsToF32` widens Q8_0 rows, so the decode
+  Gufo v0.43.0's files byte for byte. After v0.40.0, `fast` changed in
+  #1618 (`f51d1c48`: `PadRowsToF32` widens Q8_0 rows, so the decode
   kernels read Q8_0 sink and convolution projections from their F32
-  copies).
+  copies), and `fast` and `kernels` in #2070 (steering vectors fused into
+  the post-convolutions: `ConvResidArgs::steer_*`, `ConvResidSteerScales`,
+  and the steered `Conv`, `ConvStateUpdate`, `ConvStateCapture`, `ConvAdd`,
+  `MoeTail` and `MoeTailStateCapture`).
 - `vision/vision_image.hpp`: Gufo's file byte for byte.
 - `vision/vision_encoder.hip`: Gufo's file up to its host part, the kernels
   verbatim. The host driver (`VisionEncoder::Impl`, from `---- host` on)

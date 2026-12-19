@@ -36,6 +36,8 @@ drafter. As on the 27B, a request cancelled during its prompt keeps the
 prefill passes it completed for the next request. Thinking, reasoning
 controls, tool calls and sampling defaults follow the model's chat template
 as on the 27B ([reasoning controls](../../SERVER.md#reasoning-controls)).
+GGUF LoRA adapters and steering vectors apply as on the 27B
+([text adapters](../qwen3.8-27b/README.md#text-adapters)).
 
 ## Known limits
 

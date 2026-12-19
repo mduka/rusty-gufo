@@ -1,8 +1,9 @@
 # Inkling 2 Mini: checks
 
 The engine, drafter, vision encoder and serving runner run in Rust; the
-device code is Gufo v0.40.0's, which removed the DSpark drafter (#1573) and
-changed the prefill's arithmetic (#1589)
+device code is Gufo v0.43.0's: v0.40.0 removed the DSpark drafter (#1573)
+and changed the prefill's arithmetic (#1589), v0.43.0 fuses steering vectors
+into the post-convolutions (#2070), which stock steps call without them
 ([UPSTREAM](../../../../src/models/inkling2/UPSTREAM.md)).
 The C++ reference programs live in
 [`src/models/inkling2/tests/reference`](../../../../src/models/inkling2/tests/reference)
@@ -37,6 +38,14 @@ llama.cpp's converter, which writes them as Q8_0, decodes sessions in
 batches as one with BF16 ones does. Unsloth's GGUF stores them as BF16: its
 path and fixtures do not change.
 
+Routed down updates over the prefill's MoE route (`route_lora.rs`, Gufo
+#1964) equal gufo-lora's launcher on the same rows in pair order, bit for
+bit:
+
+```sh
+cargo test --profile gpu-test -p gufo-inkling2 --features gpu --test route_lora
+```
+
 ## Engine, cache, drafter and vision
 
 With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
@@ -51,7 +60,8 @@ With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
   capture and restore through the host's inventory adapter (rows in
   256-row pieces, also from inside the guard of a prefill step, on the
   streams of its transfer pool), layered and nested paused prefills,
-  in-pass checkpoints.
+  in-pass checkpoints, also of prefills under an expert adapter and under
+  a fused ablation vector (Gufo #1964, #2070).
 - `conformance.rs`: the engine through the host's conformance checks
   (`gufo-engine-runner`, feature `testing`), without a drafter and with
   DFlash2: checkpoints of 3, 1,031,
@@ -75,11 +85,22 @@ With `GUFO_INKLING2_MODEL`, `GUFO_INKLING2_MMPROJ`,
 - `dflash2_model.rs`: speculative decoding
   with DFlash2 equals plain decoding; batches equal lone proposals; the
   Q8_0 head path; `More`.
+- `text_lora.rs` (`text_lora_test.cpp` and the greedy runs of
+  `dflash2_lora_test.cpp`; Gufo #1537, #1964, #1978, #2070): generated
+  adapters over all 49 sites and an ablation vector change the prefill and
+  decode logits repeatably; adapted batched decodes and verification rows
+  equal lone decodes; prefills split at 511 or 512 tokens equal one call,
+  stock, adapted and steered; sessions of different selections share no
+  step;
+  greedy DFlash2 under the adapters equals adapted decoding; steering alone
+  runs the captured step with its terms fused, captured anew for another
+  coefficient; stock logits return without the adapters; the runner passes
+  the host's text adapter checks.
 
 ```sh
 cargo test --profile gpu-test -p gufo-inkling2 --features gpu,models \
   --test engine_model --test cache_model --test conformance --test spec_model \
-  --test vision_model --test dflash2_model
+  --test vision_model --test dflash2_model --test text_lora
 ```
 
 ## Results

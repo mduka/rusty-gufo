@@ -161,12 +161,33 @@ seed. Speed depends on acceptance and verification cost.
 
 **Text adapters**
 
-`--lora PATH`, `--lora-scaled PATH:SCALE` (a CSV row each, adapter IDs in
-argument order) and `--lora-init-without-apply` parse as in Gufo on
-`serve llm`, `prompt`, `chat` and `bench` (Gufo #1536), but no model of this
-build applies text LoRA adapters. A command line that names an adapter file fails
-to load with `PATH: runner does not support text LoRA`, exit status 1, before
-any weights load. `--lora-init-without-apply` alone registers nothing.
+`--lora PATH` (scale 1), `--lora-scaled PATH:SCALE`, `--steering-ablation
+PATH:SCALE` and `--steering-addition PATH:SCALE` register GGUF LoRA adapters
+and llama.cpp control vectors on `serve llm`, `prompt`, `chat` and `bench`
+(Gufo #1536, #1978). Each takes CSV rows; IDs start at zero in argument order
+across all four flags, and requests select a file by ID in their `lora` list
+([server guide](SERVER.md#text-adapters)). A field ends at its last colon;
+quote fields that contain commas. `--lora-init-without-apply` registers every
+file at a zero default scale; alone it registers nothing. Each factor pair
+may have rank 1 to 512.
+
+Dense Qwen (Qwen3.8 27B and the dense Qwen3.5 models) applies them
+([text adapters](models/qwen3.8-27b/README.md#text-adapters)); Inkling 2 Mini
+accepts token embedding, attention output and routed expert down factors
+and control vectors
+([text adapters](models/inkling-2-mini/README.md#text-adapters), Gufo #1537,
+#1978), and Qwen3.8-Flash-Next and Qwen4-35B-A3B apply them too
+([Flash-Next](models/qwen3.8-flash-next/README.md#text-adapters),
+[Qwen4](models/qwen4-35b-a3b/README.md#text-adapters)). For any other
+model a command line with an adapter file fails to load with
+`PATH: runner does not support text LoRA` (or `steering vectors`, for a
+control vector named first), exit status 1, before its weights load; Gufo
+loads the model first. `prompt`, `chat` and `bench` with adapters run the
+server's backend in-process with one session, at `--context` (0: the model's
+native context) for `prompt` and `chat` and the native context for `bench`;
+requests take the default scales. That benchmark runs single-axis workloads
+too, shows a rate without a timed interval as `n/a`, and fails when a run
+takes other token counts than requested.
 
 **Server limits (protecting the machine from clients)**
 

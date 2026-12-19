@@ -15,7 +15,9 @@ use std::time::Instant;
 use gufo_cli::prompt::{Request, TextCommand};
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::sampling::{SamplingConfig, SamplingOverrides, resolve_text_sampling};
-use gufo_core::text::{ChatMessage, ChatRole, ImagePart, ReasoningEffort, ReasoningOptions};
+use gufo_core::text::{
+    ChatMessage, ChatRole, ImagePart, ReasoningEffort, ReasoningOptions, TextModelRunner,
+};
 use gufo_hip::Stream;
 use gufo_qwen::chat_template::{encode_rendered, render, resolve_options};
 use gufo_qwen::vision::{Encoder, Prompt as VisionPrompt};
@@ -26,6 +28,7 @@ use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::mtp::{MtpDraft, MtpModel};
 use gufo_qwen35::verifier::{SpecExec, Verifier};
 use gufo_qwen35::{Engine as Target, Speculative};
+use gufo_serve::scheduled_backend::ScheduledBackend;
 use sha2::{Digest, Sha256};
 
 mod deepseek;
@@ -322,9 +325,13 @@ pub fn run(command: TextCommand, request: &Request) -> (ExitCode, bool) {
         );
         return (ExitCode::from(2), false);
     }
+    let lora = crate::text_lora::options(&request.lora);
     if command == TextCommand::Chat {
-        if let Some(code) = crate::text_lora::refuse(&o.model_path, &request.lora) {
+        if let Some(code) = crate::text_lora::refuse(&o.model_path, &lora) {
             return (code, false);
+        }
+        if lora.requested() {
+            return (run_adapted(&mut o, &lora, TextCommand::Chat), false);
         }
         return (run_chat(o), false);
     }
@@ -343,10 +350,59 @@ pub fn run(command: TextCommand, request: &Request) -> (ExitCode, bool) {
     if o.prompt_text.is_empty() && o.model_path.is_empty() {
         return (ExitCode::SUCCESS, true);
     }
-    if let Some(code) = crate::text_lora::refuse(&o.model_path, &request.lora) {
+    if let Some(code) = crate::text_lora::refuse(&o.model_path, &lora) {
         return (code, false);
     }
+    if lora.requested() {
+        return (run_adapted(&mut o, &lora, TextCommand::Prompt), false);
+    }
     (run_prompt(o), false)
+}
+
+/// `prompt` or `chat` with text adapters (`RunRunnerPrompt`,
+/// `RunRunnerChat`): the model's runner on the server's backend
+/// in-process, with one session of `--context` tokens (0: the model's
+/// native context); requests apply the adapters' default scales and, as
+/// without adapters, the model's recommended sampling (`RunPrompt` and
+/// `RunChat` resolve it for `opt.lora`).
+fn run_adapted(
+    o: &mut PromptOptions,
+    lora: &gufo_core::text::lora::TextLoraOptions,
+    command: TextCommand,
+) -> ExitCode {
+    let start = Instant::now();
+    resolve_sampling(o);
+    let o: &PromptOptions = o;
+    let speculative = match o.speculative() {
+        Ok(speculative) => speculative,
+        Err(message) => {
+            eprintln!("Error loading model '{}': {message}", o.model_path);
+            return ExitCode::from(1);
+        }
+    };
+    let load = crate::text_lora::AdaptedLoad {
+        model: &o.model_path,
+        max_context: o.max_context,
+        speculative: &speculative,
+        vision_model: &o.vision_model_path,
+        lora,
+    };
+    crate::text_lora::run_adapted(&load, start, &Adapted { options: o, command })
+}
+
+/// The adapted `prompt` or `chat` of [`run_adapted`].
+struct Adapted<'a> {
+    options: &'a PromptOptions,
+    command: TextCommand,
+}
+
+impl crate::text_lora::OnBackend for Adapted<'_> {
+    fn run<R: TextModelRunner + 'static>(&self, backend: &ScheduledBackend<R>) -> ExitCode {
+        match self.command {
+            TextCommand::Chat => loom::chat_on(backend, self.options),
+            TextCommand::Prompt => loom::prompt_on(backend, self.options),
+        }
+    }
 }
 
 /// Whether dense Qwen runs `options`' draft: none, DFlash2 or an MTP head.

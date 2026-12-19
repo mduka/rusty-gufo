@@ -73,17 +73,24 @@ impl Pass<'_> {
                 return Err("the norm's Q8_1 rows of a pending combine were replaced".into());
             }
             let same_rows = matches!(input, MixInput::Res(res_at) if res_at == p.res_at);
-            if normed && same_rows && p.n == n && !half_only && !no_f32 {
-                // The combine, both projections, SiLU and the epilogue in one
-                // launch.
-                self.ctx.route.xn_q8 = None;
-                return self.hc_mix_fused(m, p, with_inject);
+            // The combine, both projections, SiLU and the epilogue in one
+            // launch. A model's table may decline a steered mix: the combine
+            // and the mixer then run unfused, as without it (Gufo #2070).
+            if normed
+                && same_rows
+                && p.n == n
+                && !half_only
+                && !no_f32
+                && self.hc_mix_fused(m, p, with_inject)?
+            {
+                return Ok(());
             }
             // Another use of the mixer after all: run the combine that was
             // left, after the MoE epilogue it would have run.
             if p.moe {
                 self.pending_moe_epilogue(p.n)?;
             }
+            let (steer_v, steer_c, steer_a) = self.ctx.lora.fused_term(p.steer);
             launched(
                 k::hc_combine_q8_1(
                     self.ctx.stream,
@@ -98,6 +105,9 @@ impl Pass<'_> {
                     c.hidden_size,
                     c.hc_count,
                     eps,
+                    steer_v,
+                    steer_c,
+                    steer_a,
                 ),
                 "combine failed",
             )?;
@@ -409,7 +419,10 @@ impl Pass<'_> {
         )
     }
 
-    fn hc_mix_fused(&mut self, m: &Mixer, p: PendingCombine, with_inject: bool) -> Result<()> {
+    /// The pending combine `p` and mixer `m` in one launch
+    /// (`hc_mix_q8_fused`): false, with nothing launched, when the model's
+    /// table declines a steered mix.
+    fn hc_mix_fused(&mut self, m: &Mixer, p: PendingCombine, with_inject: bool) -> Result<bool> {
         let c = self.c().clone();
         let w = self.w;
         let r = p.row;
@@ -441,6 +454,7 @@ impl Pass<'_> {
         let xn_q8 = xn_q8.slice_mut(0..k::q8_1_bytes(p.n as usize, w.hc));
         let stream = self.ctx.stream;
         let ops = self.ctx.ops;
+        let (steer_v, steer_c, steer_a) = self.ctx.lora.fused_term(p.steer);
         let result = if p.moe {
             // The MoE epilogue the combine waits for, as the launch's first
             // phase (`HcFusedMix::moe_out`).
@@ -480,6 +494,9 @@ impl Pass<'_> {
                 self.s.hc_fused_state.as_mut_slice(),
                 ops.hc_mix_q8_fused_state_words,
                 p.n,
+                steer_v,
+                steer_c,
+                steer_a,
                 inject_len,
             )
         } else {
@@ -510,10 +527,19 @@ impl Pass<'_> {
                 self.s.hc_fused_state.as_mut_slice(),
                 ops.hc_mix_q8_fused_state_words,
                 p.n,
+                steer_v,
+                steer_c,
+                steer_a,
                 inject_len,
             )
         };
+        if p.steer.is_some() && matches!(result, Ok(gufo_hip::Launch::Unsupported)) {
+            // The norm's slot and its rows stay as the combine left them.
+            self.ctx.stage.q8_slot = mixed_slot;
+            return Ok(false);
+        }
         launched(result, "fused HC mixer failed")?;
+        self.ctx.route.xn_q8 = None;
         self.ctx.route.inject_fused = None;
         self.ctx.stage.q8t_src = None;
         self.ctx.stage.half_src = None;
@@ -532,7 +558,7 @@ impl Pass<'_> {
                 p.n,
             )?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The decode mixer epilogue that also writes `mixed` as Q8_1 rows: their
@@ -607,6 +633,9 @@ impl Pass<'_> {
                 }
                 _ => false,
             };
+        // The steering term of the write this combine reads (a pass that
+        // fuses its steering, Gufo #2070).
+        let steer = self.ctx.route.steer.take();
         let moe_vec = std::mem::take(&mut self.ctx.route.moe_vec_pending);
         if moe_vec && !fuse_next {
             self.pending_moe_epilogue(n)?;
@@ -666,6 +695,7 @@ impl Pass<'_> {
                 // The previous combine's deferred residual update comes first.
                 let fused_w = fused_inject.filter(|_| deferred);
                 let res16 = self.s.res16.as_mut().filter(|_| res16_ok).map(|b| at_mut(b, r * w.hc));
+                let (steer_v, steer_c, steer_a) = self.ctx.lora.fused_term(steer);
                 let fused = if deferred {
                     k::hc_combine_moe_f16_prior(
                         stream,
@@ -690,6 +720,9 @@ impl Pass<'_> {
                         fused_w,
                         res16,
                         res16_in,
+                        steer_v,
+                        steer_c,
+                        steer_a,
                         inject_rows,
                     )
                 } else {
@@ -713,6 +746,9 @@ impl Pass<'_> {
                         eps,
                         res16,
                         res16_in,
+                        steer_v,
+                        steer_c,
+                        steer_a,
                     )
                 }
                 .map_err(launch_error("fused MoE combine"))?;
@@ -785,10 +821,13 @@ impl Pass<'_> {
                 // (42 MB at 4,096 tokens) instead of this combine writing the
                 // residual and the next reading it back (168 MB each).
                 let res16 = self.s.res16.as_ref().filter(|_| read16).map(|b| at(b, r * w.hc));
+                // A steered row is stored back for the combine that settles
+                // the update.
+                let (steer_v, steer_c, steer_a) = self.ctx.lora.fused_term(steer);
                 let deferring = k::hc_combine_f16_deferred(
                     stream,
                     at_mut(&mut self.s.res, r * w.hc),
-                    at(&self.s.block_out, r * w.hidden),
+                    at_mut(&mut self.s.block_out, r * w.hidden),
                     at_mut(&mut self.s.inject, inject_at),
                     parts,
                     gamma.view(),
@@ -801,6 +840,9 @@ impl Pass<'_> {
                     at_mut(&mut self.s.hc_defer_w, defer_at),
                     fused_inject,
                     res16,
+                    steer_v,
+                    steer_c,
+                    steer_a,
                     inject_rows,
                 )
                 .map_err(launch_error("deferred combine"))?;
@@ -810,6 +852,7 @@ impl Pass<'_> {
                     return Ok(());
                 }
             }
+            let (steer_v, steer_c, steer_a) = self.ctx.lora.fused_term(steer);
             return k::hc_combine_f16(
                 stream,
                 at_mut(&mut self.s.res, r * w.hc),
@@ -823,6 +866,9 @@ impl Pass<'_> {
                 hidden,
                 streams,
                 eps,
+                steer_v,
+                steer_c,
+                steer_a,
             )
             .map_err(launch_error("combine"));
         }
@@ -843,6 +889,7 @@ impl Pass<'_> {
                 n,
                 xn_slot: slot,
                 moe: moe_vec,
+                steer,
             });
             return Ok(());
         }
@@ -850,7 +897,10 @@ impl Pass<'_> {
             && self.ctx.q8_vector(down, n)
             && down.cols == streams * hidden
         {
-            let (slot, rows_q8) = self.ctx.claim_q8(n, down.cols);
+            let (slot, _) = self.ctx.claim_q8(n, down.cols);
+            let rows_q8 = self.ctx.stage.x_q8[slot]
+                .slice_mut(0..k::q8_1_bytes(n as usize, down.cols as usize));
+            let (steer_v, steer_c, steer_a) = self.ctx.lora.fused_term(steer);
             let fused = k::hc_combine_q8_1(
                 stream,
                 at_mut(&mut self.s.res, r * w.hc),
@@ -864,6 +914,9 @@ impl Pass<'_> {
                 hidden,
                 streams,
                 eps,
+                steer_v,
+                steer_c,
+                steer_a,
             )
             .map_err(launch_error("combine"))?;
             if fused == gufo_hip::Launch::Launched {
@@ -872,6 +925,7 @@ impl Pass<'_> {
                 return Ok(());
             }
         }
+        let (steer_v, steer_c, steer_a) = self.ctx.lora.fused_term(steer);
         k::hc_combine(
             stream,
             at_mut(&mut self.s.res, r * w.hc),
@@ -885,6 +939,9 @@ impl Pass<'_> {
             streams,
             eps,
             false,
+            steer_v,
+            steer_c,
+            steer_a,
         )
         .map_err(launch_error("combine"))
     }

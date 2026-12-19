@@ -80,6 +80,41 @@ but AR and speculation need not share the same-seed sequence. See the
 [quality contract](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/QUALITY.md). Thinking/template controls and HTTP
 sampling defaults are described in [the server guide](../../SERVER.md#reasoning-controls).
 
+## Text adapters
+
+Load a GGUF LoRA with `gufo serve llm --model "$MODEL" --lora adapter.gguf`,
+or a llama.cpp control vector with `--steering-ablation PATH:SCALE` or
+`--steering-addition PATH:SCALE` (Gufo #1536, #1978). Add
+`--lora-init-without-apply` to start with stock defaults; a request then
+selects the first file with `"lora":[{"id":0,"scale":1}]`. Several files may
+update the same projection; they apply in registration order. Request and
+default scales, and how selections share the cache and passes, are in the
+[server guide](../../SERVER.md#text-adapters).
+
+Both Q4 and Q8 accept dense factors for attention (`attn_q`, `attn_k`,
+`attn_v`, `attn_output`), recurrent layers (`attn_qkv`, `attn_gate`,
+`ssm_alpha`, `ssm_beta`, `ssm_out`) and the FFN (`ffn_gate`, `ffn_up`,
+`ffn_down`), at ranks 1 to 512. Gate and up updates apply before SwiGLU;
+a layer with either runs those projections apart from the activation. Use the
+base GGUF's tensor layout, as in llama.cpp: in `attn_q` each head's query and
+output gate are interleaved, and the recurrent value heads keep the ordinary
+converter's tiled order. Files that target other tensors are refused, and so
+are Hadamard-folded checkpoints, whose residual basis is rotated.
+
+Ablation removes each layer's unit direction from both of its residual
+writes (attention or recurrent output and FFN down); addition adds the scaled
+vector to the FFN down write, which matches llama.cpp `--control-vector`.
+
+Each registered file holds its factors in device memory, even at scale zero.
+A factor tensor that fits F16 is rounded to it (ties to even), so adapted
+output can differ slightly from FP32 factors; F16 files are stored exactly.
+Adapted requests run eagerly; a selection of steering vectors alone keeps the
+captured decode step with its terms baked in, captured apart from stock. The
+DFlash2 drafter keeps its own weights and the adapted target verifies its
+blocks. Without a registered adapter, a server reserves nothing for them;
+the first LoRA file adds a 128 KiB rank scratch that every session shares
+(Gufo reserves it in every session).
+
 ## Images
 
 Use the matching `mmproj-BF16.gguf` beside the target or pass `--mmproj PATH`.

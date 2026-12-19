@@ -440,14 +440,18 @@ pub enum ForwardMode {
 }
 
 /// The bit of a graph key that says whether the session has an mRoPE
-/// table (decode and MTP graphs share the cache; bits 0 to 35, 37, 40 to 46
-/// and 48 to 50 carry their other launch-shaping inputs).
+/// table (decode and MTP graphs share the cache; bits 0 to 35, 37, 38, 40
+/// to 46 and 48 to 50 carry their other launch-shaping inputs).
 pub(crate) const ROPE_KEY_BIT: u32 = 36;
 /// Graph key bit of a chained forward pass (Gufo's bit 36), and the first of
 /// the three bits that hold its rollback row count, which its launches
 /// pass.
 const CHAIN_KEY_BIT: u32 = 37;
 const CHAIN_ROWS_KEY_SHIFT: u32 = 48;
+/// Graph key bit of a target pass whose steering-only plan folds into the
+/// combines (Gufo's bit 37, #2070): its graphs bake the plan's terms
+/// (`Session::steer_graph_identity`).
+const STEER_KEY_BIT: u32 = 38;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionMode {
@@ -575,6 +579,9 @@ pub(crate) struct Core {
     /// The DFlash2 feature rows (`Options::dflash2_layers`), `None` without
     /// a drafter.
     pub dflash: Option<DflashCapture>,
+    /// The adapter plan of the target pass in progress and what its sites
+    /// need (`pass_lora_`, Gufo #1538); without a plan every site is stock.
+    pub lora: crate::lora::PassAdapters,
 }
 
 /// The n-gram rows of the next prefill chunk, read while this chunk's layers
@@ -1098,6 +1105,7 @@ impl Executor {
                 checkpoints: Default::default(),
                 wide,
                 dflash,
+                lora: crate::lora::PassAdapters::default(),
             },
         };
         executor.calibrate_decode_overlap()?;
@@ -1263,6 +1271,25 @@ impl Executor {
 
     pub fn stream(&self) -> &Stream {
         &self.stream
+    }
+
+    /// Allocates the adapter scratch shared by every session's passes once,
+    /// at the first registration: the rank vectors of small-row updates and
+    /// a nonfinite flag per logit row of any adapted pass.
+    pub fn ensure_lora_scratch(&mut self) -> Result<(), String> {
+        let rows = self.core.options.max_logit_rows.max(crate::batch::MAX_BATCH_ROWS);
+        self.core.lora.ensure_scratch(&self.stream, rows)
+    }
+
+    /// Allocates the routed IDs a row window past row 0 copies for its
+    /// half-route routed down update once, for the widest row set: the
+    /// first LoRA registration on a model with routed expert down sites.
+    pub fn ensure_lora_window_ids(&mut self) -> Result<(), String> {
+        let core = &mut self.core;
+        let widest = core.wide.as_ref().and_then(|wide| wide.passes.rows.last().copied());
+        let rows = widest.unwrap_or(0).max(core.widths.scratch_rows as u32) as usize;
+        let spec = core.s.ids.spec();
+        core.lora.ensure_window_ids(&self.stream, rows * core.widths.used, spec)
     }
 
     pub fn has_mtp(&self) -> bool {
@@ -2068,6 +2095,25 @@ impl Executor {
             checkpoints,
             next,
         )?;
+        // The trunk layers apply the session's adapter plan (`PassLora`,
+        // Gufo #1538); it stays lent through the draft block's catch-up,
+        // which takes none of it.
+        self.core.lora.lend(session.lora.take(), true);
+        let result = self.forward_planned(session, &plan, tokens, logits, checkpoints);
+        session.lora = self.core.lora.take();
+        result
+    }
+
+    /// [`Executor::forward_on_set`] once planned, with the session's adapter
+    /// plan lent to the core.
+    fn forward_planned(
+        &mut self,
+        session: &mut Session,
+        plan: &ForwardPlan,
+        tokens: &[i32],
+        logits: Option<&mut [f32]>,
+        checkpoints: &mut [PrefillCheckpoint],
+    ) -> Result<(), String> {
         let c = self.config().clone();
         let graph = plan.graph;
         let key = plan.key;
@@ -2123,7 +2169,7 @@ impl Executor {
         if graph && !plan.body.speculative && n == 1 {
             self.prefetch_step();
         }
-        self.finish_forward(session, &plan, tokens, logits, checkpoints)
+        self.finish_forward(session, plan, tokens, logits, checkpoints)
     }
 
     /// Checks a forward's arguments and prepares the session and the n-gram
@@ -2251,7 +2297,28 @@ impl Executor {
         // Decode-sized batches replay as graphs; a pooling backlog (the
         // first batch past the budget) needs the wider eager grid.
         let graph_pool_grid = n / c.compress_ratio + 1;
-        let graph = !prefill && n <= VEC_BATCH && pool_grid <= graph_pool_grid;
+        // A target under a request adapter plan runs eagerly (Gufo #1538),
+        // unless the plan only steers and its terms fold into the combines:
+        // those graphs carry their own key bit and bake the plan's terms
+        // (Gufo #2070).
+        let fused_steer = session
+            .lora
+            .as_ref()
+            .is_some_and(|plan| crate::lora::fuses_steering(plan) && plan.steering_only());
+        let graph = (session.lora.is_none() || fused_steer)
+            && !prefill
+            && n <= VEC_BATCH
+            && pool_grid <= graph_pool_grid;
+        if fused_steer
+            && let Some(identity) = session
+                .lora
+                .as_ref()
+                .map(gufo_lora::device::DeviceLoraPlan::steering_graph_identity)
+            && session.steer_graph_identity != identity
+        {
+            session.graphs.retain(|key| key & (1 << STEER_KEY_BIT) == 0);
+            session.steer_graph_identity = identity;
+        }
         let download = logits_len.is_some();
         // A session's first image creates its mRoPE table, which the
         // attention launches then read: graphs from before it do not apply.
@@ -2264,6 +2331,7 @@ impl Executor {
             | (u64::from(download) << 34)
             | (u64::from(session.vision.rope().is_some()) << ROPE_KEY_BIT)
             | (u64::from(chain.is_some()) << CHAIN_KEY_BIT)
+            | (u64::from(fused_steer) << STEER_KEY_BIT)
             | (chain_rows << CHAIN_ROWS_KEY_SHIFT);
         Ok(ForwardPlan {
             body: Body {
@@ -2305,6 +2373,17 @@ impl Executor {
             Some(words) => session.chain.end(words, n, plan.body.speculative),
             None => session.chain.stored(),
         }
+        // An adapted pass fails whole when any of its logit rows is not
+        // finite (`ReadLoraStatus`), a checkpoint's included.
+        let adapted = self.core.lora.plan.is_some();
+        if adapted && n_logits > 0 {
+            let vocab = c.vocab_size;
+            let Core { s, lora, .. } = &mut self.core;
+            let rows = s.logits.slice(0..(n_logits * vocab) as usize);
+            if lora.nonfinite_rows(&self.stream, rows, n_logits, vocab)?.contains(&true) {
+                return Err(crate::lora::NONFINITE_LOGITS.into());
+            }
+        }
         for checkpoint in checkpoints {
             let storage = self
                 .core
@@ -2315,6 +2394,9 @@ impl Executor {
             self.stream
                 .download(storage.logits(), &mut checkpoint.logits)
                 .map_err(|e| format!("checkpoint logits: {e}"))?;
+            if adapted && checkpoint.logits.iter().any(|v| !v.is_finite()) {
+                return Err(crate::lora::NONFINITE_LOGITS.into());
+            }
         }
         if let Some(logits) = logits {
             if logits.len() < (n_logits * c.vocab_size) as usize {
@@ -2429,7 +2511,10 @@ impl Executor {
         if let Some(wide) = &pass.wide {
             self.core.use_wide(wide.set);
         }
+        // Each group applies the session's adapter plan (`PassLora`).
+        self.core.lora.lend(session.lora.take(), true);
         let result = self.run_layers(session, pass);
+        session.lora = self.core.lora.take();
         if !matches!(result, Ok(false)) {
             self.core.route.prefill = false;
             self.core.prefetch.next = None;
@@ -2512,7 +2597,11 @@ impl Executor {
         let result = if pass.next_layer < self.config().num_layers {
             Err("the layered pass has not run its last layer".into())
         } else {
-            self.finish_forward(session, &pass.plan, &pass.tokens, logits, checkpoints)
+            self.core.lora.lend(session.lora.take(), true);
+            let result =
+                self.finish_forward(session, &pass.plan, &pass.tokens, logits, checkpoints);
+            session.lora = self.core.lora.take();
+            result
         };
         if result.is_err() {
             self.settle_failed_pass();
@@ -3053,6 +3142,7 @@ impl Core {
         self.route.inject_fused = None;
         // A cancelled pass may have left one.
         self.route.pending_combine = None;
+        self.route.steer = None;
         self.route.batch_mixer_rows = false;
     }
 
@@ -3110,6 +3200,7 @@ impl Core {
                 yarn: self.yarn,
                 decode_overlap: self.decode_overlap,
                 decode_prefetch: self.decode_prefetch,
+                lora: &mut self.lora,
             },
             s: &mut self.s,
             host: &mut self.host,
@@ -3126,6 +3217,7 @@ impl Core {
             weights_ahead: None,
             mix_next: None,
             dflash: self.dflash.as_mut(),
+            lora_layer: None,
         }
     }
 
@@ -3326,6 +3418,8 @@ impl Core {
                 ..
             } = session;
             let mut pass = self.pass(stream, 0);
+            // The trunk layer's sites take the pass's adapter plan.
+            pass.lora_layer = Some(il);
             // The last layer's row windows, the head and PLE read F32 rows.
             if last || c.is_ple_layer(il) {
                 pass.ensure_res32(n)?;
@@ -3356,6 +3450,8 @@ impl Core {
                                 && l.alpha_beta.format() == gufo_formats::GgmlType::F16
                                 && l.alpha_beta.cols == ssm_in.cols
                         })
+                        // Adapted input projections read the F32 rows.
+                        && !pass.has_mixer_input_lora(true)
                 }
                 Block::Attention(_) => false,
             };
@@ -3453,7 +3549,11 @@ impl Core {
             };
             let next_mixer = next_norm.is_some().then(|| &model.layers[il as usize + 1].hc_attn);
             let next_inject = next_mixer.and_then(inject_weights);
+            // Each row window's FFN combine reads the mixer write: give every
+            // one the write's steering term (Gufo #2070).
+            let mixer_steer = pass.ctx.route.steer;
             for (first, end) in finish_windows(n, skipped, &b.checkpoints) {
+                pass.ctx.route.steer = mixer_steer;
                 if skipped != 0 {
                     // Each window keeps the mixer's inject stride.
                     let inject_parts = pass.ctx.route.inject_parts as usize;
@@ -3465,17 +3565,21 @@ impl Core {
                 }
                 let rows = end - first;
                 // When the FFN combine fuses the MoE epilogue, this combine
-                // may leave its residual update to it.
+                // may leave its residual update to it; a pass that keeps its
+                // outputs leaves none (`MoeDefersEpilogue`).
                 let moe = &layer.moe;
-                pass.ctx.route.defer_residual = pass.wmma_experts(moe, rows);
+                pass.ctx.route.defer_residual =
+                    !pass.keeps_outputs() && pass.wmma_experts(moe, rows);
                 // The wide FFN then reads the mix only through its F16 rows
                 // (router, routed experts) and tiled Q8 rows (shared expert).
+                // Shared gate and up updates read the F32 rows.
                 let no_f32 = pass.ctx.route.prefill
                     && pass.ctx.route.defer_residual
                     && rows <= pass.ctx.max_batch
                     && moe.router.format() == gufo_formats::GgmlType::F16
                     && moe.shexp_gate.format() == gufo_formats::GgmlType::Q8_0
-                    && moe.shexp_up.format() == gufo_formats::GgmlType::Q8_0;
+                    && moe.shexp_up.format() == gufo_formats::GgmlType::Q8_0
+                    && !pass.shared_inputs().any();
                 // Each combine also norms the residual for the mixer after it,
                 // unless PLE rewrites the residual first.
                 pass.combine(

@@ -125,6 +125,9 @@ pub(super) struct ComponentRequest<R: TextModelRunner> {
     pub(super) pending_selection: Option<TextDecodeSelection>,
     sampler: R::Sampler,
     context: Option<Arc<R::PromptContext>>,
+    /// The request's adapter selection (`Request::Impl::lora`, Gufo #1536):
+    /// its cache inputs key the prompt in place of `context`'s.
+    lora: RequestLora,
     retain_fallback: bool,
     overlap_snapshots: bool,
     /// Where the branching fallback was taken; zero before.
@@ -205,6 +208,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         prompt: Vec<Token>,
         sampling: &SamplingConfig,
         context: Option<Arc<R::PromptContext>>,
+        lora: RequestLora,
         cache_prefix_tokens: usize,
         shared_prefix_tokens: usize,
         overlap_snapshots: bool,
@@ -238,6 +242,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             pending_selection: None,
             sampler,
             context,
+            lora,
             retain_fallback: cache_prefix_tokens != 0,
             overlap_snapshots,
             fallback_position: 0,
@@ -512,8 +517,14 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         self.decode_ready
     }
 
+    /// The input identity of the prompt's first `token_count` tokens in the
+    /// cache (`InputIdentity`): the selection's cache inputs for an adapted
+    /// request, else the context's.
     pub(super) fn input_identity(&self, token_count: usize) -> &[u8] {
-        self.context.as_ref().map_or(&[], |c| c.cache_identity_for(token_count))
+        match self.lora.inputs() {
+            Some(inputs) => inputs.cache_identity_for(token_count),
+            None => self.context.as_ref().map_or(&[], |c| c.cache_identity_for(token_count)),
+        }
     }
 
     /// The lease's report, with the tokens this request prefilled

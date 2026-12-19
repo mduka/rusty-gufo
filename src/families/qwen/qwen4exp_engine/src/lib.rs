@@ -25,6 +25,7 @@ pub mod executor;
 mod forward;
 pub mod llm_engine;
 pub mod lookup;
+pub mod lora;
 pub mod model_traits;
 pub mod mtp;
 pub mod ngram;

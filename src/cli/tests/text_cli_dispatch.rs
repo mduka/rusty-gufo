@@ -160,19 +160,26 @@ fn raw_prompts_refuse_images() {
     assert!(stderr.starts_with("Error: --raw cannot be used with --image\n"), "{stderr}");
 }
 
-/// Text adapters (Gufo #1536): no runner of this build registers them, so
-/// `--lora` and `--lora-scaled` fail to load as Gufo's registry fails a
-/// runner without the capability, naming the first adapter, exit 1, before
-/// anything loads. The apply flag alone registers nothing and keeps the
-/// driver, whose `--context` refusal follows.
+/// Text adapters (Gufo #1536, #1978): only dense Qwen's runner registers
+/// them, so for another model `--lora`, `--lora-scaled` and the steering
+/// options fail to load as Gufo's registry fails a runner without the
+/// capability, naming the first file by its kind, exit 1, before anything
+/// loads. The apply flag alone registers nothing and keeps the driver,
+/// whose `--context` refusal follows.
 #[test]
 fn text_adapters_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let model = mtp_gguf(dir.path(), true);
-    let refusal =
-        format!("Error loading model '{model}': a.gguf: runner does not support text LoRA\n");
+    let refusal = |what: &str| format!("Error loading model '{model}': {what}\n");
     for command in ["prompt", "chat", "bench"] {
-        for adapters in [&["--lora", "a.gguf,b.gguf"][..], &["--lora-scaled", "a.gguf:0.5"]] {
+        for (adapters, what) in [
+            (&["--lora", "a.gguf,b.gguf"][..], "a.gguf: runner does not support text LoRA"),
+            (&["--lora-scaled", "a.gguf:0.5"], "a.gguf: runner does not support text LoRA"),
+            (
+                &["--steering-addition", "s.gguf:0.5", "--lora", "a.gguf"],
+                "s.gguf: runner does not support steering vectors",
+            ),
+        ] {
             let mut args = vec![command, "--model", &model];
             args.extend(adapters);
             if command == "prompt" {
@@ -181,7 +188,7 @@ fn text_adapters_are_refused() {
             let output = Command::new(env!("CARGO_BIN_EXE_gufo")).args(&args).output().unwrap();
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
-            assert!(stderr.ends_with(&refusal), "{args:?}: {stderr}");
+            assert!(stderr.ends_with(&refusal(what)), "{args:?}: {stderr}");
         }
     }
     for command in ["prompt", "chat"] {

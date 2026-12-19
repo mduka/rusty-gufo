@@ -223,6 +223,30 @@ probes = [
 ]
 
 [[launcher]]
+name = "steer_residual_rms_norm"
+cpp = "LaunchSteerResidualRMSNormFlat"
+returns = "void"
+doc = "One row: `hidden += steer(update)` with the steering term (v, coefficient, ablate) of the update's write, then `out = RMSNorm(hidden) * weight`, in one block; bit for bit `steer`, `residual_add` and `rms_norm`. `update` is unchanged."
+params = [
+  { name = "hidden", kind = "inout", elem = "f32", len = "dim" },
+  { name = "update", kind = "in", elem = "f32", len = "dim" },
+  { name = "v", kind = "in", elem = "f32", len = "dim" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "weight", kind = "in", elem = "f32", len = "dim" },
+  { name = "out", kind = "out", elem = "f32", len = "dim" },
+  { name = "dim", kind = "scalar", type = "usize" },
+  { name = "eps", kind = "scalar", type = "f32" },
+]
+probes = [
+  # The 27B's row in registers, and the strided form.
+  { coefficient = 0.75, ablate = true, dim = 5120, eps = 1e-6 },
+  { coefficient = 1.5, ablate = false, dim = 5120, eps = 1e-6 },
+  { coefficient = 0.75, ablate = true, dim = 2304, eps = 1e-6 },
+  { coefficient = 1.5, ablate = false, dim = 17, eps = 1e-6 },
+]
+
+[[launcher]]
 name = "unpack_qg"
 cpp = "LaunchUnpackQG"
 returns = "void"
@@ -1148,6 +1172,25 @@ params = [
   { name = "gate", kind = "in", elem = "f32", len = "batch * k" },
   { name = "up", kind = "in", elem = "f32", len = "batch * k" },
   { name = "q8_out", kind = "out", elem = "bytes", len = "((batch + 15) / 16) * (k / 32) * 640" },
+  { name = "batch", kind = "scalar", type = "usize" },
+  { name = "k", kind = "scalar", type = "usize" },
+]
+probes = [
+  { batch = 20, k = 17408 },
+  { batch = 1, k = 32 },
+]
+
+[[launcher]]
+name = "swiglu_quantize_q8_1_with_primal"
+cpp = "LaunchSwiGLUQuantizeQ8_1WithPrimal"
+returns = "void"
+doc = "`batched_swiglu_quantize_q8_1` that also stores the FP32 activation an adapter's down update reads (Gufo #1536)."
+requires = ["k % 32 == 0"]
+params = [
+  { name = "gate", kind = "in", elem = "f32", len = "batch * k" },
+  { name = "up", kind = "in", elem = "f32", len = "batch * k" },
+  { name = "q8_out", kind = "out", elem = "bytes", len = "((batch + 15) / 16) * (k / 32) * 640" },
+  { name = "primal", kind = "out", elem = "f32", len = "batch * k" },
   { name = "batch", kind = "scalar", type = "usize" },
   { name = "k", kind = "scalar", type = "usize" },
 ]

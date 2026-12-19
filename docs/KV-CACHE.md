@@ -889,6 +889,14 @@ Anything that changes the token prefix. In practice:
   must be saved on warm hits too; retaining only the old resume point caused
   cache reuse to stop advancing for the rest of the session. See Gufo #335.
 
+- **Text adapter selection** — each selection of LoRA adapters and steering
+  vectors with their scales ([text adapters](SERVER.md#text-adapters))
+  caches its prompts apart from stock and from other selections: another
+  selection never matches, aligns to or restores its live frontiers,
+  checkpoints or disk records. A replayed answer aligns only to a frontier
+  sampled with the same selection, and `cache_capture: false` restores only
+  from its own selection's checkpoints (Gufo #1536).
+
 These do **not** invalidate reuse **(measured)**: changing `temperature`,
 `top_p`, `seed`, `max_tokens`, penalties or `stop` between turns; streaming
 versus not, which reuse identically and interoperate within one conversation.

@@ -16,12 +16,14 @@ use std::time::Instant;
 use gufo_cli::bench::Request;
 use gufo_core::gguf::{Gguf, open_error};
 use gufo_core::sampling::SamplingConfig;
+use gufo_core::text::TextModelRunner;
 use gufo_hip::GgmlType;
 use gufo_qwen35::dflash::DFlash;
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::mtp::{MtpDraft, MtpModel};
 use gufo_qwen35::speculative::SpeculativeState;
 use gufo_qwen35::{Engine, Snapshot, Speculative};
+use gufo_serve::scheduled_backend::ScheduledBackend;
 use sha2::{Digest, Sha256};
 
 use crate::exit::ExitCode;
@@ -378,10 +380,47 @@ pub fn run(request: &Request) -> (ExitCode, bool) {
         eprintln!("Error: --model <PATH> is required");
         return (ExitCode::from(2), false);
     }
-    if let Some(code) = crate::text_lora::refuse(&cli.model_path.borrow(), &request.lora) {
+    let lora = crate::text_lora::options(&request.lora);
+    if let Some(code) = crate::text_lora::refuse(&cli.model_path.borrow(), &lora) {
         return (code, false);
     }
+    if lora.requested() {
+        return (run_adapted(&cli, &lora), false);
+    }
     (run_model(cli), false)
+}
+
+/// `bench` with text adapters (`RunRunnerBench` with `opt.lora`): the
+/// model's runner on the server's backend in-process with one session at
+/// the model's native context; each run must take the requested token
+/// counts.
+fn run_adapted(cli: &CliOptions, lora: &gufo_core::text::lora::TextLoraOptions) -> ExitCode {
+    let start = Instant::now();
+    let model = cli.model_path.borrow().clone();
+    let speculative = match cli.speculative() {
+        Ok(speculative) => speculative,
+        Err(message) => {
+            eprintln!("Error loading model '{model}': {message}");
+            return ExitCode::from(1);
+        }
+    };
+    let load = crate::text_lora::AdaptedLoad {
+        model: &model,
+        max_context: 0,
+        speculative: &speculative,
+        vision_model: "",
+        lora,
+    };
+    crate::text_lora::run_adapted(&load, start, &Adapted(cli))
+}
+
+/// The adapted `bench` of [`run_adapted`].
+struct Adapted<'a>(&'a CliOptions);
+
+impl crate::text_lora::OnBackend for Adapted<'_> {
+    fn run<R: TextModelRunner + 'static>(&self, backend: &ScheduledBackend<R>) -> ExitCode {
+        loom::bench_on(backend, self.0)
+    }
 }
 
 /// `RunBench` once the options are checked.

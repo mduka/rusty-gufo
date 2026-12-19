@@ -14,6 +14,10 @@ gpu = []
 [dependencies]
 gufo-hip.workspace = true
 
+[dev-dependencies]
+# The eager steering kernel the fused steered norm is checked against.
+gufo-lora-kernels.workspace = true
+
 [build-dependencies]
 gufo-kernel-build.workspace = true
 

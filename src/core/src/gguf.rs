@@ -10,6 +10,27 @@ use std::collections::HashMap;
 
 use gufo_formats::GgmlType;
 
+/// Host memory the descriptors of one file may take (`kDescriptorBudget`).
+const DESCRIPTOR_BUDGET: usize = 128 << 20;
+
+/// GGUF metadata value types (`GgufValueType`), as [`Gguf::value_type`]
+/// reports them.
+pub mod value_type {
+    pub const UINT8: u32 = 0;
+    pub const INT8: u32 = 1;
+    pub const UINT16: u32 = 2;
+    pub const INT16: u32 = 3;
+    pub const UINT32: u32 = 4;
+    pub const INT32: u32 = 5;
+    pub const FLOAT32: u32 = 6;
+    pub const BOOL: u32 = 7;
+    pub const STRING: u32 = 8;
+    pub const ARRAY: u32 = 9;
+    pub const UINT64: u32 = 10;
+    pub const INT64: u32 = 11;
+    pub const FLOAT64: u32 = 12;
+}
+
 /// What the C++ reader's descriptors may take and what it charges for each
 /// (`kDescriptorBudget`; `sizeof(GgufMetadataValue) + 64`,
 /// `sizeof(GgufTensorInfo) + 128` and `sizeof(std::string_view)` per string
@@ -17,7 +38,7 @@ use gufo_formats::GgmlType;
 /// whose tensors an extension would size, then refuses them with the same
 /// message when no extension takes the model.
 const LIMITS: gufo_gguf::Limits = gufo_gguf::Limits {
-    budget: 128 << 20,
+    budget: DESCRIPTOR_BUDGET,
     metadata_entry_bytes: 40 + 64,
     tensor_entry_bytes: 80 + 128,
     string_item_bytes: 16,
@@ -60,7 +81,8 @@ impl Tensor<'_> {
 pub struct Gguf<'a> {
     pub version: u32,
     pub alignment: u64,
-    metadata: HashMap<&'a [u8], Value<'a>>,
+    /// Each value with its GGUF value type, as the C++ reader keeps it.
+    metadata: HashMap<&'a [u8], (u32, Value<'a>)>,
     tensors: Vec<Tensor<'a>>,
     index: HashMap<&'a str, usize>,
 }
@@ -69,7 +91,7 @@ pub struct Gguf<'a> {
 /// array's items before its entry, then the checked tensors.
 #[derive(Default)]
 struct Builder<'a> {
-    metadata: HashMap<&'a [u8], Value<'a>>,
+    metadata: HashMap<&'a [u8], (u32, Value<'a>)>,
     /// The array the blocks so far hold.
     array: Option<Value<'a>>,
     tensor_count: usize,
@@ -133,7 +155,7 @@ impl<'a> gufo_gguf::Sink<'a> for Builder<'a> {
     fn metadata(
         &mut self,
         key: &'a [u8],
-        _: u32,
+        value_type: u32,
         value: gufo_gguf::Value<'a>,
     ) -> Result<(), gufo_gguf::Stopped> {
         use gufo_gguf::Value as Parsed;
@@ -145,7 +167,7 @@ impl<'a> gufo_gguf::Sink<'a> for Builder<'a> {
             Parsed::String(value) => Value::Str(value),
             Parsed::Array(..) => self.array.take().ok_or(gufo_gguf::Stopped)?,
         };
-        self.metadata.insert(key, value);
+        self.metadata.insert(key, (value_type, value));
         Ok(())
     }
 
@@ -191,9 +213,37 @@ impl<'a> Gguf<'a> {
     /// Parses the header, metadata and tensor index of a whole GGUF file
     /// (`GgufReader::ParseHeaders`); the error is the C++ reader's message.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, String> {
+        Self::parse_with(bytes, &LIMITS).map(|(gguf, _)| gguf)
+    }
+
+    /// Parses a whole GGUF file held in memory that must not declare a split
+    /// (`GgufReader::OpenMemory` with `GgufOpenOptions{.single_file = true,
+    /// .descriptor_allowance = allowance}`, Gufo #1535): the descriptors may
+    /// take at most `allowance` bytes (and the 128 MiB budget), which an
+    /// accepted file debits by its descriptor charge; a rejected file leaves
+    /// it as it was.
+    pub fn parse_single_file(bytes: &'a [u8], allowance: &mut usize) -> Result<Self, String> {
+        // `OpenMemory`'s own check, before the header parser's.
+        if bytes.len() < 24 {
+            return Err("Invalid memory buffer for GGUF".into());
+        }
+        let limits = gufo_gguf::Limits { budget: DESCRIPTOR_BUDGET.min(*allowance), ..LIMITS };
+        let (gguf, descriptor_bytes) = Self::parse_with(bytes, &limits)?;
+        // A `split.count` of 0 or 1 is one file; any other value, or one that
+        // is not a 32-bit count, declares a split.
+        if gguf.metadata("split.count").is_some() && gguf.u32("split.count").unwrap_or(u32::MAX) > 1
+        {
+            return Err("expected one GGUF file (invalid or split declaration)".into());
+        }
+        *allowance -= descriptor_bytes;
+        Ok(gguf)
+    }
+
+    /// The parse under `limits`, with the descriptor charge of the file.
+    fn parse_with(bytes: &'a [u8], limits: &gufo_gguf::Limits) -> Result<(Self, usize), String> {
         const NO_MEMORY: &str = "Insufficient memory for GGUF descriptors";
         let mut builder = Builder::default();
-        let header = match gufo_gguf::parse(bytes, &LIMITS, &mut builder) {
+        let header = match gufo_gguf::parse(bytes, limits, &mut builder) {
             Ok(header) => header,
             Err(gufo_gguf::Failure::Rejected(rejection)) => {
                 return Err(match rejection.message() {
@@ -209,17 +259,25 @@ impl<'a> Gguf<'a> {
                     .unwrap_or_else(|| "Rust GGUF header parser failed internally".into()));
             }
         };
-        Ok(Self {
+        let gguf = Self {
             version: header.version,
             alignment: header.alignment,
             metadata: builder.metadata,
             tensors: builder.tensors,
             index: builder.index,
-        })
+        };
+        Ok((gguf, header.descriptor_bytes))
     }
 
+    /// The value of `key`; `Some` is `FindMetadata`'s non-null.
     pub fn metadata(&self, key: &str) -> Option<&Value<'a>> {
-        self.metadata.get(key.as_bytes())
+        self.metadata.get(key.as_bytes()).map(|(_, value)| value)
+    }
+
+    /// The GGUF value type `key` is stored as (see [`value_type`]): a
+    /// FLOAT64 widens to the same [`Value::Float`] as a FLOAT32.
+    pub fn value_type(&self, key: &str) -> Option<u32> {
+        self.metadata.get(key.as_bytes()).map(|&(value_type, _)| value_type)
     }
 
     pub fn string(&self, key: &str) -> Option<&'a [u8]> {
@@ -652,5 +710,101 @@ pub(crate) mod tests {
             split_paths(std::path::Path::new("/m/model.gguf"), &g).unwrap_err(),
             "Invalid GGUF split count"
         );
+    }
+
+    /// `TestRejectedSingleFileKeepsAllowance` (Gufo #1535).
+    #[test]
+    fn a_rejected_single_file_keeps_the_allowance() {
+        let tensor: [(&str, &[u64], u32, u64); 1] = [("token_embd.weight", &[32, 4], 0, 0)];
+        let split = image(&[("split.count", 4, 2u32.to_le_bytes().to_vec())], &tensor, 512);
+        let mut allowance = 1 << 20;
+        assert_eq!(
+            Gguf::parse_single_file(&split, &mut allowance).unwrap_err(),
+            "expected one GGUF file (invalid or split declaration)"
+        );
+        assert_eq!(allowance, 1 << 20, "a rejected file keeps the allowance");
+        let whole = image(&[], &tensor, 512);
+        Gguf::parse_single_file(&whole, &mut allowance).unwrap();
+        assert!(allowance < 1 << 20, "an accepted file consumes the allowance");
+    }
+
+    #[test]
+    fn single_files_refuse_split_declarations() {
+        let tensor: [(&str, &[u64], u32, u64); 1] = [("w", &[32], 8, 0)];
+        let declared = |value_type: u32, value: Vec<u8>| {
+            let bytes = image(&[("split.count", value_type, value)], &tensor, 34);
+            let mut allowance = usize::MAX;
+            Gguf::parse_single_file(&bytes, &mut allowance).map(|g| g.tensors().len())
+        };
+        // 0 and 1 are one file, as for `split_paths`.
+        assert_eq!(declared(4, 0u32.to_le_bytes().to_vec()), Ok(1));
+        assert_eq!(declared(10, 1u64.to_le_bytes().to_vec()), Ok(1));
+        // Not a 32-bit count, so a split as far as one file is concerned.
+        let refused = Err("expected one GGUF file (invalid or split declaration)".to_string());
+        assert_eq!(declared(5, (-1i32).to_le_bytes().to_vec()), refused);
+        assert_eq!(declared(10, (1u64 << 32).to_le_bytes().to_vec()), refused);
+        assert_eq!(declared(8, [&1u64.to_le_bytes()[..], b"1"].concat()), refused);
+        // Too short for `OpenMemory`, before the header parser's own check.
+        let mut allowance = usize::MAX;
+        assert_eq!(
+            Gguf::parse_single_file(&image(&[], &[], 0)[..23], &mut allowance).unwrap_err(),
+            "Invalid memory buffer for GGUF"
+        );
+    }
+
+    #[test]
+    fn the_allowance_bounds_the_descriptor_budget() {
+        let bytes = image(
+            &[("general.architecture", 8, [&6u64.to_le_bytes()[..], b"qwen35"].concat())],
+            &[("w", &[32], 8, 0)],
+            34,
+        );
+        let mut allowance = usize::MAX;
+        Gguf::parse_single_file(&bytes, &mut allowance).unwrap();
+        // One entry of 104 bytes, its key and string, and one tensor entry
+        // of 208 bytes and its name.
+        let charge = usize::MAX - allowance;
+        assert_eq!(charge, 104 + 20 + 6 + 208 + 1);
+        let mut exact = charge;
+        Gguf::parse_single_file(&bytes, &mut exact).unwrap();
+        assert_eq!(exact, 0);
+        let mut short = charge - 1;
+        assert_eq!(
+            Gguf::parse_single_file(&bytes, &mut short).unwrap_err(),
+            format!(
+                "GGUF metadata and tensor index exceed the header limit of {} bytes",
+                charge - 1
+            )
+        );
+        assert_eq!(short, charge - 1);
+        let mut none = 0;
+        assert_eq!(
+            Gguf::parse_single_file(&bytes, &mut none).unwrap_err(),
+            "GGUF metadata and tensor index exceed the header limit of 0 MiB"
+        );
+        // The 128 MiB budget still applies to a larger allowance.
+        let mut large = 1 << 40;
+        Gguf::parse_single_file(&bytes, &mut large).unwrap();
+        assert_eq!(large, (1 << 40) - charge);
+    }
+
+    #[test]
+    fn value_types_are_kept() {
+        let bytes = image(
+            &[
+                ("f32", 6, 2f32.to_le_bytes().to_vec()),
+                ("f64", 12, 2f64.to_le_bytes().to_vec()),
+                ("list", 9, string_array(&["a"])),
+            ],
+            &[],
+            0,
+        );
+        let g = Gguf::parse(&bytes).unwrap();
+        assert_eq!(g.value_type("f32"), Some(value_type::FLOAT32));
+        assert_eq!(g.value_type("f64"), Some(value_type::FLOAT64));
+        assert_eq!(g.value_type("list"), Some(value_type::ARRAY));
+        assert_eq!(g.value_type("missing"), None);
+        // Both widen to the same value.
+        assert_eq!((g.f32("f32"), g.f32("f64")), (Some(2.0), Some(2.0)));
     }
 }

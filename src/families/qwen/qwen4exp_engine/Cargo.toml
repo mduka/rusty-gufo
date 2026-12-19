@@ -22,6 +22,8 @@ gufo-engine-runner.workspace = true
 gufo-ext-llm.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
+# Request-scoped text adapters: device factors, steering and selection plans.
+gufo-lora.workspace = true
 # Session state declarations of the demand-mapped K/V.
 gufo-mem.workspace = true
 libc.workspace = true

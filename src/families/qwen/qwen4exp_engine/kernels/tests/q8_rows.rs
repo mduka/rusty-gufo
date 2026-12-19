@@ -133,6 +133,9 @@ fn hc_combine_rows_equal_the_quantizer() {
             STREAMS as u32,
             1e-6,
             false,
+            None,
+            0.0,
+            false,
         )
         .unwrap();
         let expected_rows = quantized(&stream, &reference_xn, n, hc);
@@ -154,6 +157,9 @@ fn hc_combine_rows_equal_the_quantizer() {
             HIDDEN as u32,
             STREAMS as u32,
             1e-6,
+            None,
+            0.0,
+            false,
         )
         .unwrap();
         assert_eq!(launched, Launch::Launched, "n {n}");
@@ -196,6 +202,9 @@ fn hc_combine_rows_refuse_padding() {
             hidden as u32,
             streams as u32,
             1e-6,
+            None,
+            0.0,
+            false,
         )
         .unwrap()
     };

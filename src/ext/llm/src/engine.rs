@@ -2,6 +2,9 @@
 
 use std::sync::Arc;
 
+use gufo_core::text::lora::{
+    TextAdapterKind, TextLoraRegistration, TextLoraSelection, unsupported_steering,
+};
 use gufo_core::text::{
     BatchFallbacks, CancellationCheck, DeviceStatus, Result, TextRunnerNgramRows, Token,
 };
@@ -505,6 +508,42 @@ pub trait Engine: Send + Sync + 'static {
     /// engine's locks. An engine that never batches keeps the default.
     fn batch_fallbacks(&self) -> BatchFallbacks {
         BatchFallbacks::default()
+    }
+
+    /// The text adapters the engine applies to its states (`TextLora`,
+    /// Gufo #1536, #1978): LoRA factors and steering vectors. An engine
+    /// without them keeps the default, and the host refuses `--lora` and
+    /// the steering options.
+    fn text_lora(&self) -> Option<&dyn EngineLora<Self::State>> {
+        None
+    }
+}
+
+/// An engine's text adapters (`TextLoraCapability` of Gufo's runners): the
+/// host keeps the registry and resets a populated state whose selection an
+/// install changed.
+pub trait EngineLora<S>: Send + Sync {
+    /// Registers the LoRA adapter at `path` (`Register`).
+    fn register(&self, path: &str) -> Result<TextLoraRegistration>;
+    /// Registers the control vector at `path` (`RegisterSteering`).
+    fn register_steering(&self, path: &str, kind: TextAdapterKind) -> Result<TextLoraRegistration> {
+        let _ = kind;
+        Err(unsupported_steering(path))
+    }
+    /// Installs `selection` on `state`, `None` selecting the stock model
+    /// (`InstallLora`): true when the state's plan changed.
+    fn install(&self, state: &mut S, selection: Option<Arc<TextLoraSelection>>) -> Result<bool>;
+    /// The failure of an install whose changed selection cannot reset the
+    /// populated state's continuation, in the model's own words (Gufo's
+    /// runners: "Qwen cannot reset changed selection", or the qwen4exp
+    /// model's display name before "cannot reset a changed adapter
+    /// selection").
+    fn reset_refusal(&self) -> String;
+    /// Fits the session resources after every registration, before the
+    /// host reads the claim or creates a state (`FinalizeRegistration`).
+    fn finalize_registration(&self, sessions: usize) -> Result<()> {
+        let _ = sessions;
+        Ok(())
     }
 }
 

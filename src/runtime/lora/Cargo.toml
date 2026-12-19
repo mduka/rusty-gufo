@@ -1,0 +1,31 @@
+[package]
+name = "gufo-lora"
+version = "0.1.0"
+description = "Request-scoped text adapters: GGUF LoRA and control-vector readers, device factors and selection plans"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p gufo-lora --features gpu
+gpu = ["gufo-lora-kernels/gpu"]
+# The adapter and control-vector GGUF writers other crates' tests use.
+testing = []
+
+[dependencies]
+gufo-core.workspace = true
+gufo-formats.workspace = true
+gufo-hip.workspace = true
+gufo-lora-kernels.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+gufo-lora = { workspace = true, features = ["testing"] }
+
+# The test executables find the HIP runtime the kernels were built against.
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

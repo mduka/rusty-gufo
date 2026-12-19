@@ -588,8 +588,7 @@ impl Model {
             s.draft_length.observe_ar_token();
             // A DFlash2 cycle that verified none of its drafts (Gufo #1836).
             if pending.d2_proposed {
-                let rate = if pending.sampled { &mut s.d2_rate_sampled } else { &mut s.d2_rate };
-                rate.observe(1, 0, pending.base);
+                s.d2_estimates_mut(pending.sampled).rate.observe(1, 0, pending.base);
             }
             self.d2_commit(s, false, pending.base as usize, 1, pending.batch_offset)?;
             s.hidden_base = pending.base;
@@ -889,7 +888,7 @@ impl Model {
             return Ok(result);
         }
         if pending.lookup != 0 || pending.grammar_draft != 0 {
-            self.batch_policy.skip_cycle();
+            self.batch_policy(s).skip_cycle();
         }
         let (mode, rows) = if pending.speculative {
             (ForwardMode::Verify, pending.chain.len() as u32)

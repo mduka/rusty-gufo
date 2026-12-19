@@ -1296,6 +1296,10 @@ pub struct Session {
     /// Host shadow of the pooled indexer blocks.
     pub(crate) blocks: u32,
     pub(crate) graphs: GraphCache<u64>,
+    /// `DeviceLoraPlan::steering_graph_identity` of the steered target
+    /// graphs in `graphs` (`steer_graph_identity_`, Gufo #2070): their
+    /// launches bake its terms.
+    pub(crate) steer_graph_identity: u64,
     pub(crate) rollback: Vec<RollbackRow>,
     /// The chained recurrent state (Gufo #1459): what the state and history
     /// in memory lack, which every reader but a chained decode pass applies
@@ -1321,6 +1325,9 @@ pub struct Session {
     /// (1: native), and the rope constants its launches use for it.
     pub(crate) yarn_factor: f32,
     pub(crate) yarn_rope: crate::rope_scaling::YarnRope,
+    /// The request adapter plan of this session's target passes (`lora_`,
+    /// Gufo #1538); `None` runs stock. A pass borrows it while it runs.
+    pub(crate) lora: Option<gufo_lora::device::DeviceLoraPlan>,
 }
 
 /// Whether a session's request was cancelled; asked at forward, layer and
@@ -1432,6 +1439,7 @@ impl Session {
             control: Control::new(stream, c, max_context).map_err(|e| e.to_string())?,
             blocks: 0,
             graphs: GraphCache::new(),
+            steer_graph_identity: 0,
             rollback: Vec::new(),
             chain: k::GdnChain::default(),
             gdn_ring: None,
@@ -1445,6 +1453,7 @@ impl Session {
             snapshots: OnceLock::new(),
             yarn_factor: 1.0,
             yarn_rope: crate::rope_scaling::YarnRope::default(),
+            lora: None,
         })
     }
 

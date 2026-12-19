@@ -247,11 +247,56 @@ struct Tree {
     _metadata: ResourceCharge,
 }
 
-/// The index. Trees are never removed; their roots share one token trie
-/// (Gufo #1474) whose node IDs stay stable across edge splits and merges.
+/// The registered trees by slot. An unregistered tree's slot stays empty
+/// until a later registration takes it, so every record keeps its tree's
+/// slot.
+#[derive(Default)]
+struct Trees(Vec<Option<Tree>>);
+
+impl std::ops::Index<usize> for Trees {
+    type Output = Tree;
+
+    fn index(&self, slot: usize) -> &Tree {
+        self.0[slot].as_ref().expect("registered prefix index tree")
+    }
+}
+
+impl std::ops::IndexMut<usize> for Trees {
+    fn index_mut(&mut self, slot: usize) -> &mut Tree {
+        self.0[slot].as_mut().expect("registered prefix index tree")
+    }
+}
+
+impl Trees {
+    /// Places `tree` in the first empty slot, or a new one.
+    fn insert(&mut self, tree: Tree) -> usize {
+        match self.0.iter().position(Option::is_none) {
+            Some(slot) => {
+                self.0[slot] = Some(tree);
+                slot
+            }
+            None => {
+                self.0.push(Some(tree));
+                self.0.len() - 1
+            }
+        }
+    }
+
+    fn remove(&mut self, slot: usize) -> Option<Tree> {
+        self.0.get_mut(slot)?.take()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Tree> {
+        self.0.iter().flatten()
+    }
+}
+
+/// The index. A tree leaves only through [`PrefixIndex::unregister`] once it
+/// holds no records; the roots share one token trie (Gufo #1474) whose node
+/// IDs stay stable across edge splits and merges.
 pub struct PrefixIndex {
     ledger: ResourceLedger,
-    trees: Vec<Tree>,
+    trees: Trees,
     identities: BTreeMap<Identity, usize>,
     trie: Trie,
     directory: BTreeMap<u64, NodeId>,
@@ -264,7 +309,7 @@ impl PrefixIndex {
         let metadata = charge(ledger, std::mem::size_of::<Self>())?;
         Ok(Self {
             ledger: ledger.clone(),
-            trees: Vec::new(),
+            trees: Trees::default(),
             identities: BTreeMap::new(),
             trie: Trie::new(),
             directory: BTreeMap::new(),
@@ -638,7 +683,7 @@ impl PrefixIndex {
         let root = Trie::make_node(&self.ledger, &[], None)?;
         let metadata = reservation.convert()?;
         let root = self.trie.insert_root(root);
-        self.trees.push(Tree {
+        let slot = self.trees.insert(Tree {
             descriptors,
             digest,
             disk_availability: None,
@@ -647,8 +692,28 @@ impl PrefixIndex {
             bytes: size,
             _metadata: metadata,
         });
-        self.identities.insert(identity, self.trees.len() - 1);
+        self.identities.insert(identity, slot);
         Ok(())
+    }
+
+    /// Forgets a compatibility identity's tree and inventory, with their
+    /// charges, while it holds no records, so callers can register
+    /// identities on demand without keeping every one (`Unregister`, Gufo
+    /// #1536). Returns whether it did.
+    pub fn unregister(&mut self, identity: &[u8]) -> bool {
+        let Some(&slot) = self.identities.get(identity) else {
+            return false;
+        };
+        // A tree without records keeps no nodes below its root (`prune`).
+        let root = self.trie.node(self.trees[slot].root);
+        if !root.records.is_empty() || !root.children.is_empty() {
+            return false;
+        }
+        self.identities.remove(identity);
+        if let Some(tree) = self.trees.remove(slot) {
+            self.trie.remove_root(tree.root);
+        }
+        true
     }
 
     /// Indexes a resident checkpoint. `established_stable_prefix` attests a
@@ -1272,7 +1337,7 @@ impl PrefixIndex {
     pub fn metadata_bytes(&self) -> usize {
         let mut total = std::mem::size_of::<Self>();
         let mut pending = Vec::new();
-        for tree in &self.trees {
+        for tree in self.trees.iter() {
             total += tree.bytes;
             if let Some(disk) = &tree.disk_availability {
                 total += disk.metadata.info().map_or(0, |info| info.bytes);

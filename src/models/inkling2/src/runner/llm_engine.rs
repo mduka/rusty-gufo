@@ -9,24 +9,27 @@
 //! steps, a pass is its prefill step, the prompt format and the tokenizer
 //! are its own. Images are encoded inside the pass that reaches
 //! them, under the engine's lock, as before; the prompt reports no image
-//! spans to the host.
+//! spans to the host. Text adapters adapt the target; the DFlash2 drafter
+//! stays stock and the adapted target verifies its proposals.
 
 use std::convert::Infallible;
 use std::sync::{Arc, PoisonError, TryLockError};
 
 use gufo_core::json_constraint::ToolFormat;
 use gufo_core::sampling::{SamplerState, TokenLogprobs};
+use gufo_core::text::lora::{TextAdapterKind, TextLoraRegistration, TextLoraSelection};
 use gufo_core::text::{
     self, CancellationCheck, ChatRequest, Error, InitialOutputState, ReasoningMarkup,
     ReasoningTags, Result, TextDecodeStep, TextPrefillPass, TextPrefillProgress,
     TextPreparedPrompt, TextRunnerAdvance, TextRunnerDecode, Token, ToolChoice,
 };
 use gufo_ext_llm::{
-    Concurrency, DecodeLane, Encode, Engine, EngineInfo, EngineResources, EngineState, FrontierRow,
-    ImageInput, ImagePrompt, ImageSpan, InPassCheckpoints, Inventory, NO_HEAD, PassInput,
-    PassProgress, PromptFormat, Round, RoundLane, Speculation, Tokenizer,
+    Concurrency, DecodeLane, Encode, Engine, EngineInfo, EngineLora, EngineResources, EngineState,
+    FrontierRow, ImageInput, ImagePrompt, ImageSpan, InPassCheckpoints, Inventory, NO_HEAD,
+    PassInput, PassProgress, PromptFormat, Round, RoundLane, Speculation, Tokenizer,
 };
 use gufo_hip::{DeviceSlice, DeviceSliceMut, Stream};
+use gufo_lora::device::ResidentLoraFactors;
 use gufo_mem::StateAccount;
 
 use super::{
@@ -573,6 +576,8 @@ pub struct Inkling2Engine {
     /// What an in-pass checkpoint takes of the step's storage
     /// (`PrefillCheckpointBytes`).
     boundary_bytes: usize,
+    /// The registered adapters' device factors (`factors_`).
+    factors: ResidentLoraFactors,
 }
 
 impl Inkling2Engine {
@@ -627,6 +632,7 @@ impl Inkling2Engine {
             info,
             inventory,
             boundary_bytes,
+            factors: ResidentLoraFactors::new(),
         })
     }
 
@@ -769,6 +775,7 @@ impl Engine for Inkling2Engine {
         let vision = runner.vision.as_ref();
         EngineResources {
             resident_bytes: runner.weight_bytes
+                + self.factors.bytes()
                 + vision.map_or(0, |v| v.encoder().weight_bytes() + v.encoder().workspace_bytes()),
             state_bytes: runner.session_bytes,
             scratch_bytes: Some(vision.map_or(0, |v| v.scratch_bytes())),
@@ -916,6 +923,36 @@ impl Engine for Inkling2Engine {
 
     fn poll_device(&self) -> text::DeviceStatus {
         self.runner.poll_device()
+    }
+
+    fn text_lora(&self) -> Option<&dyn EngineLora<Inkling2State>> {
+        Some(self)
+    }
+}
+
+/// LoRA adapters and control vectors on the target (`TextLoraCapability`
+/// of `Inkling2Runner`, Gufo #1537, #1978): one registration at a time,
+/// under the engine's lock, so each upload's memory check sees the factors
+/// uploaded before it; their bytes count as resident weights.
+impl EngineLora<Inkling2State> for Inkling2Engine {
+    fn register(&self, path: &str) -> Result<TextLoraRegistration> {
+        self.factors.track(|| lock(&self.runner.engine).register_lora(path))
+    }
+
+    fn register_steering(&self, path: &str, kind: TextAdapterKind) -> Result<TextLoraRegistration> {
+        self.factors.track(|| lock(&self.runner.engine).register_steering(path, kind))
+    }
+
+    fn install(
+        &self,
+        state: &mut Inkling2State,
+        selection: Option<Arc<TextLoraSelection>>,
+    ) -> Result<bool> {
+        lock(&self.runner.engine).install_lora(&mut state.session, selection)
+    }
+
+    fn reset_refusal(&self) -> String {
+        "inkling2: cannot reset changed selection".into()
     }
 }
 

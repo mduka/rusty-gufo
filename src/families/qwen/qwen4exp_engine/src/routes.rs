@@ -185,6 +185,10 @@ pub(crate) struct Route {
     pub hints: Hints,
     /// A decode combine left to the next mixer's single launch.
     pub pending_combine: Option<PendingCombine>,
+    /// The steering site of the write in `block_out` the next combine reads,
+    /// when the pass fuses its plan's steering into the combines
+    /// (`steer_`, Gufo #2070); the combine takes it.
+    pub steer: Option<usize>,
 }
 
 /// A decode combine left to the next mixer's one-launch `hc_mix_q8_fused`
@@ -208,6 +212,9 @@ pub(crate) struct PendingCombine {
     /// `block_out` is the MoE epilogue's, still to be computed from its slot
     /// rows (Gufo #1459).
     pub moe: bool,
+    /// The steering site of `block_out`'s write (`PendingCombine::steer`,
+    /// Gufo #2070).
+    pub steer: Option<usize>,
 }
 
 impl Route {
@@ -266,6 +273,8 @@ pub(crate) struct Ctx<'e> {
     /// Decode passes read weights ahead into the last-level cache
     /// (`decode_prefetch_`).
     pub decode_prefetch: bool,
+    /// The target pass's adapter plan and state (`pass_lora_`).
+    pub lora: &'e mut crate::lora::PassAdapters,
 }
 
 fn cols(w: &Matrix) -> usize {
@@ -744,9 +753,13 @@ impl Ctx<'_> {
         shexp_half: Option<DeviceSliceMut<'_, F16>>,
         n: u32,
         down: Option<&Matrix>,
+        inputs: crate::lora::SharedInputs,
     ) -> Result<Option<usize>> {
         // Decode and verification share one fused projection and activation.
+        // A gate or up update lands before the activation, so such a layer
+        // takes the separate projections in both (Gufo #2040).
         if !self.matrix_rows(n)
+            && !inputs.any()
             && up.format() == GgmlType::Q8_0
             && gate.format() == GgmlType::Q8_0
             && up.rows == gate.rows
@@ -774,6 +787,17 @@ impl Ctx<'_> {
         // Swiglu is in place over its first operand.
         self.dense(gate, x, out.reborrow(), n)?;
         self.dense(up, x, gate_scratch.reborrow(), n)?;
+        let regime = crate::lora::regime(self.matrix_rows(n));
+        if let Some(site) = inputs.gate {
+            self.lora
+                .add(self.stream, site, x, out.reborrow(), n, regime, None)
+                .map_err(launch_error("shared expert gate adapter"))?;
+        }
+        if let Some(site) = inputs.up {
+            self.lora
+                .add(self.stream, site, x, gate_scratch.reborrow(), n, regime, None)
+                .map_err(launch_error("shared expert up adapter"))?;
+        }
         let count = n as usize * rows(up);
         if let Some(down) = down
             && down.cols == up.rows

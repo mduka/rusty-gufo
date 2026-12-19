@@ -86,12 +86,12 @@ pub(super) fn openai_completions(
                 "missing_prompt",
             ));
         }
-        // No text adapter is registered: a nonempty `lora` is refused.
-        if let Some(rejection) = decode_lora_member(&body)
+        let lora = match decode_lora_member(&body, backend.lora_count())
             .map_err(|failure| Error::new(TextErrorKind::Logic, failure.to_string()))?
         {
-            return Ok(rejection);
-        }
+            Ok(lora) => lora,
+            Err(rejection) => return Ok(rejection),
+        };
         let mut generation = start_complete(
             backend,
             prompt,
@@ -106,6 +106,7 @@ pub(super) fn openai_completions(
             cache_prompt,
             cache_persist,
             cache_capture,
+            &lora,
         )?;
         let id = random_id("cmpl-", 12);
         let created = unix_time();

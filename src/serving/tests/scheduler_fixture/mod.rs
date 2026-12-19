@@ -4,8 +4,10 @@
 //! shared by the scheduler and server metrics tests. The runner's state is a
 //! slot of gufo-cache's fake adapter on the component cache: prefill and
 //! advance append rows, and the frontier a checkpoint restores is recalled
-//! by the slot's recurrent hash.
+//! by the slot's recurrent hash. With [`Config::text_lora`] the runner also
+//! offers text adapters, as upstream's `AdapterRunner` does.
 
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -13,6 +15,10 @@ use std::time::{Duration, Instant};
 use gufo_cache::testing::FakeAdapter;
 use gufo_cache::{ResourceLedger, Rows};
 use gufo_core::sampling::{SamplingConfig, TokenLogprob, TokenLogprobs};
+use gufo_core::text::lora::{
+    TEXT_LORA_MAX_RANK, TextAdapterKind, TextLoraCapability, TextLoraHandle, TextLoraRegistration,
+    TextLoraSelection,
+};
 use gufo_core::text::{
     ChatRequest, ComponentCacheResources, ContinuationInputPrefix, DeviceStatus, Error,
     GenerationErrorCode, PromptContext, Result, Sampler, TextDecodeSelection, TextDecodeStep,
@@ -139,6 +145,15 @@ pub struct Config {
     /// that many sessions at full context.
     pub shared_capacity_bytes: Option<usize>,
     pub shared_fixed_bytes: usize,
+    /// With `supports_batched_advance`, the widest batched plan: 2 or 4
+    /// (`max_batch_width`).
+    pub max_batch_width: usize,
+    /// Runs after each yield of a layered pass is logged, before the
+    /// decode round (`before_yield`).
+    pub before_yield: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The runner offers the fake text adapter capability ([`FakeLora`],
+    /// upstream's `AdapterRunner`).
+    pub text_lora: bool,
 }
 
 /// 1,024 tokens per 2 MiB page (`kFakeStateRowBytes`).
@@ -186,6 +201,9 @@ impl Default for Config {
             shared_full_sessions: None,
             shared_capacity_bytes: None,
             shared_fixed_bytes: 0,
+            max_batch_width: 4,
+            before_yield: None,
+            text_lora: false,
         }
     }
 }
@@ -215,6 +233,15 @@ pub struct FakeControl {
     pub unit_tokens: AtomicUsize,
     /// The sessions' accounts while they share their state.
     pub accounts: Mutex<Vec<Arc<gufo_mem::StateAccount>>>,
+    /// Each delta [`FakeLora`] installed on a state, in order.
+    pub lora_installs: Mutex<Vec<i32>>,
+    /// Batched advances or decodes whose rows ran different selections.
+    pub mixed_batches: AtomicUsize,
+    /// The session counts [`FakeLora`] finalized registrations for.
+    pub lora_finalized: Mutex<Vec<usize>>,
+    /// With [`Config::text_lora`], chat prompts render as `[1]` after this
+    /// many more failures (`AdapterRunner::render_failures`).
+    pub render_failures: AtomicI64,
 }
 
 impl FakeControl {
@@ -348,11 +375,21 @@ pub struct FakeFields {
     pub pass: Option<FakePass>,
     /// The session's shared-state account; kept across resets.
     pub account: Option<Arc<gufo_mem::StateAccount>>,
+    /// The token delta of the selection [`FakeLora`] installed, which the
+    /// sampled tokens show; `None` until one was installed. Kept across
+    /// resets, as the executor keeps its selection (`installed_delta`).
+    pub adapter_delta: Option<i32>,
 }
 
 impl Default for FakeFields {
     fn default() -> Self {
-        Self { frontier: FakeFrontier::default(), stop_at_eos: true, pass: None, account: None }
+        Self {
+            frontier: FakeFrontier::default(),
+            stop_at_eos: true,
+            pass: None,
+            account: None,
+            adapter_delta: None,
+        }
     }
 }
 
@@ -508,11 +545,24 @@ impl Sampler for FakeSampler {
 pub struct FakeRunner {
     pub control: Arc<FakeControl>,
     frontiers: Frontiers<FakeFrontier>,
+    lora: Option<FakeLora>,
 }
 
 impl FakeRunner {
     pub fn new(control: Arc<FakeControl>) -> Self {
-        Self { control, frontiers: Frontiers::default() }
+        let lora = control.config.text_lora.then(|| FakeLora { control: control.clone() });
+        Self { control, frontiers: Frontiers::default(), lora }
+    }
+
+    /// Counts a batch whose rows ran different selections (upstream's
+    /// `AdapterRunner::AdvanceBatch` expectation).
+    fn check_batch<'a>(&self, mut states: impl Iterator<Item = &'a FakeState>) {
+        let Some(first) = states.next().map(|state| state.fields.adapter_delta) else {
+            return;
+        };
+        if states.any(|state| state.fields.adapter_delta != first) {
+            self.control.mixed_batches.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn remember(&self, state: &FakeState) {
@@ -577,7 +627,7 @@ impl FakeRunner {
         frontier.position += rows.len();
         let ready = frontier.position == prompt_len;
         if ready {
-            frontier.frontier = Some(frontier.label * 100);
+            frontier.frontier = Some(adapted_token(frontier.label, state.fields.adapter_delta, 0));
         }
         map_rows(state)?;
         self.remember(state);
@@ -606,6 +656,11 @@ impl FakeRunner {
             self.control.condition.notify_all();
             let _ =
                 self.control.condition.wait_timeout_while(gate, TEST_TIMEOUT, |g| !g.release_yield);
+        } else {
+            drop(gate);
+        }
+        if let Some(before_yield) = &self.control.config.before_yield {
+            before_yield();
         }
         self.control.yielding.store(true, Ordering::Relaxed);
         Ok(TextPrefillProgress::Paused)
@@ -670,7 +725,9 @@ impl TextModelRunner for FakeRunner {
         let mut plans = vec![TextExecutionPlan::SERIAL];
         if self.control.config.supports_batched_advance {
             plans.push(TextExecutionPlan::batched(2));
-            plans.push(TextExecutionPlan::batched(4));
+            if self.control.config.max_batch_width >= 4 {
+                plans.push(TextExecutionPlan::batched(4));
+            }
         }
         plans
     }
@@ -680,7 +737,12 @@ impl TextModelRunner for FakeRunner {
     }
 
     fn render_and_tokenize(&self, _request: &ChatRequest) -> Result<Option<Vec<Token>>> {
-        Ok(None)
+        if !self.control.config.text_lora
+            || self.control.render_failures.fetch_sub(1, Ordering::Relaxed) > 0
+        {
+            return Ok(None);
+        }
+        Ok(Some(vec![1]))
     }
 
     fn decode(&self, tokens: &[Token]) -> Result<Vec<u8>> {
@@ -940,10 +1002,15 @@ impl TextModelRunner for FakeRunner {
             gate.events.push(Event { kind: EventKind::Advance, label, count: 1 });
         }
         state.append(&[token])?;
+        let delta = state.fields.adapter_delta;
         let frontier = &mut state.fields.frontier;
         frontier.position += 1;
         frontier.decode_count += 1;
-        frontier.frontier = Some(token + 1);
+        // An installed selection keeps shifting the label's tokens.
+        frontier.frontier = Some(match delta {
+            Some(_) => adapted_token(frontier.label, delta, frontier.decode_count),
+            None => token + 1,
+        });
         map_rows(state)?;
         self.remember(state);
         if label == 1 {
@@ -993,6 +1060,7 @@ impl TextModelRunner for FakeRunner {
         decodes: &mut [TextRunnerDecode<'_, FakeState, FakeSampler>],
     ) -> Result<Vec<Result<TextDecodeStep>>> {
         let width = self.control.config.actual_batch_width.min(decodes.len());
+        self.check_batch(decodes.iter().map(|decode| &*decode.state));
         let mut steps = default_decode_batch(self, decodes);
         for step in steps.iter_mut().flatten() {
             step.execution_plan = if width > 1 {
@@ -1009,12 +1077,120 @@ impl TextModelRunner for FakeRunner {
         advances: &mut [TextRunnerAdvance<'_, FakeState>],
     ) -> Result<Vec<Result<()>>> {
         let labels = advances.iter().map(|a| a.state.fields.frontier.label).collect();
+        self.check_batch(advances.iter().map(|advance| &*advance.state));
         self.control.gate().advance_batches.push(labels);
         Ok(default_advance_batch(self, advances))
     }
 
     fn checkpoint_position(&self, state: &FakeState) -> Result<usize> {
         Ok(state.fields.frontier.position)
+    }
+
+    fn text_lora(&self) -> Option<&dyn TextLoraCapability<FakeState>> {
+        self.lora.as_ref().map(|lora| lora as &dyn TextLoraCapability<FakeState>)
+    }
+}
+
+/// The `index`th token `label` samples under an installed selection's
+/// `delta`.
+fn adapted_token(label: Token, delta: Option<i32>, index: usize) -> Token {
+    (label * 100 + index as Token).wrapping_add_signed(delta.unwrap_or(0))
+}
+
+/// A registered fake adapter (`AdapterRunner::Handle`): the token delta one
+/// unit of its first multiplier adds.
+pub struct FakeLoraHandle {
+    pub delta: i32,
+}
+
+impl TextLoraHandle for FakeLoraHandle {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The fake text adapter capability (upstream's `AdapterRunner`): "a" and
+/// "b" are LoRA files of alpha 4 and ranks 2, 4 and 16 whose handles add
+/// 10 and 20; "max" and "over" have one pair at the largest rank and one
+/// above it. Steering "s" adds 100; "wrong-kind" and "with-ranks" return
+/// registrations the registry must refuse. Installing a selection makes its
+/// delta, each handle's times its first multiplier (a steering term's
+/// scale), visible in the sampled tokens.
+pub struct FakeLora {
+    control: Arc<FakeControl>,
+}
+
+impl TextLoraCapability<FakeState> for FakeLora {
+    fn register(&self, path: &str) -> Result<TextLoraRegistration> {
+        let registration =
+            |delta, fingerprint: char, prefix: &str, alpha, ranks| TextLoraRegistration {
+                handle: Arc::new(FakeLoraHandle { delta }),
+                fingerprint: fingerprint.to_string().repeat(64),
+                task_name: path.to_owned(),
+                prompt_prefix: prefix.to_owned(),
+                alpha,
+                ranks,
+                kind: TextAdapterKind::Lora,
+                warnings: Vec::new(),
+            };
+        match path {
+            "max" | "over" => Ok(registration(
+                0,
+                'c',
+                "",
+                0.0,
+                vec![TEXT_LORA_MAX_RANK + u32::from(path == "over")],
+            )),
+            "a" => Ok(registration(10, 'a', "prefix", 4.0, vec![2, 4, 16])),
+            "b" => Ok(registration(20, 'b', "prefix", 4.0, vec![2, 4, 16])),
+            _ => Err(Error::invalid("unrecognized fake adapter")),
+        }
+    }
+
+    fn register_steering(&self, path: &str, kind: TextAdapterKind) -> Result<TextLoraRegistration> {
+        if !matches!(path, "s" | "wrong-kind" | "with-ranks") {
+            return Err(Error::invalid("unrecognized fake steering vector"));
+        }
+        let kind = match (path, kind) {
+            ("wrong-kind", TextAdapterKind::SteeringAddition) => TextAdapterKind::SteeringAblation,
+            ("wrong-kind", _) => TextAdapterKind::SteeringAddition,
+            _ => kind,
+        };
+        Ok(TextLoraRegistration {
+            handle: Arc::new(FakeLoraHandle { delta: 100 }),
+            fingerprint: "c".repeat(64),
+            task_name: String::new(),
+            prompt_prefix: String::new(),
+            alpha: 0.0,
+            ranks: if path == "with-ranks" { vec![4] } else { Vec::new() },
+            kind,
+            warnings: vec!["fake hint".into()],
+        })
+    }
+
+    fn install(
+        &self,
+        state: &mut FakeState,
+        selection: Option<Arc<TextLoraSelection>>,
+    ) -> Result<()> {
+        let mut delta = 0;
+        for term in selection.iter().flat_map(|terms| terms.iter()) {
+            let handle = term
+                .handle
+                .as_any()
+                .downcast_ref::<FakeLoraHandle>()
+                .ok_or_else(|| Error::logic("foreign text adapter handle"))?;
+            let multiplier = term.multipliers.first().copied().unwrap_or(term.scale);
+            delta += (handle.delta as f32 * multiplier) as i32;
+        }
+        state.fields.adapter_delta = Some(delta);
+        self.control.lora_installs.lock().expect("installs").push(delta);
+        Ok(())
+    }
+
+    fn finalize_registration(&self, sessions: usize) -> Result<()> {
+        self.control.lora_finalized.lock().expect("finalized").push(sessions);
+        Ok(())
     }
 }
 

@@ -87,6 +87,9 @@ fn residual_only_combine_keeps_the_residual() {
             1e-6,
             None,
             false,
+            None,
+            0.0,
+            false,
         )
         .unwrap();
         assert_eq!(launched, Launch::Launched, "normalize {normalize}");
@@ -124,6 +127,9 @@ fn residual_only_combine_keeps_the_residual() {
         HIDDEN as u32,
         STREAMS as u32,
         1e-6,
+        false,
+        None,
+        0.0,
         false,
     )
     .unwrap();
@@ -185,6 +191,9 @@ fn bf16_residual_holds_the_rounded_f32_residual() {
                 1e-6,
                 res16.map(|b| b.as_mut_slice()),
                 res16_in,
+                None,
+                0.0,
+                false,
             )
             .unwrap();
             assert_eq!(launched, Launch::Launched, "res16_in {res16_in}");

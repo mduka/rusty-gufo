@@ -50,8 +50,15 @@
 //! - A drafter attaches before the first session and only once: the call
 //!   refuses otherwise (the C++ documents the order and does not check it).
 //! - Vision input rows ([`InputRows`]) replace embeddings as in the C++.
+//! - Text adapters ([`Engine::register_lora`],
+//!   [`Engine::register_steering`], [`Engine::install_lora`]): an adapted
+//!   step runs eagerly with its plan's updates, a steering-only plan with
+//!   one term per site runs the captured stock step with its terms fused
+//!   (graphs apart from stock); a step's rows whose logits are not finite
+//!   fail with [`Error::Nonfinite`] (`lora`).
 
 mod decode;
+mod lora;
 mod model;
 mod prefill;
 mod scratch;
@@ -68,6 +75,7 @@ use gufo_hip::{
     LaunchError, MappedFile, SlotBatch, SlotCaches, SlotTable, Stream,
 };
 use gufo_inkling2_kernels as k;
+use gufo_lora::device::{DeviceLoraModel, DeviceLoraPlan};
 use gufo_mem::{StateAccount, StateBytes};
 
 use crate::config::Inkling2Config;
@@ -161,6 +169,12 @@ pub(crate) fn feature_index(slot: usize) -> Option<usize> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Cancelled,
+    /// An adapted step's logits hold a value that is not finite
+    /// (`ReportNonfiniteLora`): a decode lane did not advance, a
+    /// verification lane keeps no rows, a prefill pass wrote its rows.
+    Nonfinite,
+    /// An argument the engine refuses (`std::invalid_argument`).
+    Invalid(String),
     Failed(String),
 }
 
@@ -168,7 +182,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Cancelled => f.write_str("generation cancelled"),
-            Self::Failed(why) => f.write_str(why),
+            Self::Nonfinite => f.write_str("adapted target produced nonfinite logits"),
+            Self::Invalid(why) | Self::Failed(why) => f.write_str(why),
         }
     }
 }
@@ -191,6 +206,33 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 fn fail<T>(why: &str) -> Result<T> {
     Err(Error::Failed(format!("inkling2: {why}")))
+}
+
+fn invalid<T>(why: &str) -> Result<T> {
+    Err(Error::Invalid(format!("inkling2: {why}")))
+}
+
+/// Each failed lane of a step (`ReportNonfiniteLora`): into its outcome
+/// slot, or, without slots, the first as the call's error, after every
+/// finite lane went on.
+fn report_lanes(
+    failed: impl Iterator<Item = bool>,
+    failures: Option<&mut [Option<Error>]>,
+) -> Result<()> {
+    match failures {
+        Some(slots) => {
+            for (slot, failed) in slots.iter_mut().zip(failed) {
+                if failed {
+                    *slot = Some(Error::Nonfinite);
+                }
+            }
+            Ok(())
+        }
+        None => {
+            let mut failed = failed;
+            if failed.any(|f| f) { Err(Error::Nonfinite) } else { Ok(()) }
+        }
+    }
 }
 
 /// The cache layer's view of a session's writes (`SessionHooks`).
@@ -385,6 +427,8 @@ pub struct Session {
     draft: Option<drafter::State>,
     /// A prefill pass stopped between two layer groups.
     paused: Option<Box<prefill::PausedPass>>,
+    /// The installed adapter selection's updates (`lora_`).
+    lora: Option<DeviceLoraPlan>,
 }
 
 impl Session {
@@ -599,6 +643,10 @@ pub struct Engine {
     logits: DeviceBuffer<f32>,
     slots: SlotBatch,
     graphs: GraphCache<GraphKey>,
+    /// The graphs of steps with a steering-only plan fused in, and the
+    /// steering they bake (`kSteerGraphBit`, `steer_graph_identity_`).
+    steered_graphs: GraphCache<GraphKey>,
+    steer_identity: u64,
     decode_prefetch: bool,
     layout: SessionStateLayout,
     max_context: u32,
@@ -610,6 +658,12 @@ pub struct Engine {
     drafter: Option<Drafter>,
     /// A session was made since the load (the drafter attaches before).
     sessions_made: bool,
+    /// The model's identity for adapter registrations, the scratch of
+    /// adapted steps (made with the first registration) and the GGUF's
+    /// architecture, which an adapter names.
+    lora_model: DeviceLoraModel,
+    lora: Option<lora::LoraScratch>,
+    architecture: String,
     _file: Arc<MappedFile>,
 }
 
@@ -628,9 +682,12 @@ impl Engine {
         if props.warp_size != 32 {
             return fail("wave32 device required");
         }
-        let (weights, dw, stream) = {
+        let (weights, dw, stream, architecture) = {
             let gguf =
                 Gguf::parse(file.bytes()).map_err(|e| Error::Failed(format!("inkling2: {e}")))?;
+            let architecture =
+                String::from_utf8_lossy(gguf.string("general.architecture").unwrap_or_default())
+                    .into_owned();
             let weights = Inkling2Weights::bind(&gguf, file.bytes())
                 .map_err(|e| Error::Failed(format!("inkling2: {e}")))?;
             // Sessions' global K/V take pages as their rows are written.
@@ -638,7 +695,7 @@ impl Engine {
             let stream = Stream::new()?;
             let dw =
                 DeviceWeights::upload(&stream, &file, &gguf, &weights).map_err(Error::Failed)?;
-            (weights, dw, stream)
+            (weights, dw, stream, architecture)
         };
         let weight_bytes = dw.bytes();
         let model = Model::load(&stream, &weights, dw)?;
@@ -674,6 +731,8 @@ impl Engine {
             logits,
             slots,
             graphs: GraphCache::new(),
+            steered_graphs: GraphCache::new(),
+            steer_identity: 0,
             decode_prefetch: false,
             layout,
             max_context,
@@ -683,6 +742,9 @@ impl Engine {
             tap: None,
             drafter: None,
             sessions_made: false,
+            lora_model: DeviceLoraModel::new(),
+            lora: None,
+            architecture,
             _file: file,
         };
         engine.calibrate_decode_prefetch()?;
@@ -833,6 +895,7 @@ impl Engine {
             hooks: None,
             draft,
             paused: None,
+            lora: None,
         };
         self.reset(&mut s)?;
         Ok(s)
@@ -1079,10 +1142,12 @@ impl Engine {
     }
 
     /// One token (`Decode`): the session's logits on the host afterwards.
+    /// Adapted logits that are not finite leave the position where it was
+    /// ([`Error::Nonfinite`]).
     pub fn decode(&mut self, s: &mut Session, token: i32) -> Result<()> {
         self.begin_step(s, token)?;
         let mut sessions = [&mut *s];
-        decode::decode_n(self, &mut sessions, &[token], decode::Output::Host, None, None)?;
+        decode::decode_n(self, &mut sessions, &[token], decode::Output::Host, None, None, None)?;
         Ok(())
     }
 
@@ -1099,6 +1164,7 @@ impl Engine {
             decode::Output::Device { host: &[false] },
             Some(&mut argmax),
             None,
+            None,
         )?;
         Ok(argmax[0])
     }
@@ -1112,11 +1178,22 @@ impl Engine {
         s.before_write(s.pos, s.pos + 1)
     }
 
+    /// The batch's outcome slots, when given, are one per session.
+    fn check_failures(sessions: usize, failures: Option<&[Option<Error>]>) -> Result<()> {
+        if failures.is_some_and(|f| f.len() != sessions) {
+            return invalid("bad row outcome count");
+        }
+        Ok(())
+    }
+
     fn check_batch(&self, sessions: &[&mut Session], tokens: &[i32]) -> Result<()> {
         if sessions.len() != tokens.len() || sessions.len() > MAX_DECODE_BATCH {
             return fail("bad decode batch");
         }
         for (i, s) in sessions.iter().enumerate() {
+            if !s.same_selection(sessions[0]) {
+                return invalid("mixed selections in decode batch");
+            }
             self.own(s)?;
             if sessions[..i].iter().any(|o| std::ptr::eq(&**o, &**s)) {
                 return fail("duplicate session in decode batch");
@@ -1129,23 +1206,41 @@ impl Engine {
         Ok(())
     }
 
-    /// One token for each of up to eight sessions, the logits of each on
-    /// the host (`DecodeBatch`): one step for all of them when the model is
-    /// batch capable.
-    pub fn decode_batch(&mut self, sessions: &mut [&mut Session], tokens: &[i32]) -> Result<()> {
+    /// One token for each of up to eight sessions of one selection, the
+    /// logits of each on the host (`DecodeBatch`): one step for all of them
+    /// when the model is batch capable. A lane whose adapted logits are not
+    /// finite does not advance: with `failures` (one slot per session) it
+    /// is reported in its slot, else every finite lane advances before the
+    /// first failure returns.
+    pub fn decode_batch(
+        &mut self,
+        sessions: &mut [&mut Session],
+        tokens: &[i32],
+        failures: Option<&mut [Option<Error>]>,
+    ) -> Result<()> {
+        Self::check_failures(sessions.len(), failures.as_deref())?;
         self.check_batch(sessions, tokens)?;
         for s in sessions.iter_mut() {
             let pos = s.pos;
             s.before_write(pos, pos + 1)?;
         }
         if sessions.len() >= 2 && self.batch_capable() {
-            return decode::decode_n(self, sessions, tokens, decode::Output::Host, None, None);
+            let output = decode::Output::Host;
+            return decode::decode_n(self, sessions, tokens, output, None, None, failures);
         }
-        for (s, &token) in sessions.iter_mut().zip(tokens) {
+        let mut first = None;
+        let mut failures = failures;
+        for (i, (s, &token)) in sessions.iter_mut().zip(tokens).enumerate() {
             let mut one = [&mut **s];
-            decode::decode_n(self, &mut one, &[token], decode::Output::Host, None, None)?;
+            let slot = failures.as_deref_mut().map(|f| &mut f[i..=i]);
+            let lane =
+                decode::decode_n(self, &mut one, &[token], decode::Output::Host, None, None, slot);
+            match lane {
+                Err(Error::Nonfinite) => first = first.or(Some(Error::Nonfinite)),
+                other => other?,
+            }
         }
-        Ok(())
+        first.map_or(Ok(()), Err)
     }
 
     /// One step of up to eight sessions with the logits left on the device
@@ -1159,7 +1254,9 @@ impl Engine {
         host: &[bool],
         argmax: &mut [i32],
         linear: Option<(&[LinearSample], &mut [i32])>,
+        failures: Option<&mut [Option<Error>]>,
     ) -> Result<()> {
+        Self::check_failures(sessions.len(), failures.as_deref())?;
         if !self.batch_capable()
             || sessions.is_empty()
             || host.len() != sessions.len()
@@ -1182,6 +1279,7 @@ impl Engine {
             decode::Output::Device { host },
             Some(argmax),
             linear,
+            failures,
         )
     }
 
@@ -1220,14 +1318,17 @@ impl Engine {
         linear: Option<(&[LinearSample], &mut [i32])>,
     ) -> Result<()> {
         let n = tokens.len();
-        self.verify_batch(&mut [s], &[n], tokens, host_logits, argmax, linear)
+        self.verify_batch(&mut [s], &[n], tokens, host_logits, argmax, linear, None)
     }
 
     /// One verification step (`VerifyBatch`): `counts[g]` tokens of session
     /// `g` at its next positions, every row with the arithmetic of a
     /// one-token decode; no session advances until
     /// [`Engine::commit_verify_batch`]. With `host_logits` the rows' logits
-    /// are on the host afterwards ([`Engine::step_rows`]).
+    /// are on the host afterwards ([`Engine::step_rows`]). The sessions
+    /// share one selection; a lane whose adapted logits are not finite keeps
+    /// no rows to commit, reported as by [`Engine::decode_batch`].
+    #[allow(clippy::too_many_arguments)]
     pub fn verify_batch(
         &mut self,
         sessions: &mut [&mut Session],
@@ -1236,12 +1337,17 @@ impl Engine {
         host_logits: bool,
         argmax: Option<&mut [i32]>,
         linear: Option<(&[LinearSample], &mut [i32])>,
+        failures: Option<&mut [Option<Error>]>,
     ) -> Result<()> {
+        Self::check_failures(sessions.len(), failures.as_deref())?;
         if sessions.is_empty() || sessions.len() != counts.len() {
             return fail("bad verification batch");
         }
         let mut total = 0;
         for (g, s) in sessions.iter().enumerate() {
+            if !s.same_selection(sessions[0]) {
+                return invalid("mixed selections in verification batch");
+            }
             self.own(s)?;
             if sessions[..g].iter().any(|o| std::ptr::eq(&**o, &**s)) {
                 return fail("duplicate session in verification batch");
@@ -1270,7 +1376,7 @@ impl Engine {
             s.verify_row0 = row0;
             row0 += count;
         }
-        decode::verify_n(self, sessions, counts, tokens, host_logits, argmax, linear)
+        decode::verify_n(self, sessions, counts, tokens, host_logits, argmax, linear, failures)
     }
 
     /// Copies rows `[first, first + count)` of the last verification's
@@ -1501,13 +1607,14 @@ impl Engine {
 
     /// The graphs captured so far.
     pub fn graph_count(&self) -> usize {
-        self.graphs.len()
+        self.graphs.len() + self.steered_graphs.len()
     }
 
     /// Drops every captured decode and verification graph; later steps
     /// capture them again (`DropGraphs`), as on a fresh engine.
     pub fn drop_graphs(&mut self) {
         self.graphs.clear();
+        self.steered_graphs.clear();
     }
 }
 

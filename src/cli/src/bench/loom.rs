@@ -71,18 +71,26 @@ fn bench_session<B: TextGenerationBackend>(
     if o.n_prompts.is_empty() && o.n_gens.is_empty() {
         return Ok(());
     }
+    // An adapted run must take the counts it reports, and a rate without a
+    // timed interval shows as `n/a` (Gufo #1536).
+    let adapted = backend.lora_count() != 0;
+    let rate = |samples: Vec<f64>| {
+        if adapted && samples.is_empty() { "n/a".to_owned() } else { cpp_double(median(samples)) }
+    };
     // An omitted side runs once, as zero.
     let lengths = |values: &[usize]| if values.is_empty() { vec![0] } else { values.to_vec() };
     for n_prompt in lengths(&o.n_prompts) {
         // Generation needs a seed token even when prefill is not measured.
-        let prompt = prompt_of(n_prompt.max(1));
+        let prompted = n_prompt.max(1);
+        let prompt = prompt_of(prompted);
         for n_gen in lengths(&o.n_gens) {
+            let generated = n_gen.max(1);
             let (mut prefill, mut decode) = (Vec::new(), Vec::new());
             for _ in 0..o.repetitions.max(1) {
                 let result = backend
                     .start_complete(
                         &prompt,
-                        n_gen.max(1),
+                        generated,
                         &o.sampling,
                         None,
                         false,
@@ -93,12 +101,13 @@ fn bench_session<B: TextGenerationBackend>(
                         false,
                         false,
                         true,
+                        &[],
                     )
                     .and_then(|request| match request {
                         Some(mut request) => request.wait(None),
                         None => backend.complete(
                             &prompt,
-                            n_gen.max(1),
+                            generated,
                             &o.sampling,
                             None,
                             None,
@@ -109,6 +118,15 @@ fn bench_session<B: TextGenerationBackend>(
                             true,
                         ),
                     })?;
+                if adapted
+                    && (result.prompt_tokens != prompted || result.completion_tokens != generated)
+                {
+                    return Err(gufo_core::text::Error::runtime(format!(
+                        "benchmark requested {prompted} prompt and {generated} generated \
+                         tokens, ran {} and {}",
+                        result.prompt_tokens, result.completion_tokens
+                    )));
+                }
                 if result.prefill_ms > 0.0 {
                     prefill.push(result.prompt_tokens as f64 / (result.prefill_ms / 1000.0));
                 }
@@ -119,10 +137,10 @@ fn bench_session<B: TextGenerationBackend>(
             }
             let id = backend.model_id();
             if !o.n_prompts.is_empty() {
-                let _ = writeln!(out, "| {id} | pp{n_prompt} | {} |", cpp_double(median(prefill)));
+                let _ = writeln!(out, "| {id} | pp{n_prompt} | {} |", rate(prefill));
             }
             if n_gen > 0 {
-                let _ = writeln!(out, "| {id} | tg{n_gen} | {} |", cpp_double(median(decode)));
+                let _ = writeln!(out, "| {id} | tg{n_gen} | {} |", rate(decode));
             }
         }
     }
@@ -173,6 +191,7 @@ mod tests {
             _: bool,
             _: bool,
             _: bool,
+            _: &[gufo_core::text::lora::TextLoraScale],
         ) -> Result<Option<Box<dyn GenerationRequest>>> {
             // The fixture's raw completion has no end-of-sequence token.
             Ok(None)

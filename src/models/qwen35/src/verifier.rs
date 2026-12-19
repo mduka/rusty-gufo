@@ -15,7 +15,7 @@ use gufo_hip::Stream;
 use crate::dflash::draft::{Draft, DraftConfig, DraftContext, DraftSnapshot, ProposalRequest};
 use crate::dflash::executor::{DraftPenalties, DraftScratch, Proposal};
 use crate::dflash::model::DFlashModel;
-use crate::engine::{Model, Session, VerifyRequest};
+use crate::engine::{Model, NONFINITE_LOGITS, Session, VerifyRequest};
 use crate::persistent::{VerifierHeader, VerifierLimits};
 
 /// Rolling acceptance entries a snapshot may carry (`rolling_window`).
@@ -462,7 +462,8 @@ impl Verifier {
     }
 
     /// One step (`VerifyStep` with batched verification): a single target
-    /// pass over the whole block.
+    /// pass over the whole block. Nonfinite adapted logits fail it with
+    /// [`NONFINITE_LOGITS`].
     pub fn verify_step(
         exec: &mut SpecExec<'_>,
         request: &mut StepRequest<'_>,
@@ -478,7 +479,7 @@ impl Verifier {
             position: step.position,
             capture_logits: false,
         }];
-        let verification = exec.model.verify_batch(&mut items)?.remove(0);
+        let verification = exec.model.verify_batch(&mut items)?.remove(0)?;
         let chunk = Chunk {
             predictions: verification.tokens,
             hidden: request.session.verification_hidden().to_vec(),
@@ -490,13 +491,19 @@ impl Verifier {
     /// Steps of one to eight sessions (`VerifyBatch`). Proposals are drawn
     /// together; verification passes run until every step completes, a
     /// request with low acceptance two rows at a time while four or more
-    /// requests remain.
+    /// requests remain. One result per request: a request whose adapted
+    /// logits are not finite fails alone with [`NONFINITE_LOGITS`]
+    /// (`sampling::NonfiniteLogits` in its item's failure), and its state is
+    /// to be invalidated; any other failure fails the batch.
     pub fn verify_batch(
         exec: &mut SpecExec<'_>,
         requests: &mut [StepRequest<'_>],
-    ) -> Result<Vec<StepResult>, String> {
+    ) -> Result<Vec<Result<StepResult, String>>, String> {
         if let [request] = requests {
-            return Ok(vec![Self::verify_step(exec, request)?]);
+            return match Self::verify_step(exec, request) {
+                Err(error) if error == NONFINITE_LOGITS => Ok(vec![Err(error)]),
+                result => Ok(vec![Ok(result?)]),
+            };
         }
         for request in requests.iter() {
             validate(request)?;
@@ -562,11 +569,11 @@ impl Verifier {
                 Self::prepare_proposal(exec, &mut requests[index], &mut prepared[index], true)?;
             }
         }
-        let mut results: Vec<Option<StepResult>> = vec![None; requests.len()];
+        let mut results: Vec<Option<Result<StepResult, String>>> = vec![None; requests.len()];
         let mut indices = Vec::with_capacity(requests.len());
         for (index, step) in prepared.iter_mut().enumerate() {
             if let Some(immediate) = step.immediate.take() {
-                results[index] = Some(immediate);
+                results[index] = Some(Ok(immediate));
                 continue;
             }
             indices.push(index);
@@ -620,6 +627,13 @@ impl Verifier {
             let physical_width = if batched { indices.len() } else { 1 };
             let mut remaining = Vec::with_capacity(indices.len());
             for (&index, verification) in indices.iter().zip(verified) {
+                let verification = match verification {
+                    Ok(verification) => verification,
+                    Err(failure) => {
+                        results[index] = Some(Err(failure));
+                        continue;
+                    }
+                };
                 let step = &mut prepared[index];
                 step.physical_width = step.physical_width.max(physical_width);
                 let chunk = Chunk {
@@ -629,14 +643,17 @@ impl Verifier {
                 match Self::process_chunk(exec, &mut requests[index], step, chunk)? {
                     Some(mut result) => {
                         result.physical_width = step.physical_width;
-                        results[index] = Some(result);
+                        results[index] = Some(Ok(result));
                     }
                     None => remaining.push(index),
                 }
             }
             indices = remaining;
         }
-        Ok(results.into_iter().map(Option::unwrap_or_default).collect())
+        Ok(results
+            .into_iter()
+            .map(|result| result.unwrap_or_else(|| Ok(StepResult::default())))
+            .collect())
     }
 
     /// `PrepareStep`.

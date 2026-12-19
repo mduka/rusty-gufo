@@ -49,7 +49,7 @@ fn check_fused_inject_partials(stream: &Stream, tokens: usize) {
     let rows = tokens * dim;
     let inject_count = tokens * STREAMS * parts;
     let mut res = values(stream, rows, 0x51CE_0001 + tokens as u32, 0.8, 0.0);
-    let block = values(stream, tokens * HIDDEN, 0x51CE_0002, 0.3, 0.0);
+    let mut block = values(stream, tokens * HIDDEN, 0x51CE_0002, 0.3, 0.0);
     // The inject logits the combine reads; it leaves the fused partials in
     // their place.
     let mut fused = values(stream, inject_count, 0x51CE_0003, 2.0, 0.0);
@@ -63,7 +63,7 @@ fn check_fused_inject_partials(stream: &Stream, tokens: usize) {
     let deferring = k::hc_combine_f16_deferred(
         stream,
         res.as_mut_slice(),
-        block.as_slice(),
+        block.as_mut_slice(),
         fused.as_mut_slice(),
         parts as u32,
         gamma.as_slice(),
@@ -76,6 +76,9 @@ fn check_fused_inject_partials(stream: &Stream, tokens: usize) {
         defer.as_mut_slice(),
         Some(inject_w.as_slice()),
         None,
+        None,
+        0.0,
+        false,
         parts as u32,
     )
     .unwrap();

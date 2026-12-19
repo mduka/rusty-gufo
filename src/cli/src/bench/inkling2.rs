@@ -5,6 +5,8 @@
 use std::path::Path;
 use std::time::Instant;
 
+use gufo_core::text::lora::TextLoraOptions;
+
 use super::CliOptions;
 use super::loom::bench_on;
 use crate::exit::ExitCode;
@@ -16,9 +18,14 @@ pub(super) fn supports(o: &CliOptions) -> bool {
 
 pub(super) fn run(o: &CliOptions, start: Instant) -> ExitCode {
     let model = o.model_path.borrow().clone();
-    let Some(backend) =
-        crate::prompt::inkling2::load_backend(&model, 0, "", o.speculative(), start)
-    else {
+    let Some(backend) = crate::prompt::inkling2::load_backend(
+        &model,
+        0,
+        "",
+        o.speculative(),
+        &TextLoraOptions::default(),
+        start,
+    ) else {
         return ExitCode::from(1);
     };
     bench_on(&backend, o)

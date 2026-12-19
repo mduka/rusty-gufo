@@ -109,6 +109,40 @@ context and selected rollback depth (about 27.5 KiB per context token with
 MTP, measured on gfx1151); admission reserves the configured capacity before
 creating sessions.
 
+## Text adapters
+
+Load a GGUF LoRA with `gufo serve llm --model "$MODEL" --lora adapter.gguf`
+(Gufo #1538). Add `--lora-init-without-apply` to start with stock defaults; a
+request then selects the first file with `"lora":[{"id":0,"scale":1}]`
+([server guide](../../SERVER.md#text-adapters)). Use the base GGUF's tensor
+names and row order (Gufo #1538, #2039, #2040). Flash-Next accepts dense
+factors for `attn_q` (each head's query and output gate interleaved),
+`attn_k`, `attn_v` and `attn_output` on full-attention layers, `attn_qkv`,
+`attn_gate` and `ssm_out` on GDN layers, and `ffn_gate_shexp`,
+`ffn_up_shexp` and `ffn_down_shexp` on all 48 trunk layers; gate and up
+updates apply before SwiGLU. A file that targets other tensors, GDN alpha or
+beta and any routed expert included, is refused whole, and so are Prism
+(Hadamard-folded) bases and adapters whose metadata declares that basis.
+
+Control vectors register with `--steering-ablation PATH:SCALE` or
+`--steering-addition PATH:SCALE` (Gufo #1978): ablation removes each trunk
+layer's unit direction from both of its residual writes (mixer output and
+MoE output), addition adds the scaled vector to the MoE write. A
+single-session pass applies each write's term in the combine that reads the
+write (Gufo #2070), bit for bit the separate steer; a selection that only
+steers keeps the captured decode graphs, one set per selection's terms.
+Batched passes, and selections with more than one term at a write, steer
+the written rows before the combines read them, so such a pass leaves no
+MoE epilogue to a combine.
+
+The MTP head and the DFlash2 drafter keep their original weights; the
+adapted target verifies their proposals, so greedy output still equals AR.
+Targets under LoRA files run without decode graphs, and requests with
+different selections decode in separate passes. A snapshot taken under a selection
+restores only under an equivalent one. Each registered file keeps its
+factors in device memory, even at scale zero; the first file adds a 128 KiB
+rank scratch that every session shares (Gufo reserves it in every session).
+
 ## Images
 
 Use this model's `mmproj-BF16.gguf`, discovered beside the target or selected

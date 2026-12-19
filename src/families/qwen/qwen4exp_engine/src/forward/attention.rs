@@ -36,6 +36,47 @@ impl Pass<'_> {
         project_output: bool,
         ffn_down: Option<&Matrix>,
     ) -> Result<()> {
+        self.attention_mixer(
+            a,
+            cache,
+            control,
+            n,
+            last_only,
+            projections_ready,
+            project_output,
+            ffn_down,
+        )?;
+        if !project_output {
+            return Ok(());
+        }
+        // The output projection read the gated context rows (Gufo #1538).
+        if let Some(site) = self.lora_at(Slot::MixerOut) {
+            let (r, w) = (self.row, self.w);
+            let regime = self.lora_regime(n);
+            let x = self.s.phase.slice(self.s.ctx.at(r * w.q));
+            let out = at_mut(&mut self.s.block_out, r * w.hidden);
+            self.ctx
+                .lora
+                .add(self.ctx.stream, site, x, out, n, regime, None)
+                .map_err(launch_error("attention output adapter"))?;
+        }
+        self.steer_output(n, false)
+    }
+
+    /// The attention mixer of [`Pass::attention`] without the adapter
+    /// update of its output (`DefaultAttention`).
+    #[allow(clippy::too_many_arguments)]
+    fn attention_mixer(
+        &mut self,
+        a: &Attention,
+        cache: &mut AttentionState,
+        control: &AttentionControl<'_>,
+        n: u32,
+        last_only: bool,
+        projections_ready: bool,
+        project_output: bool,
+        ffn_down: Option<&Matrix>,
+    ) -> Result<()> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
         let stream = self.ctx.stream;
@@ -55,7 +96,8 @@ impl Pass<'_> {
                 && (heads == 24 || heads == 16)
                 && kv_heads == 2
                 && d == 256
-                && rotary == 64;
+                && rotary == 64
+                && !self.has_mixer_input_lora(false);
             if fused_projection {
                 self.ctx.prepare_half(at(&self.s.mixed, r * w.hidden), n, qkv.cols as usize)?;
                 let half = self.ctx.stage.x_half.slice(0..n as usize * qkv.cols as usize);
@@ -97,6 +139,7 @@ impl Pass<'_> {
                         self.s.phase.slice_mut(self.s.qg.at(r * w.qg)),
                         n,
                     )?;
+                    self.add_mixer_inputs(Some(qkv), false, r, n, self.lora_regime(n))?;
                 }
                 let ([qg], [q, gate]) = self.s.phase.views(
                     [self.s.qg.at(r * w.qg)],
@@ -160,6 +203,7 @@ impl Pass<'_> {
                 self.ctx.dense_q(q, &xq, self.s.phase.slice_mut(self.s.qg.at(qg_at)))?;
                 self.ctx.dense_q(kk, &xq, self.s.phase.slice_mut(self.s.k.at(r * w.kv)))?;
                 self.ctx.dense_q(v, &xq, self.s.phase.slice_mut(self.s.v.at(r * w.kv)))?;
+                self.add_mixer_inputs(None, false, r, n, self.lora_regime(n))?;
             }
             let ([qg], [q, gate]) = self
                 .s

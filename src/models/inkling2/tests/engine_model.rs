@@ -174,7 +174,7 @@ fn batched_steps_give_each_session_its_own_tokens() {
         let mut refs: Vec<&mut Session> = sessions.iter_mut().collect();
         let mut next = vec![0i32; refs.len()];
         let host = vec![false; refs.len()];
-        e.decode_batch_rows(&mut refs, &tokens, &host, &mut next, None).expect("batch step");
+        e.decode_batch_rows(&mut refs, &tokens, &host, &mut next, None, None).expect("batch step");
         tokens = next;
     }
     assert_eq!(together, alone, "batched decode differs from single-session decode");

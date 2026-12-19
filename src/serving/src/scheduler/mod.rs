@@ -10,13 +10,17 @@
 //! pass of the profile's width, split by layers with a decode round between
 //! groups, and every due decoder runs before further prefill.
 //! Decode is batched across requests at the smallest plan that covers them.
+//! Requests of different adapter selections never share a pass: while an
+//! adapted request is runnable, each decode round steps its rows once in
+//! batches of one selection, and only rows with compatible peers prepare
+//! batch execution (Gufo #1536); without one, every path is the stock one.
 //! Output pieces reach the waiting thread through bounded per-request
 //! queues. A panic on the scheduler thread fails every request, resident
 //! and queued, and the scheduler then refuses work for good
 //! ([`GenerationErrorCode::SchedulerFailed`]).
 
 use std::any::Any;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -51,15 +55,18 @@ use crate::sched::{
     WorkQueues,
 };
 use crate::stop_sequences::{MAX_STOP_SEQUENCES, StopSequenceFilter, validate_stop_sequences};
+use crate::text_lora::{LoraSnapshot, RequestLora};
 
 mod admission;
 mod decode;
+mod decode_round;
 mod prefill;
 mod request;
 mod state;
 mod submit;
 mod worker;
 
+use decode_round::{retire_stopped_decoders, take_compatible_decoders};
 pub use request::*;
 use worker::*;
 
@@ -229,6 +236,12 @@ pub struct RequestMetadata<C> {
     /// A chat template rendered the prompt: whitespace it trimmed from the
     /// edges of a replayed reply is no edit (#1158).
     pub chat_template: bool,
+    /// The adapter selection the registry admitted
+    /// ([`TextLoraRegistry::admit`](crate::text_lora::TextLoraRegistry::admit));
+    /// `None` runs stock and clears what an earlier request installed on a
+    /// reused state (Gufo #1536). Requests of different selections never
+    /// share a pass.
+    pub lora: LoraSnapshot,
 }
 
 impl<C> Default for RequestMetadata<C> {
@@ -247,6 +260,7 @@ impl<C> Default for RequestMetadata<C> {
             stop_at_eos: true,
             return_progress: false,
             chat_template: false,
+            lora: None,
         }
     }
 }
@@ -348,6 +362,12 @@ struct Work<R: TextModelRunner> {
     client_id: String,
     prompt: Vec<Token>,
     prompt_context: Option<Arc<R::PromptContext>>,
+    /// The request's adapter selection with its cache inputs, made at
+    /// submission (`ScheduledRequest::lora`).
+    pub(super) lora: RequestLora,
+    /// Counted in [`Worker::active_lora_residents`] while runnable
+    /// (`counted_active_lora`).
+    counted_active_lora: bool,
     cache_prompt: bool,
     cache_persist: bool,
     cache_capture: bool,
@@ -425,6 +445,16 @@ struct Work<R: TextModelRunner> {
 impl<R: TextModelRunner> Work<R> {
     fn is_terminal(&self) -> bool {
         self.shared.is_terminal()
+    }
+
+    /// The inputs that key the prompt in the cache (`CacheInputs`): the
+    /// selection's for an adapted request, else the model context. Before
+    /// admission only: the session then takes the context.
+    fn cache_inputs(&self) -> Option<&dyn PromptContext> {
+        match self.lora.inputs() {
+            Some(inputs) => Some(inputs),
+            None => self.prompt_context.as_deref().map(|context| context as &dyn PromptContext),
+        }
     }
 
     /// Adds the timed prefill and decode work in the result since the last

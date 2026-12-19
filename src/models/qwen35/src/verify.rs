@@ -17,12 +17,14 @@
 use gufo_hip::{
     DeviceBuffer, DeviceSlice, DeviceSliceMut, GgmlType, Launch, LaunchError, QuantTensor, Stream,
 };
+use gufo_lora::device::LowRankRegime;
 use gufo_qwen_kernels as k;
 
 use crate::arena::{
     Forward, MAX_VERIFY_ROWS, MAX_WIDE_VERIFY_ROWS, Scratch, SessionBuffers, replay_capacity,
 };
 use crate::config::NORM_EPS;
+use crate::lora::{Adapted, Slot, has_control_inputs, has_ffn_inputs, site, steer_residual};
 use crate::routes::{bf16_weights, supports_exact_shared_projection};
 use crate::weights::{LayerWeights, Mixer};
 
@@ -89,12 +91,16 @@ fn invalid(param: &'static str, reason: &'static str) -> LaunchError {
 /// Runs the tokens in `x.tokens` of every item, row after row, whose
 /// positions are in `x.positions`. Leaves each row's greedy token in
 /// `x.sampled` and each item's logits rows in its `verification_logits`.
+/// `lora`, every item's compatible selection, applies its updates and
+/// steering in the small-row regime of decode (`ForwardVerificationBatch`'s
+/// adapted instantiation), and marks rows whose logits are not finite.
 pub(crate) fn verify_batch(
     f: Forward<'_>,
     x: &mut Scratch,
     items: &mut [Item<'_>],
     taps: &[u32],
     capture_hidden: bool,
+    lora: Option<&mut Adapted<'_>>,
 ) -> Result<(), LaunchError> {
     let vocab = f.weights.config.vocab_size as usize;
     // One session may verify a wide chain; batched sessions keep eight rows.
@@ -142,7 +148,7 @@ pub(crate) fn verify_batch(
     let result = if buffer.len() < needed {
         Err(invalid("verification_logits", "holds the rows and features of the verification"))
     } else {
-        run(f, x, &mut buffer, items, &offsets, taps, capture_hidden, reuse_gate)
+        run(f, x, &mut buffer, items, &offsets, taps, capture_hidden, reuse_gate, lora)
     };
     if single {
         items[0].buffers.verification_logits = Some(buffer);
@@ -164,6 +170,7 @@ fn run(
     taps: &[u32],
     capture_hidden: bool,
     reuse_gate: bool,
+    mut lora: Option<&mut Adapted<'_>>,
 ) -> Result<(), LaunchError> {
     let (s, w, max_context) = (f.stream, f.weights, f.max_context);
     let c = &w.config;
@@ -221,6 +228,13 @@ fn run(
                 )?;
                 project(s, &at.k, input, x.k.slice_mut(0..n * kv), n, kv, hidden)?;
                 project(s, &at.v, input, x.v.slice_mut(0..n * kv), n, kv, hidden)?;
+                if let Some(a) = lora.as_deref_mut() {
+                    let small = LowRankRegime::SmallRows;
+                    let q = x.ssm_qkv.slice_mut(0..n * 2 * attention);
+                    a.add(s, l, Slot::AttnQ, input, q, n, small)?;
+                    a.add(s, l, Slot::AttnK, input, x.k.slice_mut(0..n * kv), n, small)?;
+                    a.add(s, l, Slot::AttnV, input, x.v.slice_mut(0..n * kv), n, small)?;
+                }
                 k::batched_unpack_qg(
                     s,
                     x.ssm_qkv.slice(0..n * 2 * attention),
@@ -310,8 +324,11 @@ fn run(
                 project(s, &r.gate, input, x.ssm_gate.slice_mut(0..n * inner), n, inner, hidden)?;
                 // Adjacent Q8_0 alpha and beta form one 96-row matrix whose
                 // rows interleave `[alpha | beta]` (`LaunchSsmControls`).
+                // An alpha or beta update keeps both controls in their own
+                // rows.
                 let packed_controls = (rank == 48
                     && hidden == 5120
+                    && !lora.as_deref().is_some_and(|a| has_control_inputs(a.plan, l))
                     && r.alpha.format() == GgmlType::Q8_0
                     && x.packed.len() >= n * 2 * rank)
                     .then(|| r.alpha.join(&r.beta))
@@ -332,6 +349,14 @@ fn run(
                     project(s, &r.beta, input, x.beta.slice_mut(0..n * rank), n, rank, hidden)?;
                     rank
                 };
+                if let Some(a) = lora.as_deref_mut() {
+                    let small = LowRankRegime::SmallRows;
+                    let gate = x.ssm_gate.slice_mut(0..n * inner);
+                    a.add(s, l, Slot::SsmQkv, input, x.ssm_qkv.slice_mut(0..n * qkv), n, small)?;
+                    a.add(s, l, Slot::SsmGate, input, gate, n, small)?;
+                    a.add(s, l, Slot::SsmAlpha, input, x.alpha.slice_mut(0..n * rank), n, small)?;
+                    a.add(s, l, Slot::SsmBeta, input, x.beta.slice_mut(0..n * rank), n, small)?;
+                }
                 if items.len() > 1 {
                     // One launch pair over every item's state and rows
                     // (`LaunchSSMConvRecurrenceBatch`).
@@ -502,13 +527,30 @@ fn run(
                 )?;
             }
         }
-        k::batched_residual_add(
+        if let Some(a) = lora.as_deref_mut() {
+            // Both mixers read their output projection's input from `ssm_out`.
+            let width = if matches!(layer.mixer, Mixer::Attention(_)) { attention } else { inner };
+            let attn_out = x.attn_out.slice_mut(0..n * hidden);
+            let small = LowRankRegime::SmallRows;
+            a.add(s, l, Slot::MixerOut, x.ssm_out.slice(0..n * width), attn_out, n, small)?;
+        }
+        if !steer_residual(
+            lora.as_deref().map(|a| a.plan),
             s,
-            x.attn_out.slice(0..n * hidden),
+            site(l, Slot::MixerOut),
             x.hidden.slice_mut(0..n * hidden),
+            x.attn_out.slice_mut(0..n * hidden),
             n,
             hidden,
-        )?;
+        )? {
+            k::batched_residual_add(
+                s,
+                x.attn_out.slice(0..n * hidden),
+                x.hidden.slice_mut(0..n * hidden),
+                n,
+                hidden,
+            )?;
+        }
         k::batched_rms_norm(
             s,
             x.hidden.slice(0..n * hidden),
@@ -518,7 +560,7 @@ fn run(
             hidden,
             NORM_EPS,
         )?;
-        ffn_activation(s, x, layer, n, ffn, hidden)?;
+        ffn_activation(s, x, layer, n, ffn, hidden, l, lora.as_deref_mut())?;
         project(
             s,
             &layer.ffn_down,
@@ -528,13 +570,28 @@ fn run(
             hidden,
             ffn,
         )?;
-        k::batched_residual_add(
+        if let Some(a) = lora.as_deref_mut() {
+            let ffn_out = x.ffn_out.slice_mut(0..n * hidden);
+            let small = LowRankRegime::SmallRows;
+            a.add(s, l, Slot::FfnDown, x.ffn_act.slice(0..n * ffn), ffn_out, n, small)?;
+        }
+        if !steer_residual(
+            lora.as_deref().map(|a| a.plan),
             s,
-            x.ffn_out.slice(0..n * hidden),
+            site(l, Slot::FfnDown),
             x.hidden.slice_mut(0..n * hidden),
+            x.ffn_out.slice_mut(0..n * hidden),
             n,
             hidden,
-        )?;
+        )? {
+            k::batched_residual_add(
+                s,
+                x.ffn_out.slice(0..n * hidden),
+                x.hidden.slice_mut(0..n * hidden),
+                n,
+                hidden,
+            )?;
+        }
         if capture_hidden && let Some(tap) = taps.iter().position(|&t| t == l) {
             s.copy_2d(
                 x.hidden.slice(0..n * hidden),
@@ -597,6 +654,9 @@ fn run(
         x.ffn_out.slice_mut(0..n * hidden),
         n * hidden,
     )?;
+    if lora.is_some() {
+        gufo_lora::device::check_lora_logits(s, logits, x.sampled.slice_mut(0..n), n, vocab)?;
+    }
     for (item, &offset) in items.iter_mut().zip(offsets) {
         let rows = logits.range(offset * vocab..(offset + item.rows) * vocab);
         if let Some(buffer) = item.buffers.verification_logits.as_mut() {
@@ -612,6 +672,10 @@ fn run(
 
 /// `LaunchFfnActivation`: the fused packed kernel where it applies, else the
 /// adjacent gate and up rows as one projection, else two.
+///
+/// An adapted gate or up projection of layer `l` (`lora`) leaves the
+/// packed routes and adds its update before SwiGLU.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ffn_activation(
     s: &Stream,
     x: &mut Scratch,
@@ -619,10 +683,17 @@ pub(crate) fn ffn_activation(
     n: usize,
     ffn: usize,
     hidden: usize,
+    l: u32,
+    lora: Option<&mut Adapted<'_>>,
 ) -> Result<(), LaunchError> {
-    let gate_up = (n >= 2 && ffn == 17408 && hidden == 5120 && packs_ffn(layer.ffn_gate.format()))
-        .then(|| layer.ffn_gate.join(&layer.ffn_up))
-        .flatten();
+    let adapted = lora.filter(|a| has_ffn_inputs(a.plan, l));
+    let gate_up = (adapted.is_none()
+        && n >= 2
+        && ffn == 17408
+        && hidden == 5120
+        && packs_ffn(layer.ffn_gate.format()))
+    .then(|| layer.ffn_gate.join(&layer.ffn_up))
+    .flatten();
     let input = x.normed.slice(0..n * hidden);
     if let Some(gate_up) = &gate_up {
         let fused = k::packed_quant_swiglu_fp32(
@@ -650,6 +721,11 @@ pub(crate) fn ffn_activation(
     }
     project(s, &layer.ffn_gate, input, x.ffn_gate.slice_mut(0..n * ffn), n, ffn, hidden)?;
     project(s, &layer.ffn_up, input, x.ffn_up.slice_mut(0..n * ffn), n, ffn, hidden)?;
+    if let Some(a) = adapted {
+        let small = LowRankRegime::SmallRows;
+        a.add(s, l, Slot::FfnGate, input, x.ffn_gate.slice_mut(0..n * ffn), n, small)?;
+        a.add(s, l, Slot::FfnUp, input, x.ffn_up.slice_mut(0..n * ffn), n, small)?;
+    }
     k::batched_swiglu(
         s,
         x.ffn_gate.slice(0..n * ffn),

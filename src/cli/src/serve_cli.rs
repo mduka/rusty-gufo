@@ -13,6 +13,7 @@ use std::time::Duration;
 use gufo_cli::serve as cli;
 use gufo_core::json::Value;
 use gufo_core::sampling::{SamplingConfig, SamplingOverrides};
+use gufo_core::text::lora::TextLoraOptions;
 use gufo_core::text::{ReasoningEffort, ReasoningOptions};
 use gufo_ext_image::ImageLora;
 use gufo_serve::image_api::{ImageLoraOptions, validate_lora_options};
@@ -133,9 +134,10 @@ impl Gemma4Options {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlmOptions {
     pub model: String,
-    /// `--lora` and `--lora-scaled`: the adapter files, in adapter ID order.
-    /// No runner registers text adapters, so loading refuses any.
-    pub lora: Vec<String>,
+    /// `--lora`, `--lora-scaled`, `--steering-ablation` and
+    /// `--steering-addition`: the adapter files in adapter ID order, which
+    /// the runner registers (`TextLoraOptions`).
+    pub lora: TextLoraOptions,
     /// `--mmproj`; empty when not given.
     pub vision_model: String,
     /// `--served-model-name` in command-line order, the first primary; empty
@@ -282,8 +284,8 @@ pub struct ServeRequest {
 /// The raw `serve llm` options before validation.
 struct LlmCli {
     model: String,
-    /// `--lora` and `--lora-scaled`: the adapter files, in adapter ID order.
-    lora: Vec<String>,
+    /// The adapter files in adapter ID order.
+    lora: TextLoraOptions,
     served_model_names: Vec<String>,
     /// Zero: the model's native context.
     max_context: u32,
@@ -334,7 +336,7 @@ impl LlmCli {
     fn new() -> Self {
         Self {
             model: String::new(),
-            lora: Vec::new(),
+            lora: TextLoraOptions::default(),
             served_model_names: Vec::new(),
             max_context: 0,
             max_tokens: -1,
@@ -537,7 +539,7 @@ fn llm_cli_of(config: &cli::text::Config, tokens: &[Vec<u8>]) -> Result<LlmCli, 
     let own = &config.rusty_gufo;
     let string = |value: &Option<Vec<u8>>, default: String| value.as_deref().map_or(default, text);
     cli.model = text(&config.model);
-    cli.lora = crate::text_lora::adapter_paths(&config.lora);
+    cli.lora = crate::text_lora::options(&config.lora);
     cli.vision_model_path = text(&config.vision_model_path);
     cli.served_model_names = names(&config.served_model_names);
     // The parser bounded the context to 32 bits.
@@ -1680,11 +1682,12 @@ mod tests {
         assert_eq!(draft(&dir.path().join("missing.gguf"), &mtp), "");
     }
 
-    /// `--lora` and `--lora-scaled` give the adapter files in adapter ID
-    /// order, across both options, for loading to refuse; the apply flag
-    /// alone gives none (Gufo #1536).
+    /// `--lora`, `--lora-scaled` and the steering options give the adapter
+    /// files in adapter ID order, across all four options, with their scales
+    /// and kinds; the apply flag alone gives none (Gufo #1536, #1978).
     #[test]
     fn text_adapters_reach_the_load() {
+        use gufo_core::text::lora::TextAdapterKind;
         let lora = |extra: &[&str]| {
             let args: Vec<&str> = ["llm", "-m", "m.gguf"].iter().chain(extra).copied().collect();
             let Modality::Llm(options) = run_request(&args, &[]).modality else {
@@ -1692,11 +1695,31 @@ mod tests {
             };
             options.lora
         };
-        assert!(lora(&[]).is_empty());
-        assert!(lora(&["--lora-init-without-apply"]).is_empty());
+        assert!(!lora(&[]).requested());
+        let alone = lora(&["--lora-init-without-apply"]);
+        assert!(!alone.requested() && alone.init_without_apply);
+        let files = lora(&[
+            "--lora",
+            "a.gguf,\"b,c.gguf\"",
+            "--steering-ablation",
+            "s.gguf:0.25",
+            "--lora-scaled",
+            "d.gguf:0.5",
+            "--steering-addition",
+            "t.gguf:-1",
+        ])
+        .files;
+        let listed: Vec<_> =
+            files.iter().map(|file| (file.path.as_str(), file.scale, file.kind)).collect();
         assert_eq!(
-            lora(&["--lora", "a.gguf,\"b,c.gguf\"", "--lora-scaled", "d.gguf:0.5"]),
-            ["a.gguf", "b,c.gguf", "d.gguf"]
+            listed,
+            [
+                ("a.gguf", 1.0, TextAdapterKind::Lora),
+                ("b,c.gguf", 1.0, TextAdapterKind::Lora),
+                ("s.gguf", 0.25, TextAdapterKind::SteeringAblation),
+                ("d.gguf", 0.5, TextAdapterKind::Lora),
+                ("t.gguf", -1.0, TextAdapterKind::SteeringAddition),
+            ]
         );
     }
 

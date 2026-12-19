@@ -675,6 +675,8 @@ dependencies = [
  "gufo-inkling2-kernels",
  "gufo-json",
  "gufo-kernel-build",
+ "gufo-lora",
+ "gufo-lora-kernels",
  "gufo-mem",
  "gufo-serve",
  "memchr",
@@ -733,6 +735,27 @@ name = "gufo-loom-embed"
 version = "0.1.0"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "gufo-lora"
+version = "0.1.0"
+dependencies = [
+ "gufo-core",
+ "gufo-formats",
+ "gufo-hip",
+ "gufo-kernel-build",
+ "gufo-lora",
+ "gufo-lora-kernels",
+ "sha2",
+]
+
+[[package]]
+name = "gufo-lora-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
 ]
 
 [[package]]
@@ -907,6 +930,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-lora-kernels",
 ]
 
 [[package]]
@@ -987,6 +1011,7 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-lora",
  "gufo-mem",
  "gufo-qwen",
  "gufo-qwen-kernels",
@@ -1033,6 +1058,7 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-lora",
  "gufo-qwen",
  "gufo-qwen38-flash-next-kernels",
  "gufo-qwen4exp",
@@ -1060,6 +1086,7 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-lora",
  "gufo-qwen",
  "gufo-qwen4-35b-a3b-kernels",
  "gufo-qwen4exp",
@@ -1087,6 +1114,7 @@ dependencies = [
  "gufo-formats",
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-lora",
  "gufo-mem",
  "gufo-qwen",
  "gufo-qwen-kernels",
@@ -1104,6 +1132,7 @@ version = "0.1.0"
 dependencies = [
  "gufo-hip",
  "gufo-kernel-build",
+ "gufo-lora-kernels",
  "gufo-qwen38-flash-next-kernels",
  "gufo-qwen4-35b-a3b-kernels",
 ]

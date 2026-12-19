@@ -456,6 +456,35 @@ fn ties_and_isolation() {
     index.erase(second);
 }
 
+/// Only a tree without records is forgotten, with its charge, and its
+/// identity can register again (`Unregistration`, Gufo #1536).
+#[test]
+fn unregistration() {
+    let ledger = ResourceLedger::new(INDEX_LIMITS);
+    let mut index = registered(&ledger);
+    let (before, metadata) = (ledger.snapshot().total_bytes, index.metadata_bytes());
+    index.register(vec![2], &INDEX_COMPONENTS, None).expect("register");
+    let tokens = [1, 2, 3];
+    let checkpoint = index_checkpoint_with(&ledger, &tokens, &[2], &[], &INDEX_COMPONENTS, None);
+    let entry = index.insert_checkpoint(checkpoint, resident_components(), 0).expect("insert");
+    assert!(!index.unregister(&[2]) && !index.unregister(&[3]));
+    index.erase(entry);
+    assert!(index.unregister(&[2]));
+    assert_eq!(ledger.snapshot().total_bytes, before);
+    assert_eq!(index.metadata_bytes(), metadata);
+    let mut q = plain(&tokens);
+    q.compatibility = vec![2];
+    assert_eq!(index.lookup(&q).expect("lookup").reason, SelectionReason::UnknownCompatibility);
+    index.register(vec![2], &INDEX_COMPONENTS, None).expect("register again");
+    let checkpoint = index_checkpoint_with(&ledger, &tokens, &[2], &[], &INDEX_COMPONENTS, None);
+    index.insert_checkpoint(checkpoint, resident_components(), 0).expect("insert");
+    assert!(index.lookup(&q).expect("lookup").selected.is_some());
+    // The tree registered first keeps its slot and its own records.
+    let first = index_checkpoint(&ledger, &tokens);
+    index.insert_checkpoint(first, resident_components(), 0).expect("insert");
+    assert!(index.lookup(&plain(&tokens)).expect("lookup").selected.is_some());
+}
+
 #[test]
 fn long_prompt_and_memory() {
     let ledger = ResourceLedger::new(INDEX_LIMITS);

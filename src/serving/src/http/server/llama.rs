@@ -2,6 +2,8 @@
 //! `/props`, `/slots`, `/metrics`, `/lora-adapters`) and the model list.
 
 use super::*;
+use gufo_core::text::lora::TextAdapterKind;
+
 use crate::chat_request::{decode_lora, decode_lora_member};
 
 pub(super) fn llama_completion(
@@ -31,24 +33,45 @@ pub(super) fn llama_completion(
         let cache_prompt = try_response!(read_cache_prompt(&body));
         let cache_persist = try_response!(read_cache_persist(&body));
         let cache_capture = try_response!(read_cache_capture(&body));
-        // No text adapter is registered: a nonempty `lora` is refused.
-        if let Some(rejection) = decode_lora_member(&body)
+        let lora = match decode_lora_member(&body, backend.lora_count())
             .map_err(|failure| Error::new(TextErrorKind::Logic, failure.to_string()))?
         {
-            return Ok(rejection);
-        }
-        let result = backend.complete(
-            prompt,
-            max_tokens,
-            &sampling,
-            request.is_cancelled.as_ref(),
-            None,
-            &request.client_id,
-            &stop_sequences,
-            cache_prompt,
-            cache_persist,
-            cache_capture,
-        )?;
+            Ok(lora) => lora,
+            Err(rejection) => return Ok(rejection),
+        };
+        // A selection takes the scheduled request, as Gufo's route does.
+        let result = if lora.is_empty() {
+            backend.complete(
+                prompt,
+                max_tokens,
+                &sampling,
+                request.is_cancelled.as_ref(),
+                None,
+                &request.client_id,
+                &stop_sequences,
+                cache_prompt,
+                cache_persist,
+                cache_capture,
+            )?
+        } else {
+            crate::backend::start_complete(
+                backend,
+                prompt,
+                max_tokens,
+                &sampling,
+                request.is_cancelled.clone(),
+                false,
+                false,
+                &request.client_id,
+                &stop_sequences,
+                false,
+                cache_prompt,
+                cache_persist,
+                cache_capture,
+                &lora,
+            )?
+            .wait(None)?
+        };
         let limited = result.finish_reason == FinishReason::Length;
         let matched = result.finish_reason == FinishReason::StopSequence;
         let response = Value::object()
@@ -69,26 +92,50 @@ pub(super) fn llama_completion(
     })())
 }
 
-/// `GET /lora-adapters`: the registered text adapters, none in this build
-/// (Gufo #1536).
+/// `GET /lora-adapters`: the registered text adapters with their default
+/// scales, a control vector with its steering mode (Gufo #1536, #1978).
 pub(super) fn lora_adapters(
     _request: &HttpRequest,
-    _backend: &Arc<dyn TextGenerationBackend>,
+    backend: &Arc<dyn TextGenerationBackend>,
 ) -> Result<HttpResponse> {
-    Ok(ok(&Value::array()))
+    let list = backend
+        .lora_adapters()
+        .into_iter()
+        .map(|entry| {
+            let item = Value::object()
+                .with("id", entry.id)
+                .with("path", entry.path.as_str())
+                .with("scale", f64::from(entry.scale))
+                .with("task_name", entry.task_name.as_str())
+                .with("prompt_prefix", entry.prompt_prefix.as_str());
+            match entry.kind {
+                TextAdapterKind::Lora => item,
+                TextAdapterKind::SteeringAblation => item.with("steering", "ablation"),
+                TextAdapterKind::SteeringAddition => item.with("steering", "addition"),
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(ok(&Value::from(list)))
 }
 
 /// `POST /lora-adapters`: new default scales for the registered text
-/// adapters. None is registered, so only an empty array is accepted.
+/// adapters; those the body leaves out default to zero.
 pub(super) fn replace_lora_adapters(
     request: &HttpRequest,
-    _backend: &Arc<dyn TextGenerationBackend>,
+    backend: &Arc<dyn TextGenerationBackend>,
 ) -> Result<HttpResponse> {
-    match decode_lora(&request.body) {
-        Ok(Some(rejection)) => Ok(rejection),
-        Ok(None) => Ok(ok(&Value::object().with("success", true))),
-        Err(failure) => Err(Error::new(TextErrorKind::Logic, failure.to_string())),
+    let lora = match decode_lora(&request.body, backend.lora_count()) {
+        Ok(Ok(lora)) => lora,
+        Ok(Err(rejection)) => return Ok(rejection),
+        Err(failure) => return Err(Error::new(TextErrorKind::Logic, failure.to_string())),
+    };
+    if let Err(error) = backend.replace_lora(&lora) {
+        if error.kind() == TextErrorKind::InvalidArgument {
+            return Ok(invalid_compatibility_request(error.message()));
+        }
+        return Err(error);
     }
+    Ok(ok(&Value::object().with("success", true)))
 }
 
 /// A token's bytes as llama-server's `with_pieces` spells them: a string

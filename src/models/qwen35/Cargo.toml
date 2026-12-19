@@ -21,6 +21,7 @@ gufo-engine-runner.workspace = true
 gufo-ext-llm.workspace = true
 gufo-formats.workspace = true
 gufo-hip = { workspace = true, features = ["cache"] }
+gufo-lora.workspace = true
 gufo-mem.workspace = true
 gufo-qwen = { path = "../qwen" }
 gufo-qwen-kernels = { path = "../qwen/kernels" }
@@ -28,6 +29,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 gufo-engine-runner = { workspace = true, features = ["testing"] }
+gufo-lora = { workspace = true, features = ["testing"] }
 gufo-serve.workspace = true
 png.workspace = true
 serde_json.workspace = true

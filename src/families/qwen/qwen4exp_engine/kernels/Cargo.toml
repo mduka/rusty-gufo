@@ -19,6 +19,9 @@ gufo-hip.workspace = true
 # the mixer checks compare with the shared kernels' unfused route.
 gufo-qwen38-flash-next-kernels = { path = "../../../../models/qwen38_flash_next/kernels" }
 gufo-qwen4-35b-a3b-kernels = { path = "../../../../models/qwen4_35b_a3b/kernels" }
+# The standalone steering kernel, the eager route the combines' fused
+# steering checks compare with.
+gufo-lora-kernels.workspace = true
 
 [build-dependencies]
 gufo-kernel-build.workspace = true

@@ -27,17 +27,25 @@ impl Model {
         let mut draws = Vec::with_capacity(requests.len());
         let mut lookups = Vec::with_capacity(requests.len());
         let mut active = vec![false; requests.len()];
-        for (i, r) in requests.iter_mut().enumerate() {
+        // One pass shares the target projections: equivalent adapter
+        // selections only.
+        let mut first = None;
+        for i in 0..requests.len() {
+            let same_target =
+                first.is_none_or(|f: usize| requests[f].session.same_target(requests[i].session));
+            let r = &mut requests[i];
             epochs.push(r.session.native.mutation_epoch());
             draws.push(r.sampler.save_draw_state());
             lookups.push(r.session.lookup.save());
-            let valid = r.session.valid && r.max_tokens > 0 && !r.session.tokens.is_empty();
+            let valid =
+                r.session.valid && r.max_tokens > 0 && !r.session.tokens.is_empty() && same_target;
             if !valid {
                 outcomes[i].error = "invalid or non-independent batch request".into();
             } else if r.session.native.check_cancelled() {
                 outcomes[i].error = "generation cancelled".into();
             } else {
                 active[i] = true;
+                first.get_or_insert(i);
             }
         }
         let batch = if active.iter().any(|&a| a) {
@@ -124,18 +132,24 @@ impl Model {
         let mut outcomes: Vec<Outcome> = (0..requests.len()).map(|_| Outcome::default()).collect();
         let mut epochs = Vec::with_capacity(requests.len());
         let mut active = vec![false; requests.len()];
-        for (i, r) in requests.iter_mut().enumerate() {
+        let mut first = None;
+        for i in 0..requests.len() {
+            let same_target =
+                first.is_none_or(|f: usize| requests[f].session.same_target(requests[i].session));
+            let r = &mut requests[i];
             epochs.push(r.session.native.mutation_epoch());
             let valid = r.session.valid
                 && r.token >= 0
                 && (r.token as u32) < vocab
-                && r.session.position() < r.session.context_size();
+                && r.session.position() < r.session.context_size()
+                && same_target;
             if !valid {
                 outcomes[i].error = "invalid or non-independent batch request".into();
             } else if r.session.native.check_cancelled() {
                 outcomes[i].error = "generation cancelled".into();
             } else {
                 active[i] = true;
+                first.get_or_insert(i);
             }
         }
         let batch = if active.iter().any(|&a| a) {
@@ -253,7 +267,7 @@ impl Model {
                     }
                 })
                 .collect();
-            Some(self.batch_policy.choose(&rows, batch_context))
+            Some(self.batch_policy(requests[ids[0]].session).choose(&rows, batch_context))
         } else {
             None
         };
@@ -533,7 +547,7 @@ impl Model {
         }
         let used_lookup = pending.iter().any(|p| p.lookup != 0);
         if used_lookup {
-            self.batch_policy.skip_cycle();
+            self.batch_policy(requests[ids[0]].session).skip_cycle();
         }
         if let Some(drafts) = batch_drafts
             && !used_lookup
@@ -541,7 +555,12 @@ impl Model {
             && ids.iter().all(|&i| outcomes[i].completed)
         {
             let ms = cycle_start.elapsed().as_secs_f32() * 1000.0;
-            self.batch_policy.observe(ids.len(), batch_context, drafts, ms);
+            self.batch_policy(requests[ids[0]].session).observe(
+                ids.len(),
+                batch_context,
+                drafts,
+                ms,
+            );
         }
         Ok(())
     }

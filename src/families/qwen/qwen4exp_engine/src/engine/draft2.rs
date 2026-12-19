@@ -4,7 +4,9 @@
 
 use super::*;
 use crate::dflash2::{Request, WINDOW, WINDOW_HEADER_BYTES, WindowHeader};
-use crate::dflash2_policy::{self as d2policy, BatchSession, BlockGrammar};
+use crate::dflash2_policy::{
+    self as d2policy, BatchSession, BlockGrammar, CHAIN_PRIOR, Calibration, Rate,
+};
 
 /// The request's grammar for [`d2policy::fit_block`] (`SamplerGrammar`).
 struct SamplerGrammar(SamplerState);
@@ -31,7 +33,62 @@ fn constrain_drafts(rq: &mut Request, sampler: &SamplerState) {
     d2policy::fit_block(rq, &mut grammar);
 }
 
+/// One target's DFlash2 width estimates (`D2Estimates`): the acceptance
+/// calibration, P(every draft survives | its calibrated estimate) observed
+/// on cycles that verify grammar tokens after the drafts (Gufo #1780), and
+/// the long-run rate.
+#[derive(Debug, Clone)]
+pub(super) struct D2Estimates {
+    cal: Calibration,
+    chain_cal: Calibration,
+    pub(super) rate: Rate,
+}
+
+impl D2Estimates {
+    pub(super) fn new(costs: Costs, sampled: bool) -> Self {
+        Self {
+            cal: costs.calibration(sampled),
+            chain_cal: Calibration::with_prior(&CHAIN_PRIOR),
+            rate: Rate::new(costs),
+        }
+    }
+}
+
 impl Session {
+    /// Makes the estimates a cycle's widths read the most recent of their
+    /// session, fresh ones for a selection it has none of, as every read of
+    /// Gufo's `SelectionFeedback::For` does; [`Session::d2_estimates_read`]
+    /// then reads them.
+    fn touch_d2_estimates(&mut self, sampled: bool) {
+        self.d2_estimates_mut(sampled);
+    }
+
+    /// The estimates a cycle's widths read: the request's own when sampled,
+    /// else the greedy ones of the session's target, stock or under its
+    /// adapter selection (`D2Calibration`, `D2ChainCalibration`, `D2Rate`),
+    /// once [`Session::touch_d2_estimates`] made them the most recent.
+    fn d2_estimates_read(&self, sampled: bool) -> &D2Estimates {
+        if sampled {
+            return &self.d2_sampled;
+        }
+        match &self.native.lora {
+            Some(plan) => self.d2_adapted.peek(plan.identity()),
+            None => &self.d2_greedy,
+        }
+    }
+
+    /// The estimates a cycle's observations move; a selection's become the
+    /// most recent.
+    pub(super) fn d2_estimates_mut(&mut self, sampled: bool) -> &mut D2Estimates {
+        if sampled {
+            return &mut self.d2_sampled;
+        }
+        match &self.native.lora {
+            Some(plan) => self.d2_adapted.get(plan.identity()),
+            None => &mut self.d2_greedy,
+        }
+    }
+
     /// The drafter's state of a DFlash2 session.
     pub(crate) fn d2_state(&self) -> Option<&dflash2::State> {
         self.d2.as_ref()
@@ -322,16 +379,13 @@ impl Model {
             )?;
         }
         constrain_drafts(&mut rq, sampler);
-        let (cal, rate) = if pending.sampled {
-            (&s.d2_cal_sampled, &s.d2_rate_sampled)
-        } else {
-            (&s.d2_cal, &s.d2_rate)
-        };
+        s.touch_d2_estimates(pending.sampled);
+        let estimates = s.d2_estimates_read(pending.sampled);
         let width = d2policy::choose_session_width(
             &rq.top[..rq.n],
-            cal,
+            &estimates.cal,
             &s.d2_costs,
-            rate,
+            &estimates.rate,
             pending.base,
             !pending.sampled,
         );
@@ -424,9 +478,9 @@ impl Model {
             let own = &*requests[i].session;
             widths[g] = d2policy::choose_session_width(
                 &rq[g].top[..rq[g].n],
-                &own.d2_cal_sampled,
+                &own.d2_sampled.cal,
                 &own.d2_costs,
-                &own.d2_rate_sampled,
+                &own.d2_sampled.rate,
                 p.base,
                 false,
             );
@@ -435,11 +489,14 @@ impl Model {
         }
         if !greedy.is_empty() {
             let context = greedy.iter().map(|&g| pending[who[g]].base).max().unwrap_or(0);
+            for &g in &greedy {
+                requests[who[g]].session.touch_d2_estimates(false);
+            }
             let sessions: Vec<BatchSession<'_>> = greedy
                 .iter()
                 .map(|&g| BatchSession {
                     p: &rq[g].top[..rq[g].n],
-                    cal: &requests[who[g]].session.d2_cal,
+                    cal: &requests[who[g]].session.d2_estimates_read(false).cal,
                 })
                 .collect();
             let costs = requests[who[greedy[0]]].session.d2_costs;
@@ -490,15 +547,15 @@ impl Model {
             pending.d2_free_last =
                 forced.first().is_none_or(|&f| f as i32 != pending.chain[pending.d2_drafts]);
         }
-        let cal = if pending.sampled { &s.d2_cal_sampled } else { &s.d2_cal };
+        // This cycle's proposal read made the estimates the most recent.
+        let estimates = s.d2_estimates_read(pending.sampled);
         let (mut estimate, mut expect) = (1.0f64, 1.0f64);
         for &top in &pending.d2_top[..pending.d2_drafts] {
-            estimate *= cal.estimate(top);
+            estimate *= estimates.cal.estimate(top);
             expect += estimate;
         }
         pending.d2_chain = estimate as f32;
-        let chain = if pending.sampled { &s.d2_chain_cal_sampled } else { &s.d2_chain_cal };
-        let mut survive = chain.estimate(pending.d2_chain);
+        let mut survive = estimates.chain_cal.estimate(pending.d2_chain);
         if pending.d2_free_last {
             survive *= if pending.sampled { &s.d2_free_sampled } else { &s.d2_free }.ratio();
         }
@@ -508,7 +565,7 @@ impl Model {
         let verify = costs.verify(rows, context, 1);
         let mut best = 0;
         if costs.long_run_rate() {
-            let rate = if pending.sampled { &s.d2_rate_sampled } else { &s.d2_rate }.rate();
+            let rate = estimates.rate.rate();
             let mut best_gain = 0.0;
             for k in 1..=available {
                 let gain =
@@ -543,24 +600,22 @@ impl Model {
             return;
         }
         let sampled = pending.sampled;
-        let cal = if sampled { &mut s.d2_cal_sampled } else { &mut s.d2_cal };
+        let grammar = pending.grammar_draft != 0 && pending.d2_drafts != 0;
+        let survived = keep as usize > pending.d2_drafts;
+        if grammar && pending.d2_free_last {
+            let free = if sampled { &mut s.d2_free_sampled } else { &mut s.d2_free };
+            free.observe(f64::from(pending.d2_chain), survived);
+        }
+        let estimates = s.d2_estimates_mut(sampled);
         let seen = pending.d2_drafts.min((keep - 1 + u32::from(!stop)) as usize);
         for j in 0..seen {
-            cal.observe(pending.d2_top[j], j + 1 < keep as usize);
+            estimates.cal.observe(pending.d2_top[j], j + 1 < keep as usize);
         }
-        if pending.grammar_draft != 0 && pending.d2_drafts != 0 {
-            let survived = keep as usize > pending.d2_drafts;
-            if pending.d2_free_last {
-                let free = if sampled { &mut s.d2_free_sampled } else { &mut s.d2_free };
-                free.observe(f64::from(pending.d2_chain), survived);
-            } else {
-                let chain = if sampled { &mut s.d2_chain_cal_sampled } else { &mut s.d2_chain_cal };
-                chain.observe(pending.d2_chain, survived);
-            }
+        if grammar && !pending.d2_free_last {
+            estimates.chain_cal.observe(pending.d2_chain, survived);
         }
         let drafts = pending.d2_drafts as u32;
-        let rate = if sampled { &mut s.d2_rate_sampled } else { &mut s.d2_rate };
-        rate.observe(keep.min(1 + drafts), drafts, pending.base);
+        estimates.rate.observe(keep.min(1 + drafts), drafts, pending.base);
     }
 
     /// The cached window of a capture (`CapturePrivatePiece`): at an

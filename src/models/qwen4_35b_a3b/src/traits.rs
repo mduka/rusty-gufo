@@ -5,7 +5,8 @@ use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_qwen::chat_template::{Dialect, OFFICIAL_QWEN4_TEMPLATE_SHA256};
 use gufo_qwen4exp::config::{Geometry, QWEN4_35B_A3B_GEOMETRY};
 use gufo_qwen4exp::model_traits::{
-    ContinuationTags, Dflash2PolicyTable, DraftExtensionTokens, ModelTraits, MtpCostTable,
+    ContinuationTags, Dflash2PolicyTable, DraftExtensionTokens, LoraSites, ModelTraits,
+    MtpCostTable,
 };
 use gufo_qwen4exp::policy::FLASH_NEXT_MTP_COSTS;
 use gufo_qwen4exp::script_extension::script_draft_extension;
@@ -139,5 +140,17 @@ impl ModelTraits for Qwen4Traits {
     /// interval [-0.00071, +0.00039]), NLL -0.0003 [-0.0036, +0.0030].
     fn bf16_prefill_residual(&self) -> bool {
         true
+    }
+
+    /// Qualified with MTP and DFlash2 in `tests/text_lora.rs` (Gufo #1681,
+    /// #2039, #2040).
+    fn text_lora_sites(&self) -> LoraSites {
+        LoraSites {
+            mixer_in: true,
+            mixer_out: true,
+            shared_gate_up: true,
+            shared_down: true,
+            routed_down: true,
+        }
     }
 }

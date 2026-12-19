@@ -370,9 +370,9 @@ probes = [
 
 [[launcher]]
 name = "hc_combine"
-cpp = "HcCombine"
+cpp = "HcCombineSteered"
 returns = "void"
-doc = "res[t][s] += block_out[t] * 2 sigmoid(sum(inject[t][s]) / streams); with gamma also the next mixer's grouped norm of res into xn."
+doc = "res[t][s] += block_out[t] * 2 sigmoid(sum(inject[t][s]) / streams); with gamma also the next mixer's grouped norm of res into xn. With steer_v, block_out's row is first steered by its write's term (`hip::SteeringTerm`: direction, coefficient, ablation), bit for bit the standalone steer of the row (Gufo #2070)."
 params = [
   { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
   { name = "block_out", kind = "in", elem = "f32", len = "n_tokens * hidden" },
@@ -386,20 +386,24 @@ params = [
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "stream", kind = "stream" },
   { name = "decode", kind = "scalar", type = "bool" },
-  { name = "steer", kind = "const", cpp_type = "const ::gufo::hip::SteeringTerm&", value = "{}" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
 ]
 requires = ["streams >= 1"]
 probes = [
-  { n_tokens = 17, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, decode = false, with = ["gamma"] },
-  { n_tokens = 3, hidden = 300, streams = 2, inject_parts = 1, eps = 1e-6, decode = true, with = ["gamma"] },
-  { n_tokens = 2, hidden = 256, streams = 4, inject_parts = 1, eps = 1e-6, decode = false },
+  { n_tokens = 17, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, decode = false, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma"] },
+  { n_tokens = 3, hidden = 300, streams = 2, inject_parts = 1, eps = 1e-6, decode = true, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma"] },
+  { n_tokens = 2, hidden = 256, streams = 4, inject_parts = 1, eps = 1e-6, decode = false, steer_coefficient = 0.0, steer_ablate = false },
+  { n_tokens = 3, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, decode = true, steer_coefficient = 0.75, steer_ablate = true, with = ["gamma", "steer_v"] },
+  { n_tokens = 2, hidden = 300, streams = 2, inject_parts = 1, eps = 1e-6, decode = false, steer_coefficient = 1.5, steer_ablate = false, with = ["steer_v"] },
 ]
 
 [[launcher]]
 name = "hc_combine_f16"
 cpp = "HcCombineF16Plain"
 returns = "void"
-doc = "hc_combine writing the norm as F16 and, optionally, as tiled Q8 activations (K = streams * hidden)."
+doc = "hc_combine writing the norm as F16 and, optionally, as tiled Q8 activations (K = streams * hidden); steer_v as for hc_combine."
 params = [
   { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
   { name = "block_out", kind = "in", elem = "f32", len = "n_tokens * hidden" },
@@ -412,18 +416,23 @@ params = [
   { name = "hidden", kind = "scalar", type = "u32" },
   { name = "streams", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
 ]
 requires = ["streams >= 1", "hidden % 32 == 0"]
 probes = [
-  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, with = ["xn_q8"] },
-  { n_tokens = 3, hidden = 96, streams = 3, inject_parts = 1, eps = 1e-6, with = ["xn_q8"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false, with = ["xn_q8"] },
+  { n_tokens = 3, hidden = 96, streams = 3, inject_parts = 1, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false, with = ["xn_q8"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, steer_coefficient = 0.75, steer_ablate = true, with = ["xn_q8", "steer_v"] },
+  { n_tokens = 3, hidden = 96, streams = 3, inject_parts = 1, eps = 1e-6, steer_coefficient = 1.5, steer_ablate = false, with = ["steer_v"] },
 ]
 
 [[launcher]]
 name = "hc_combine_q8_1"
 cpp = "HcCombineQ8_1Rows"
 returns = "supported"
-doc = "hc_combine with gamma, one block per stream, that also writes the norm as Q8_1 rows (`mmq_quantize_q8_1` of xn, bit for bit); unsupported unless the rows are unpadded (streams * hidden a multiple of 512)."
+doc = "hc_combine with gamma, one block per stream, that also writes the norm as Q8_1 rows (`mmq_quantize_q8_1` of xn, bit for bit); unsupported unless the rows are unpadded (streams * hidden a multiple of 512). steer_v as for hc_combine."
 params = [
   { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
   { name = "block_out", kind = "in", elem = "f32", len = "n_tokens * hidden" },
@@ -436,19 +445,24 @@ params = [
   { name = "hidden", kind = "scalar", type = "u32" },
   { name = "streams", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
 ]
 requires = ["streams >= 1", "hidden % 32 == 0"]
 probes = [
-  { n_tokens = 3, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6 },
-  { n_tokens = 2, hidden = 128, streams = 4, inject_parts = 1, eps = 1e-6 },
-  { n_tokens = 8, hidden = 256, streams = 2, inject_parts = 1, eps = 1e-6 },
+  { n_tokens = 3, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false },
+  { n_tokens = 2, hidden = 128, streams = 4, inject_parts = 1, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false },
+  { n_tokens = 8, hidden = 256, streams = 2, inject_parts = 1, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false },
+  { n_tokens = 3, hidden = 2560, streams = 4, inject_parts = 3, eps = 1e-6, steer_coefficient = 0.75, steer_ablate = true, with = ["steer_v"] },
+  { n_tokens = 8, hidden = 256, streams = 2, inject_parts = 1, eps = 1e-6, steer_coefficient = 1.5, steer_ablate = false, with = ["steer_v"] },
 ]
 
 [[launcher]]
 name = "hc_combine_moe_f16"
 cpp = "HcCombineMoeF16Plain"
 returns = "supported"
-doc = "hc_combine_f16 with the MoE epilogue fused in (four streams up to 3,072 wide); without gamma only the residual is updated. With res16 the updated residual lands there as BF16 (a wide prefill pass), read from res16 when res16_in, else from res."
+doc = "hc_combine_f16 with the MoE epilogue fused in (four streams up to 3,072 wide); without gamma only the residual is updated. With res16 the updated residual lands there as BF16 (a wide prefill pass), read from res16 when res16_in, else from res. steer_v steers the epilogue's row (the MoE write) once it is built, as for hc_combine."
 params = [
   { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
   { name = "expert_out", kind = "in", elem = "f16", len = "n_tokens * used * hidden" },
@@ -468,23 +482,28 @@ params = [
   { name = "eps", kind = "scalar", type = "f32" },
   { name = "res16", kind = "inout", elem = "bf16", len = "n_tokens * streams * hidden", optional = true },
   { name = "res16_in", kind = "scalar", type = "bool" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
 ]
 requires = ["n_tokens >= 1", "hidden % 4 == 0"]
 probes = [
-  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, eps = 1e-6, res16_in = false, with = ["gamma", "xn", "xn_q8"] },
-  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, eps = 1e-6, res16_in = false },
-  { n_tokens = 1, hidden = 128, streams = 4, used = 2, gate_stride = 1, inject_parts = 1, eps = 1e-6, res16_in = false, with = ["gamma", "xn", "xn_q8"] },
-  { n_tokens = 130, hidden = 2048, streams = 4, used = 8, gate_stride = 513, inject_parts = 2, eps = 1e-6, res16_in = true, with = ["gamma", "xn", "xn_q8", "res16"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, eps = 1e-6, res16_in = false, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma", "xn", "xn_q8"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, eps = 1e-6, res16_in = false, steer_coefficient = 0.0, steer_ablate = false },
+  { n_tokens = 1, hidden = 128, streams = 4, used = 2, gate_stride = 1, inject_parts = 1, eps = 1e-6, res16_in = false, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma", "xn", "xn_q8"] },
+  { n_tokens = 130, hidden = 2048, streams = 4, used = 8, gate_stride = 513, inject_parts = 2, eps = 1e-6, res16_in = true, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma", "xn", "xn_q8", "res16"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, eps = 1e-6, res16_in = false, steer_coefficient = 0.75, steer_ablate = true, with = ["gamma", "xn", "xn_q8", "steer_v"] },
+  { n_tokens = 130, hidden = 2048, streams = 4, used = 8, gate_stride = 513, inject_parts = 2, eps = 1e-6, res16_in = true, steer_coefficient = 1.5, steer_ablate = false, with = ["gamma", "xn", "xn_q8", "res16", "steer_v"] },
 ]
 
 [[launcher]]
 name = "hc_combine_f16_deferred"
 cpp = "HcCombineF16Deferred"
 returns = "supported"
-doc = "hc_combine_f16 that leaves res unchanged and writes the stream weights to defer_w (the following fused MoE combine or hc_apply_deferred applies the update); with inject_w the inject logits it reads become the next mixer's inject partials (inject_rows: the parts per stream the buffer holds). With res16 the residual is read from its BF16 rows (res itself is not read). Four streams up to 2,560 wide only."
+doc = "hc_combine_f16 that leaves res unchanged and writes the stream weights to defer_w (the following fused MoE combine or hc_apply_deferred applies the update); with inject_w the inject logits it reads become the next mixer's inject partials (inject_rows: the parts per stream the buffer holds). With res16 the residual is read from its BF16 rows (res itself is not read). Four streams up to 2,560 wide only. With steer_v (as for hc_combine) it also stores the steered row back over block_out for the combine that settles the update."
 params = [
   { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
-  { name = "block_out", kind = "in", elem = "f32", len = "n_tokens * hidden" },
+  { name = "block_out", kind = "inout", elem = "f32", len = "n_tokens * hidden" },
   { name = "inject", kind = "inout", elem = "f32", len = "n_tokens * streams * inject_rows" },
   { name = "inject_parts", kind = "scalar", type = "u32" },
   { name = "gamma", kind = "in", elem = "f32", len = "streams * hidden" },
@@ -497,13 +516,18 @@ params = [
   { name = "defer_w", kind = "out", elem = "f32", len = "n_tokens * streams" },
   { name = "inject_w", kind = "in", elem = "f32", len = "streams * streams * hidden", optional = true },
   { name = "res16", kind = "in", elem = "bf16", len = "n_tokens * streams * hidden", optional = true },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
   { name = "inject_rows", kind = "scalar", type = "u32", contract_only = true },
 ]
 requires = ["streams == 4", "hidden % 32 == 0", "inject_parts <= inject_rows", "(hidden / 4 + 255) / 256 <= inject_rows"]
 probes = [
-  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, inject_rows = 10, eps = 1e-6, with = ["xn_q8"] },
-  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, inject_rows = 10, eps = 1e-6, with = ["xn_q8", "inject_w"] },
-  { n_tokens = 130, hidden = 2048, streams = 4, inject_parts = 2, inject_rows = 10, eps = 1e-6, with = ["xn_q8", "inject_w", "res16"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, inject_rows = 10, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false, with = ["xn_q8"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, inject_rows = 10, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false, with = ["xn_q8", "inject_w"] },
+  { n_tokens = 130, hidden = 2048, streams = 4, inject_parts = 2, inject_rows = 10, eps = 1e-6, steer_coefficient = 0.0, steer_ablate = false, with = ["xn_q8", "inject_w", "res16"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, inject_parts = 3, inject_rows = 10, eps = 1e-6, steer_coefficient = 0.75, steer_ablate = true, with = ["xn_q8", "inject_w", "steer_v"] },
+  { n_tokens = 130, hidden = 2048, streams = 4, inject_parts = 2, inject_rows = 10, eps = 1e-6, steer_coefficient = 1.5, steer_ablate = false, with = ["xn_q8", "res16", "steer_v"] },
 ]
 
 [[launcher]]
@@ -525,7 +549,7 @@ probes = [{ n_tokens = 130, hidden = 2560 }]
 name = "hc_combine_moe_f16_prior"
 cpp = "HcCombineMoeF16Prior"
 returns = "supported"
-doc = "hc_combine_moe_f16 that first applies a deferred combine's update (prior_out, prior_w); with inject_w (and gamma) the inject logits it reads become the next mixer's inject partials (inject_rows: the parts per stream the buffer holds); res16 and res16_in as for hc_combine_moe_f16."
+doc = "hc_combine_moe_f16 that first applies a deferred combine's update (prior_out, prior_w; a steered deferring combine stored its row there already steered); with inject_w (and gamma) the inject logits it reads become the next mixer's inject partials (inject_rows: the parts per stream the buffer holds); res16, res16_in and steer_v as for hc_combine_moe_f16."
 params = [
   { name = "res", kind = "inout", elem = "f32", len = "n_tokens * streams * hidden" },
   { name = "expert_out", kind = "in", elem = "f16", len = "n_tokens * used * hidden" },
@@ -548,14 +572,19 @@ params = [
   { name = "inject_w", kind = "in", elem = "f32", len = "streams * streams * hidden", optional = true },
   { name = "res16", kind = "inout", elem = "bf16", len = "n_tokens * streams * hidden", optional = true },
   { name = "res16_in", kind = "scalar", type = "bool" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
   { name = "inject_rows", kind = "scalar", type = "u32", contract_only = true },
 ]
 requires = ["n_tokens >= 1", "hidden % 4 == 0", "inject_parts <= inject_rows", "(hidden / 4 + 255) / 256 <= inject_rows"]
 probes = [
-  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, inject_rows = 10, eps = 1e-6, res16_in = false, with = ["gamma", "xn", "xn_q8"] },
-  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, inject_rows = 10, eps = 1e-6, res16_in = false },
-  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 10, inject_rows = 10, eps = 1e-6, res16_in = false, with = ["gamma", "xn", "xn_q8", "inject_w"] },
-  { n_tokens = 130, hidden = 2048, streams = 4, used = 8, gate_stride = 513, inject_parts = 10, inject_rows = 10, eps = 1e-6, res16_in = false, with = ["gamma", "xn", "xn_q8", "inject_w", "res16"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, inject_rows = 10, eps = 1e-6, res16_in = false, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma", "xn", "xn_q8"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 3, inject_rows = 10, eps = 1e-6, res16_in = false, steer_coefficient = 0.0, steer_ablate = false },
+  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 10, inject_rows = 10, eps = 1e-6, res16_in = false, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma", "xn", "xn_q8", "inject_w"] },
+  { n_tokens = 130, hidden = 2048, streams = 4, used = 8, gate_stride = 513, inject_parts = 10, inject_rows = 10, eps = 1e-6, res16_in = false, steer_coefficient = 0.0, steer_ablate = false, with = ["gamma", "xn", "xn_q8", "inject_w", "res16"] },
+  { n_tokens = 130, hidden = 2560, streams = 4, used = 10, gate_stride = 513, inject_parts = 10, inject_rows = 10, eps = 1e-6, res16_in = false, steer_coefficient = 0.75, steer_ablate = true, with = ["gamma", "xn", "xn_q8", "inject_w", "steer_v"] },
+  { n_tokens = 130, hidden = 2048, streams = 4, used = 8, gate_stride = 513, inject_parts = 2, inject_rows = 10, eps = 1e-6, res16_in = true, steer_coefficient = 1.5, steer_ablate = false, with = ["gamma", "xn", "xn_q8", "res16", "steer_v"] },
 ]
 
 [[launcher]]

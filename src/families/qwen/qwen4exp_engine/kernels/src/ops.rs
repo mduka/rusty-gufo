@@ -13,7 +13,8 @@ use gufo_hip::{DeviceSlice, DeviceSliceMut, HipError, Launch, LaunchError, Quant
 /// `hc_mix_q8_fused` (`HcMixQ8Fused`, `hc_mix_fused.hip.hpp`): a decode
 /// batch's combine, down projection, SiLU scale, up projection and mixer
 /// epilogue in one launch; unsupported, with nothing launched, for operands
-/// it does not take (another geometry than the model's).
+/// it does not take (another geometry than the model's). The combine steers
+/// `block_out`'s row by the given term (`HcFusedMix::steer`, Gufo #2070).
 pub type HcMixQ8Fused = fn(
     &Stream,
     QuantSlice<'_>,
@@ -41,6 +42,9 @@ pub type HcMixQ8Fused = fn(
     DeviceSliceMut<'_, u32>,
     usize,
     u32,
+    Option<DeviceSlice<'_, f32>>,
+    f32,
+    bool,
     usize,
 ) -> Result<Launch, LaunchError>;
 
@@ -79,6 +83,9 @@ pub type HcMixQ8FusedMoe = fn(
     DeviceSliceMut<'_, u32>,
     usize,
     u32,
+    Option<DeviceSlice<'_, f32>>,
+    f32,
+    bool,
     usize,
 ) -> Result<Launch, LaunchError>;
 

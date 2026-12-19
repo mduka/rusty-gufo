@@ -1,0 +1,427 @@
+# Kernel contract of request-scoped text adapters (Gufo's `src/runtime/lora`;
+# docs/development/DESIGN.md). Extents are element counts; the C++ launcher
+# takes `hipStream_t` last.
+# Trusted base: a wrong extent compiles and lets a kernel overrun its buffer.
+# Review changes like unsafe code; every launcher needs probes (tests/extents.rs).
+#
+# The summed low-rank launcher (`LaunchLowRankSum`, DeepSeek V4.1 Flash
+# only) joins with the engine that uses it.
+
+[library]
+name = "lora"
+root = "../../../.."
+namespace = "gufo::hip"
+f16_type = "__half"
+headers = [
+  "src/runtime/lora/low_rank.hpp",
+  "src/runtime/lora/steering_kernels.hpp",
+  "src/runtime/lora/kernels/adapters.hpp",
+]
+
+[[source]]
+path = "src/runtime/lora/low_rank.hip"
+
+[[source]]
+path = "src/runtime/lora/steering.hip"
+
+[[source]]
+path = "src/runtime/lora/kernels/adapters.hip"
+
+# --- Low-rank updates -----------------------------------------------------------
+#
+# y[row * pitch + o] += multiplier * sum_k b[o][k] * (sum_i a[k][i] * x[row][i])
+# for o < outputs, with a as [rank][inputs] and b as [outputs][rank]; exactly
+# one of each factor's half and float32 forms is passed (the adapter refuses
+# otherwise). Small-row work above rank 4 needs `scratch`, rows * rank floats
+# that stay reserved until the launch completes on the stream; elsewhere it is
+# unused. Matrix work with half factors may take the F16 tile (`TileShape`,
+# `LaunchLowRankAdd`'s routing), which reads only the rows it updates.
+
+[[launcher]]
+name = "low_rank_add"
+cpp = "LaunchLowRankAddFlat"
+returns = "void"
+doc = "Adds a LoRA update beside a projection to `rows` rows of y, `pitch` floats apart, from FP32 input rows (16-byte aligned); small-row or matrix regime as `matrix`. `tile_threads` (256, 512 or 1024; 0 picks by width) sets the F16 tile's block size, which does not change the result; other values fail."
+requires = ["rows >= 1", "rank >= 1", "rank <= 512", "inputs % 4 == 0", "pitch >= outputs"]
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * inputs" },
+  { name = "a_half", kind = "in", elem = "f16", len = "rank * inputs", optional = true },
+  { name = "a_single", kind = "in", elem = "f32", len = "rank * inputs", optional = true },
+  { name = "b_half", kind = "in", elem = "f16", len = "outputs * rank", optional = true },
+  { name = "b_single", kind = "in", elem = "f32", len = "outputs * rank", optional = true },
+  { name = "multiplier", kind = "scalar", type = "f32" },
+  { name = "y", kind = "inout", elem = "f32", len = "(rows - 1) * pitch + outputs" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "outputs", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "matrix", kind = "scalar", type = "bool" },
+  { name = "scratch", kind = "inout", elem = "f32", len = "rows * rank", optional = true },
+  { name = "tile_threads", kind = "scalar", type = "u32" },
+  { name = "pitch", kind = "scalar", type = "u32" },
+]
+probes = [
+  # Small rows at rank 3: one kernel, no scratch; float32 factors.
+  { with = ["a_single", "b_single"], multiplier = 0.75, rows = 2, inputs = 64, outputs = 40, rank = 3, matrix = false, tile_threads = 0, pitch = 40 },
+  # Small rows above rank 4: the split kernels through the scratch, into a
+  # column slice of wider rows.
+  { with = ["a_half", "b_half", "scratch"], multiplier = 0.75, rows = 3, inputs = 5120, outputs = 1024, rank = 16, matrix = false, tile_threads = 0, pitch = 1031 },
+  { with = ["a_half", "b_single", "scratch"], multiplier = 0.75, rows = 8, inputs = 80, outputs = 67, rank = 512, matrix = false, tile_threads = 0, pitch = 81 },
+  # The tile: one pass with half-wide B loads, two passes, eight passes, a
+  # tail tile and a pitch above the outputs.
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 37, inputs = 80, outputs = 259, rank = 5, matrix = true, tile_threads = 0, pitch = 259 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 37, inputs = 80, outputs = 67, rank = 130, matrix = true, tile_threads = 0, pitch = 81 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 17, inputs = 6144, outputs = 2560, rank = 512, matrix = true, tile_threads = 0, pitch = 2560 },
+  # Each block size the tile takes.
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 37, inputs = 80, outputs = 259, rank = 5, matrix = true, tile_threads = 256, pitch = 259 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 17, inputs = 6144, outputs = 2560, rank = 512, matrix = true, tile_threads = 512, pitch = 2560 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 37, inputs = 80, outputs = 67, rank = 130, matrix = true, tile_threads = 1024, pitch = 81 },
+  # Matrix work the tile does not take: float32 A, and FP32 input wider than
+  # 2048 below rank 16.
+  { with = ["a_single", "b_half"], multiplier = 0.75, rows = 20, inputs = 64, outputs = 40, rank = 16, matrix = true, tile_threads = 0, pitch = 40 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 5, inputs = 6144, outputs = 2560, rank = 8, matrix = true, tile_threads = 0, pitch = 2563 },
+]
+
+[[launcher]]
+name = "low_rank_add_fp16"
+cpp = "LaunchLowRankAddFp16Flat"
+returns = "void"
+doc = "`low_rank_add` from IEEE half input rows (8-byte aligned)."
+requires = ["rows >= 1", "rank >= 1", "rank <= 512", "inputs % 4 == 0", "pitch >= outputs"]
+params = [
+  { name = "x", kind = "in", elem = "f16", len = "rows * inputs" },
+  { name = "a_half", kind = "in", elem = "f16", len = "rank * inputs", optional = true },
+  { name = "a_single", kind = "in", elem = "f32", len = "rank * inputs", optional = true },
+  { name = "b_half", kind = "in", elem = "f16", len = "outputs * rank", optional = true },
+  { name = "b_single", kind = "in", elem = "f32", len = "outputs * rank", optional = true },
+  { name = "multiplier", kind = "scalar", type = "f32" },
+  { name = "y", kind = "inout", elem = "f32", len = "(rows - 1) * pitch + outputs" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "outputs", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "matrix", kind = "scalar", type = "bool" },
+  { name = "scratch", kind = "inout", elem = "f32", len = "rows * rank", optional = true },
+  { name = "tile_threads", kind = "scalar", type = "u32" },
+  { name = "pitch", kind = "scalar", type = "u32" },
+]
+probes = [
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 1, inputs = 4, outputs = 3, rank = 1, matrix = false, tile_threads = 0, pitch = 3 },
+  { with = ["a_single", "b_half", "scratch"], multiplier = 0.75, rows = 4, inputs = 6144, outputs = 2560, rank = 65, matrix = false, tile_threads = 0, pitch = 2567 },
+  # F16 input takes the tile at any width from rank 5.
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 37, inputs = 6144, outputs = 259, rank = 5, matrix = true, tile_threads = 0, pitch = 259 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 37, inputs = 6144, outputs = 259, rank = 5, matrix = true, tile_threads = 256, pitch = 259 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 21, inputs = 1024, outputs = 67, rank = 64, matrix = true, tile_threads = 0, pitch = 72 },
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 3, inputs = 256, outputs = 48, rank = 256, matrix = true, tile_threads = 0, pitch = 48 },
+  { with = ["a_half", "b_single"], multiplier = 0.75, rows = 6, inputs = 68, outputs = 40, rank = 16, matrix = true, tile_threads = 0, pitch = 40 },
+]
+
+# --- Routed and embedding updates ------------------------------------------------
+#
+# Expert stacks hold `stack` experts' factors: a as [stack][rank][inputs], b as
+# [stack][outputs][rank]. A row whose expert ID is negative (an inactive slot)
+# keeps its values. Small-row work and matrix work the tile does not take run
+# one block per row in float32 (`LowRankAddKernel`); a row's bits do not
+# depend on the batch.
+
+[[launcher]]
+name = "indexed_low_rank_add"
+cpp = "LaunchIndexedLowRankAddFlat"
+returns = "void"
+doc = "Adds to each of `rows` F32 rows of y (`outputs` apart) the LoRA update of the same row of x (16-byte aligned) with the factors of its expert experts[r], times weights[r] when given (`LaunchIndexedLowRankAdd` without a row map or runs)."
+requires = ["rows >= 1", "rank >= 1", "rank <= 512", "inputs % 4 == 0", "stack >= 1"]
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * inputs" },
+  { name = "a_half", kind = "in", elem = "f16", len = "stack * rank * inputs", optional = true },
+  { name = "a_single", kind = "in", elem = "f32", len = "stack * rank * inputs", optional = true },
+  { name = "b_half", kind = "in", elem = "f16", len = "stack * outputs * rank", optional = true },
+  { name = "b_single", kind = "in", elem = "f32", len = "stack * outputs * rank", optional = true },
+  { name = "multiplier", kind = "scalar", type = "f32" },
+  { name = "y", kind = "inout", elem = "f32", len = "rows * outputs" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "outputs", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "indices", signed = true, padded = true, len = "rows", below = "stack" },
+  { name = "weights", kind = "in", elem = "f32", len = "rows", optional = true },
+  { name = "stack", kind = "scalar", type = "u32", contract_only = true },
+]
+probes = [
+  # Rank 3 in one pass, rank 9 across chunks, the largest rank; weighted and
+  # unweighted; Inkling 2's routed down projection (1152 -> 2304).
+  { with = ["a_single", "b_single"], multiplier = 0.75, rows = 8, inputs = 64, outputs = 40, rank = 3, stack = 2 },
+  { with = ["a_half", "b_half", "weights"], multiplier = 0.75, rows = 16, inputs = 1152, outputs = 2304, rank = 9, stack = 3 },
+  { with = ["a_half", "b_single", "weights"], multiplier = 0.75, rows = 3, inputs = 36, outputs = 67, rank = 512, stack = 2 },
+]
+
+[[launcher]]
+name = "indexed_low_rank_add_fp16"
+cpp = "LaunchIndexedLowRankAddFp16Flat"
+returns = "void"
+doc = "`indexed_low_rank_add` on IEEE half rows of x (8-byte aligned) and y, in pair order: each output widened, updated in float32 and rounded back. Matrix work (`matrix`) with half factors may take the F16 tile per expert run (`LowRankRuns` with slots): run e covers entries [offsets[e], offsets[e + 1]) of `slots`, each naming its pair (row of x and y) or -1, each run padded to 16 entries; every active pair is in its own expert's run once. Other work runs one block per row of the first `rows` and reads no runs. `pairs` and `slot_rows` size the buffers and bound the values, so a caller may pass capacities."
+requires = ["rows >= 1", "rows <= pairs", "rank >= 1", "rank <= 512", "inputs % 4 == 0", "stack >= 1"]
+params = [
+  { name = "x", kind = "in", elem = "f16", len = "pairs * inputs" },
+  { name = "a_half", kind = "in", elem = "f16", len = "stack * rank * inputs", optional = true },
+  { name = "a_single", kind = "in", elem = "f32", len = "stack * rank * inputs", optional = true },
+  { name = "b_half", kind = "in", elem = "f16", len = "stack * outputs * rank", optional = true },
+  { name = "b_single", kind = "in", elem = "f32", len = "stack * outputs * rank", optional = true },
+  { name = "multiplier", kind = "scalar", type = "f32" },
+  { name = "y", kind = "inout", elem = "f16", len = "pairs * outputs" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "outputs", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "indices", signed = true, padded = true, len = "pairs", below = "stack" },
+  { name = "weights", kind = "in", elem = "f32", len = "pairs", optional = true },
+  { name = "matrix", kind = "scalar", type = "bool" },
+  { name = "offsets", kind = "indices", signed = true, len = "stack + 1", below = "slot_rows + 1" },
+  { name = "slots", kind = "indices", signed = true, padded = true, len = "slot_rows", below = "pairs" },
+  { name = "stack", kind = "scalar", type = "u32" },
+  { name = "pairs", kind = "scalar", type = "u32", contract_only = true },
+  { name = "slot_rows", kind = "scalar", type = "u32", contract_only = true },
+]
+probes = [
+  # The tile at one pass, at several passes and with a narrow B; uniform
+  # offsets leave every run empty, so only the guards see the launches.
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 53, inputs = 80, outputs = 67, rank = 5, matrix = true, stack = 2, pairs = 53, slot_rows = 80 },
+  { with = ["a_half", "b_half", "weights"], multiplier = 0.75, rows = 64, inputs = 640, outputs = 2048, rank = 130, matrix = true, stack = 4, pairs = 80, slot_rows = 128, offsets = 0 },
+  # Small rows and matrix work the tile does not take (float32 A).
+  { with = ["a_half", "b_half"], multiplier = 0.75, rows = 10, inputs = 80, outputs = 67, rank = 16, matrix = false, stack = 2, pairs = 10, slot_rows = 16 },
+  { with = ["a_single", "b_half"], multiplier = 0.75, rows = 9, inputs = 64, outputs = 40, rank = 3, matrix = true, stack = 2, pairs = 12, slot_rows = 32 },
+]
+
+[[launcher]]
+name = "indexed_low_rank_add_fp16_route"
+cpp = "LaunchIndexedLowRankAddFp16RouteFlat"
+returns = "void"
+doc = "`indexed_low_rank_add_fp16` over an Inkling 2 MoE route (`LowRankRoutes` with a compact row map and runs): x holds the p pair rows in the route's expert-sorted order, y the pair rows in (token, slot) order, and `route` what Inkling's `moe_route` wrote for exactly these IDs and tile with `stack` experts: its group offsets are the runs and its pair map names each sorted row's pair. Trusted (moe_route): the offsets ascend from 0 to p and the map holds every pair below p once. Other geometries than moe_route's fail."
+requires = ["p >= 8", "p % 8 == 0", "tile >= 1", "tile <= 256", "rank >= 1", "rank <= 512", "inputs % 4 == 0", "stack >= 1", "stack <= 128"]
+params = [
+  { name = "x", kind = "in", elem = "f16", len = "p * inputs" },
+  { name = "a_half", kind = "in", elem = "f16", len = "stack * rank * inputs", optional = true },
+  { name = "a_single", kind = "in", elem = "f32", len = "stack * rank * inputs", optional = true },
+  { name = "b_half", kind = "in", elem = "f16", len = "stack * outputs * rank", optional = true },
+  { name = "b_single", kind = "in", elem = "f32", len = "stack * outputs * rank", optional = true },
+  { name = "multiplier", kind = "scalar", type = "f32" },
+  { name = "y", kind = "inout", elem = "f16", len = "p * outputs" },
+  { name = "p", kind = "scalar", type = "u32" },
+  { name = "inputs", kind = "scalar", type = "u32" },
+  { name = "outputs", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "experts", kind = "indices", signed = true, len = "p", below = "stack" },
+  { name = "matrix", kind = "scalar", type = "bool" },
+  { name = "route", kind = "indices", signed = true, len = "386 + 3 * ((p + tile - 1) / tile + 128) + 2 * p", below = "route_bound", derived_from = "experts", tag = "p * 65536 + tile * 256 + stack" },
+  { name = "tile", kind = "scalar", type = "u32" },
+  { name = "stack", kind = "scalar", type = "u32" },
+  { name = "route_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [
+  # A zero route: empty runs, and every sorted row maps to pair 0.
+  { with = ["a_half", "b_half"], route = 0, multiplier = 0.75, p = 64, inputs = 1152, outputs = 2304, rank = 8, matrix = true, tile = 32, stack = 4, route_bound = 40000 },
+  { with = ["a_single", "b_single"], route = 0, multiplier = 0.75, p = 16, inputs = 80, outputs = 67, rank = 3, matrix = true, tile = 256, stack = 128, route_bound = 40000 },
+]
+
+[[launcher]]
+name = "embedding_low_rank_add"
+cpp = "LaunchEmbeddingLowRankAddFlat"
+returns = "void"
+doc = "Adds `multiplier` * B times row ids[r] of A (the token embedding's factor, [vocab][rank]) to each of `rows` unnormalized embedding rows of y, `outputs` floats apart, in float32."
+requires = ["rows >= 1", "outputs >= 1", "rank >= 1", "rank <= 512"]
+params = [
+  { name = "ids", kind = "indices", signed = true, len = "rows", below = "vocab" },
+  { name = "a_half", kind = "in", elem = "f16", len = "vocab * rank", optional = true },
+  { name = "a_single", kind = "in", elem = "f32", len = "vocab * rank", optional = true },
+  { name = "b_half", kind = "in", elem = "f16", len = "outputs * rank", optional = true },
+  { name = "b_single", kind = "in", elem = "f32", len = "outputs * rank", optional = true },
+  { name = "multiplier", kind = "scalar", type = "f32" },
+  { name = "y", kind = "inout", elem = "f32", len = "rows * outputs" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "outputs", kind = "scalar", type = "u32" },
+  { name = "rank", kind = "scalar", type = "u32" },
+  { name = "vocab", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [
+  { with = ["a_single", "b_single"], multiplier = 0.5, rows = 2, outputs = 2, rank = 2, vocab = 3 },
+  { with = ["a_half", "b_half"], multiplier = 0.5, rows = 5, outputs = 2304, rank = 512, vocab = 37 },
+]
+
+[[launcher]]
+name = "check_lora_logits"
+cpp = "CheckLoraLogits"
+returns = "void"
+doc = "Sets `tokens[row]` to u32::MAX when any of the row's `vocab` adapted logits is not finite; other tokens stay unchanged."
+requires = ["rows >= 1", "vocab >= 1"]
+params = [
+  { name = "logits", kind = "in", elem = "f32", len = "rows * vocab" },
+  { name = "tokens", kind = "inout", elem = "u32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "vocab", kind = "scalar", type = "usize" },
+]
+probes = [
+  { rows = 1, vocab = 248320 },
+  { rows = 9, vocab = 257 },
+]
+
+# --- Steering -------------------------------------------------------------------
+#
+# `count` rows of `width` values, `stride` elements apart; `v` holds the
+# direction (unit for ablation). Ablation: y -= coefficient * (y . v) * v;
+# addition: y += coefficient * v. Elements between a row's width and the next
+# row are untouched.
+
+[[launcher]]
+name = "steer"
+cpp = "LaunchSteerFlat"
+returns = "void"
+doc = "Steers `count` F32 rows in place; a row's bits do not depend on the batch."
+requires = ["count >= 1", "width >= 1", "stride >= width"]
+params = [
+  { name = "y", kind = "inout", elem = "f32", len = "(count - 1) * stride + width" },
+  { name = "v", kind = "in", elem = "f32", len = "width" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "usize" },
+]
+probes = [
+  { coefficient = 0.75, ablate = true, count = 9, width = 5120, stride = 5123 },
+  { coefficient = 1.5, ablate = false, count = 1, width = 1000, stride = 1000 },
+]
+
+[[launcher]]
+name = "steer_fp16"
+cpp = "LaunchSteerFp16Flat"
+returns = "void"
+doc = "`steer` on IEEE half rows, widened, updated in F32 and rounded back once."
+requires = ["count >= 1", "width >= 1", "stride >= width"]
+params = [
+  { name = "y", kind = "inout", elem = "f16", len = "(count - 1) * stride + width" },
+  { name = "v", kind = "in", elem = "f32", len = "width" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "usize" },
+]
+probes = [
+  { coefficient = 1.0, ablate = true, count = 9, width = 2304, stride = 2304 },
+  { coefficient = 1.5, ablate = false, count = 3, width = 1000, stride = 1003 },
+]
+
+[[launcher]]
+name = "steer_residual_add"
+cpp = "LaunchSteerResidualAddFlat"
+returns = "void"
+doc = "`out += steer(update)` row by row in one pass, bit for bit `steer` on `update` followed by an F32 residual add; `update` is unchanged."
+requires = ["count >= 1", "width >= 1", "stride >= width"]
+params = [
+  { name = "residual", kind = "alias", of = "out", elem = "f32", read_only = true },
+  { name = "update", kind = "in", elem = "f32", len = "(count - 1) * stride + width" },
+  { name = "out", kind = "inout", elem = "f32", len = "(count - 1) * stride + width" },
+  { name = "v", kind = "in", elem = "f32", len = "width" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "usize" },
+]
+probes = [
+  { coefficient = 0.75, ablate = true, count = 9, width = 2560, stride = 2563 },
+  { coefficient = 1.5, ablate = false, count = 1, width = 5120, stride = 5120 },
+]
+
+# Routed rows: pair rows of an expert projection, row r an inactive slot
+# (kept) when experts[r] is negative. The kernel reads only each ID's sign.
+
+[[launcher]]
+name = "steer_routed"
+cpp = "LaunchSteerRoutedFlat"
+returns = "void"
+doc = "`steer` on routed F32 rows (`SteeringRows::experts`): a row whose expert is negative keeps its values."
+requires = ["count >= 1", "width >= 1", "stride >= width"]
+params = [
+  { name = "y", kind = "inout", elem = "f32", len = "(count - 1) * stride + width" },
+  { name = "v", kind = "in", elem = "f32", len = "width" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "usize" },
+  { name = "experts", kind = "indices", signed = true, padded = true, len = "count", below = "experts_bound" },
+  { name = "experts_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [
+  { coefficient = 0.75, ablate = true, count = 16, width = 2304, stride = 2304, experts_bound = 128 },
+  { coefficient = 1.5, ablate = false, count = 3, width = 1000, stride = 1003, experts_bound = 7 },
+]
+
+[[launcher]]
+name = "steer_routed_fp16"
+cpp = "LaunchSteerRoutedFp16Flat"
+returns = "void"
+doc = "`steer_routed` on IEEE half rows, widened, updated in F32 and rounded back once."
+requires = ["count >= 1", "width >= 1", "stride >= width"]
+params = [
+  { name = "y", kind = "inout", elem = "f16", len = "(count - 1) * stride + width" },
+  { name = "v", kind = "in", elem = "f32", len = "width" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "count", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "stride", kind = "scalar", type = "usize" },
+  { name = "experts", kind = "indices", signed = true, padded = true, len = "count", below = "experts_bound" },
+  { name = "experts_bound", kind = "scalar", type = "usize", contract_only = true },
+]
+probes = [
+  { coefficient = 1.0, ablate = true, count = 64, width = 2304, stride = 2304, experts_bound = 128 },
+  { coefficient = 1.5, ablate = false, count = 3, width = 1000, stride = 1003, experts_bound = 7 },
+]
+
+# Scales for kernels that apply a term themselves: each row's
+# `y + scales[r] * v` (`SteerRowScale`); addition fills the coefficient.
+
+[[launcher]]
+name = "steer_row_scales"
+cpp = "LaunchSteerRowScalesFlat"
+returns = "void"
+doc = "The steering scale of each of `rows` rows into `scales`: row r is the slot-order sum of its `nsum` consecutive sub-rows of `width` floats (`LaunchSteerRowScales`)."
+requires = ["rows >= 1", "width >= 1", "nsum >= 1"]
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * nsum * width" },
+  { name = "nsum", kind = "scalar", type = "u32" },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "v", kind = "in", elem = "f32", len = "width" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "scales", kind = "out", elem = "f32", len = "rows" },
+]
+probes = [
+  { nsum = 1, rows = 300, width = 2304, coefficient = 0.75, ablate = true },
+  { nsum = 8, rows = 3, width = 1000, coefficient = 0.75, ablate = true },
+  { nsum = 1, rows = 300, width = 2304, coefficient = 1.5, ablate = false },
+]
+
+[[launcher]]
+name = "steer_pair_scales"
+cpp = "LaunchSteerPairScalesFlat"
+returns = "void"
+doc = "The steering scale of each of `tokens` routed rows into `scales`: token t's row is the weighted slot-order sum of its `slots` IEEE half pair rows, as a MoE tail forms it (`LaunchSteerPairScales`)."
+requires = ["tokens >= 1", "slots >= 1", "width >= 1"]
+params = [
+  { name = "pairs", kind = "in", elem = "f16", len = "tokens * slots * width" },
+  { name = "weights", kind = "in", elem = "f32", len = "tokens * slots" },
+  { name = "slots", kind = "scalar", type = "u32" },
+  { name = "tokens", kind = "scalar", type = "u32" },
+  { name = "width", kind = "scalar", type = "u32" },
+  { name = "v", kind = "in", elem = "f32", len = "width" },
+  { name = "coefficient", kind = "scalar", type = "f32" },
+  { name = "ablate", kind = "scalar", type = "bool" },
+  { name = "scales", kind = "out", elem = "f32", len = "tokens" },
+]
+probes = [
+  { slots = 8, tokens = 300, width = 2304, coefficient = 0.75, ablate = true },
+  { slots = 8, tokens = 3, width = 2304, coefficient = 1.5, ablate = false },
+]

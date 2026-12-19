@@ -16,6 +16,7 @@ impl<R: TextModelRunner> Worker<R> {
         if !self.pool.align_to_live_frontier(
             &mut work.prompt,
             &mut work.prompt_context,
+            work.lora.selection(),
             &mut work.cache_prefix_tokens,
             chat_template,
         ) {
@@ -49,8 +50,8 @@ impl<R: TextModelRunner> Worker<R> {
         {
             return false;
         }
-        let input = work.prompt_context.as_deref().map_or_else(InputIdentity::default, |context| {
-            InputIdentity { complete: context.cache_identity(), prefixes: context.cache_prefixes() }
+        let input = work.cache_inputs().map_or_else(InputIdentity::default, |inputs| {
+            InputIdentity { complete: inputs.cache_identity(), prefixes: inputs.cache_prefixes() }
         });
         let mut leader: Option<&mut Box<Work<R>>> = None;
         let mut common = 0;
@@ -60,8 +61,12 @@ impl<R: TextModelRunner> Worker<R> {
             else {
                 continue;
             };
-            // A read-only resident shares no checkpoint.
-            if resident.shared.is_terminal() || !resident.cache_capture {
+            // A read-only resident shares no checkpoint, and another
+            // selection's checkpoint is no prefix of this prompt's.
+            if resident.shared.is_terminal()
+                || !resident.cache_capture
+                || resident.lora.selection() != work.lora.selection()
+            {
                 continue;
             }
             let shared =
@@ -80,7 +85,11 @@ impl<R: TextModelRunner> Worker<R> {
         };
         // A longer retained prefix, such as the conversation's previous
         // turn, already beats waiting for a peer.
-        let cached = self.pool.cached_prefix_tokens(&work.prompt, work.prompt_context.as_deref());
+        let cached = self.pool.cached_prefix_tokens(
+            &work.prompt,
+            work.prompt_context.as_deref(),
+            &work.lora,
+        );
         if common < cached + SHARED_PREFIX_MIN_TOKENS {
             return false;
         }
@@ -124,8 +133,11 @@ impl<R: TextModelRunner> Worker<R> {
             return true;
         }
         request.prefill_position() == work.prefix_position
-            && self.pool.cached_prefix_tokens(&work.prompt, work.prompt_context.as_deref())
-                >= work.prefix_position
+            && self.pool.cached_prefix_tokens(
+                &work.prompt,
+                work.prompt_context.as_deref(),
+                &work.lora,
+            ) >= work.prefix_position
     }
 
     /// Drops stopped parked requests and releases settled ones; released
@@ -141,7 +153,8 @@ impl<R: TextModelRunner> Worker<R> {
             return false;
         }
         let context = work.prompt_context.as_deref();
-        let Some(pending) = self.pool.pending_publication(&work.prompt, context, None) else {
+        let Some(pending) = self.pool.pending_publication(&work.prompt, context, &work.lora, None)
+        else {
             return false;
         };
         let id = work.shared.id;
@@ -185,9 +198,13 @@ impl<R: TextModelRunner> Worker<R> {
             return;
         };
         let context = work.prompt_context.as_deref();
-        let available = self.pool.cached_prefix_tokens(&work.prompt, context);
-        let pending =
-            self.pool.pending_publication(&work.prompt, context, Some(wait.checkpoint_id));
+        let available = self.pool.cached_prefix_tokens(&work.prompt, context, &work.lora);
+        let pending = self.pool.pending_publication(
+            &work.prompt,
+            context,
+            &work.lora,
+            Some(wait.checkpoint_id),
+        );
         if let Some(limit) = pending.and_then(|p| {
             self.publication_estimate
                 .limit(PendingPublication { available_tokens: available, ..p }.gain())
@@ -264,6 +281,7 @@ impl<R: TextModelRunner> Worker<R> {
         let Some(warm) = self.pool.warm_disk(
             &work.prompt,
             work.prompt_context.as_deref(),
+            &work.lora,
             work.cache_prefix_tokens,
             if alone { beside_after } else { Duration::MAX },
         ) else {
@@ -496,6 +514,7 @@ impl<R: TextModelRunner> Worker<R> {
                 // without an estimate leaves the decision to the cache's own
                 // cost bound.
                 waited_checkpoint: work.publication_exhausted,
+                lora: work.lora.clone(),
             },
             beside_decoders.as_mut().map(|run| run as crate::pool::RestoreRunner<'_>),
         )?;
@@ -529,6 +548,7 @@ impl<R: TextModelRunner> Worker<R> {
         result.resident_requests_at_admission = resident + 1;
         let prefill_complete = request.prefill_complete();
         work.runner_request = Some(request);
+        self.enter_runnable(work);
         work.publish_admission();
         work.publish_prompt_progress();
         work.shared.set_phase(TextRequestPhase::Admitted);

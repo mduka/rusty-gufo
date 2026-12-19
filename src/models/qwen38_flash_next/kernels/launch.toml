@@ -26,7 +26,7 @@ path = "src/models/qwen38_flash_next/kernels/adapters.hip"
 name = "hc_mix_q8_fused"
 cpp = "HcMixQ8FusedRows"
 returns = "supported"
-doc = "A decode batch's (1..8 rows) hc_combine_q8_1, Q8_0 down projection, silu_scale_q8_1, Q8_0 up projection and mixer epilogue (with `inject_w`, writing the mixer's inject partials over the combine's in `inject`) in one launch, byte for byte their outputs; the up projection's gate rows are not stored. With `next` (Gufo #1459), blocks left idle once the down tiles are done load its first next_bytes into the cache (a hint: dropped unless 16-byte aligned and a multiple of 16 bytes). Only this model's geometry (4 x 2560 streams with rank 320): its Qwen4expOps entry is HcMixQ8Fused<G> at its own Geometry (Gufo #1628). `state` holds the counters and intermediates: zeroed once, every completed launch leaves its counters zero again, so graphs replay it; launches sharing it are stream-ordered."
+doc = "A decode batch's (1..8 rows) hc_combine_q8_1, Q8_0 down projection, silu_scale_q8_1, Q8_0 up projection and mixer epilogue (with `inject_w`, writing the mixer's inject partials over the combine's in `inject`) in one launch, byte for byte their outputs; the up projection's gate rows are not stored. With steer_v, block_out's row is steered by its write's term (`hip::SteeringTerm`: direction, coefficient, ablation) as the combine reads it, bit for bit the standalone steer of the row (Gufo #2070). With `next` (Gufo #1459), blocks left idle once the down tiles are done load its first next_bytes into the cache (a hint: dropped unless 16-byte aligned and a multiple of 16 bytes). Only this model's geometry (4 x 2560 streams with rank 320): its Qwen4expOps entry is HcMixQ8Fused<G> at its own Geometry (Gufo #1628). `state` holds the counters and intermediates: zeroed once, every completed launch leaves its counters zero again, so graphs replay it; launches sharing it are stream-ordered."
 params = [
   { name = "down", kind = "quant", rows = "rank", cols = "streams * hidden", formats = ["Q8_0"] },
   { name = "up", kind = "quant", rows = "streams * hidden", cols = "rank", formats = ["Q8_0"] },
@@ -53,6 +53,9 @@ params = [
   { name = "state", kind = "inout", elem = "u32", len = "state_words" },
   { name = "state_words", kind = "scalar", type = "usize" },
   { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
   { name = "inject_len", kind = "scalar", type = "usize", contract_only = true },
 ]
 # The combine reads n_tokens * streams * inject_parts partials; with
@@ -64,16 +67,17 @@ params = [
 # not reach outside the declared buffers).
 requires = ["n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
-  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0 },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next"] },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0, with = ["inject_w"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.0, steer_ablate = false, next_bytes = 0 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.0, steer_ablate = false, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.0, steer_ablate = false, next_bytes = 0, with = ["inject_w"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.75, steer_ablate = true, next_bytes = 4096, with = ["inject_w", "mixed_q8", "next", "steer_v"] },
 ]
 
 [[launcher]]
 name = "hc_mix_q8_fused_moe"
 cpp = "HcMixQ8FusedMoeRows"
 returns = "supported"
-doc = "hc_mix_q8_fused that first computes block_out as moe_epilogue of the routed slot rows (Gufo #1459, HcFusedMix::moe_out, at most 10 slots), byte for byte that launch followed by hc_mix_q8_fused."
+doc = "hc_mix_q8_fused that first computes block_out as moe_epilogue of the routed slot rows (Gufo #1459, HcFusedMix::moe_out, at most 10 slots), byte for byte that launch followed by hc_mix_q8_fused; steer_v steers the epilogue's row (the MoE write)."
 params = [
   { name = "down", kind = "quant", rows = "rank", cols = "streams * hidden", formats = ["Q8_0"] },
   { name = "up", kind = "quant", rows = "streams * hidden", cols = "rank", formats = ["Q8_0"] },
@@ -106,6 +110,9 @@ params = [
   { name = "state", kind = "inout", elem = "u32", len = "state_words" },
   { name = "state_words", kind = "scalar", type = "usize" },
   { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "hidden", optional = true },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
   { name = "inject_len", kind = "scalar", type = "usize", contract_only = true },
 ]
 # The combine reads n_tokens * streams * inject_parts partials; with
@@ -117,8 +124,9 @@ params = [
 # not reach outside the declared buffers).
 requires = ["moe_k >= 1", "moe_k <= 10", "n_tokens >= 1", "n_tokens <= 8", "lo_q8_cols >= rank", "lo_q8_cols % 32 == 0", "inject_len >= n_tokens * streams * inject_parts", "inject_len >= n_tokens * streams * ((hidden + 255) / 256)"]
 probes = [
-  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513 },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 4096, moe_k = 10, moe_gate_stride = 1, with = ["inject_w", "mixed_q8", "next"] },
-  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, next_bytes = 0, moe_k = 10, moe_gate_stride = 513, with = ["inject_w"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 1, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 40, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.0, steer_ablate = false, next_bytes = 0, moe_k = 10, moe_gate_stride = 513 },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.0, steer_ablate = false, next_bytes = 4096, moe_k = 10, moe_gate_stride = 1, with = ["inject_w", "mixed_q8", "next"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 5, hidden = 2560, streams = 4, rank = 320, inject_parts = 10, inject_len = 200, lo_q8_cols = 320, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.0, steer_ablate = false, next_bytes = 0, moe_k = 10, moe_gate_stride = 513, with = ["inject_w"] },
+  { down = "Q8_0", up = "Q8_0", n_tokens = 8, hidden = 2560, streams = 4, rank = 320, inject_parts = 3, inject_len = 320, lo_q8_cols = 512, eps = 1e-6, scale = 0.25, state_words = 7699, state = 0, steer_coefficient = 0.75, steer_ablate = true, next_bytes = 4096, moe_k = 10, moe_gate_stride = 1, with = ["inject_w", "mixed_q8", "next", "steer_v"] },
 ]
 

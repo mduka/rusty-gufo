@@ -352,7 +352,9 @@ impl TextGenerationBackend for FakeBackend {
         cache_prompt: bool,
         cache_persist: bool,
         cache_capture: bool,
+        lora: &[gufo_core::text::lora::TextLoraScale],
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
+        gufo_serve::backend::refuse_lora(lora)?;
         self.last_ignore_eos.store(ignore_eos, Ordering::SeqCst);
         let (prompt, sampling) = (prompt.to_owned(), sampling.clone());
         let (client_id, stop_sequences) = (client_id.to_owned(), stop_sequences.to_vec());

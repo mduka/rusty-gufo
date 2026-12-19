@@ -241,7 +241,7 @@ fn batched_decode_and_verification_equal_lone_decoding() {
         for i in 0..12 {
             let t: Vec<i32> = wt.iter().map(|w| w[i]).collect();
             let mut sp: Vec<&mut Session> = ss.iter_mut().collect();
-            e.decode_batch(&mut sp, &t).expect("decode batch");
+            e.decode_batch(&mut sp, &t, None).expect("decode batch");
             for (g, s) in ss.iter_mut().enumerate() {
                 rows += 1;
                 bad += usize::from(!same(&logits(&e, s), &rl[g][i]));
@@ -289,7 +289,7 @@ fn batched_decode_and_verification_equal_lone_decoding() {
         }
         let mut sp: Vec<&mut Session> =
             ss.iter_mut().enumerate().filter(|(g, _)| who.contains(g)).map(|(_, s)| s).collect();
-        e.verify_batch(&mut sp, &cnt, &t, true, None, None).expect("verify batch");
+        e.verify_batch(&mut sp, &cnt, &t, true, None, None, None).expect("verify batch");
         let out = e.step_rows(total).expect("rows").to_vec();
         steps += 1;
         let mut r0 = 0;
@@ -465,7 +465,7 @@ fn decoding_in_the_pauses_of_a_layered_prefill() {
         {
             let t: Vec<i32> = dt[..w].iter().map(|t| *t.last().unwrap()).collect();
             let mut sp: Vec<&mut Session> = ds[..w].iter_mut().collect();
-            e.decode_batch(&mut sp, &t).expect("decode batch");
+            e.decode_batch(&mut sp, &t, None).expect("decode batch");
         }
         for g in 0..w {
             let row = logits(&e, &mut ds[g]);
@@ -483,7 +483,8 @@ fn decoding_in_the_pauses_of_a_layered_prefill() {
             }
             {
                 let mut vp: Vec<&mut Session> = ds[..4].iter_mut().collect();
-                e.verify_batch(&mut vp, &[2; 4], &vt, true, None, None).expect("verify batch");
+                e.verify_batch(&mut vp, &[2; 4], &vt, true, None, None, None)
+                    .expect("verify batch");
             }
             let vout = e.step_rows(8).expect("rows").to_vec();
             for (g, s) in ds[..4].iter_mut().enumerate() {

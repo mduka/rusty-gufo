@@ -32,6 +32,8 @@ gufo-qwen = { path = "../qwen" }
 [dev-dependencies]
 gufo-cache.workspace = true
 gufo-ext-llm.workspace = true
+# The adapter writers of the text adapter checks.
+gufo-lora = { workspace = true, features = ["testing"] }
 # The conformance checks of the engine under the host's runner.
 gufo-engine-runner = { workspace = true, features = ["testing"] }
 # The scheduled backend of the serving QUALITY check.

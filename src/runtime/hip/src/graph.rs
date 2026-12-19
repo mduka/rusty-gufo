@@ -555,6 +555,12 @@ impl<K: Eq + Hash> GraphCache<K> {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+
+    /// Forgets every key `keep` rejects, warm, captured or eager-only: their
+    /// next run starts again eagerly (the launches they record changed).
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.entries.retain(|key, _| keep(key));
+    }
 }
 
 /// Capture failures that mean "run this body eagerly", not "the body is wrong".

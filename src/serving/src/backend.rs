@@ -10,6 +10,7 @@ use gufo_core::sampling::{
 };
 pub use gufo_core::text::InitialOutputState;
 pub use gufo_core::text::ReasoningMarkup;
+use gufo_core::text::lora::TextLoraScale;
 use gufo_core::text::{
     CancellationCheck, ChatRequest, Error, GenerationErrorCode, ReasoningOptions, Result, Token,
     ToolDialect,
@@ -416,6 +417,24 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
         None
     }
 
+    /// The registered text adapters a request's `lora` may name
+    /// (`request_capabilities().lora_count`, Gufo #1536).
+    fn lora_count(&self) -> usize {
+        0
+    }
+
+    /// The registered text adapters with their default scales, in adapter
+    /// ID order (`GET /lora-adapters`).
+    fn lora_adapters(&self) -> Vec<LoraListing> {
+        Vec::new()
+    }
+
+    /// New default scales (`POST /lora-adapters`): the adapters `entries`
+    /// leaves out default to zero.
+    fn replace_lora(&self, entries: &[TextLoraScale]) -> Result<()> {
+        refuse_lora(entries)
+    }
+
     /// A raw prompt; `stop_sequences` end generation where they match the
     /// output and are excluded from it. Without `cache_prompt` the request
     /// skips the cache lookup (its result may still populate the cache);
@@ -463,7 +482,8 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
 
     /// Reserves admission for a raw prompt before a streaming response
     /// commits its headers. `ignore_eos` generates exactly `max_tokens`
-    /// (bounded by the context); `None` (the default) defers to a blocking
+    /// (bounded by the context); `lora` selects text adapters by ID, none
+    /// applying the defaults. `None` (the default) defers to a blocking
     /// `complete` on wait, see [`start_complete`].
     #[allow(clippy::too_many_arguments)]
     fn start_complete(
@@ -480,7 +500,9 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
         cache_prompt: bool,
         cache_persist: bool,
         cache_capture: bool,
+        lora: &[TextLoraScale],
     ) -> Result<Option<Box<dyn GenerationRequest>>> {
+        refuse_lora(lora)?;
         let _ = (
             prompt,
             max_tokens,
@@ -530,6 +552,18 @@ pub trait TextGenerationBackend: Send + Sync + 'static {
     }
 }
 
+/// A registered text adapter as `GET /lora-adapters` lists it
+/// (`LoraListing`).
+pub use crate::text_lora::LoraListing;
+
+/// The refusal of a nonempty `lora` by a backend without text adapters.
+pub fn refuse_lora(entries: &[TextLoraScale]) -> Result<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    Err(Error::invalid("lora entry 0: no registered adapters"))
+}
+
 /// `backend.start_complete(...)`, falling back to a request that runs
 /// `complete` on wait when the backend has no scheduler.
 #[allow(clippy::too_many_arguments)]
@@ -547,6 +581,7 @@ pub fn start_complete(
     cache_prompt: bool,
     cache_persist: bool,
     cache_capture: bool,
+    lora: &[TextLoraScale],
 ) -> Result<Box<dyn GenerationRequest>> {
     if let Some(started) = backend.start_complete(
         prompt,
@@ -561,6 +596,7 @@ pub fn start_complete(
         cache_prompt,
         cache_persist,
         cache_capture,
+        lora,
     )? {
         return Ok(started);
     }

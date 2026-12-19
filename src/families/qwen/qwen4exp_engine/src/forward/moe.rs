@@ -1,11 +1,18 @@
 //! The mixture of experts: routing, its hints, and the expert GEMMs.
 
 use super::*;
+use crate::lora::HalfRuns;
 
 impl Pass<'_> {
     /// Router, shared expert and routed experts over `mixed` into
-    /// `block_out` (`Moe`).
+    /// `block_out` (`Moe`), steered when the pass's plan steers.
     pub fn moe(&mut self, m: &Moe, n: u32, last_only: bool) -> Result<()> {
+        self.moe_ffn(m, n, last_only)?;
+        self.steer_output(n, true)
+    }
+
+    /// [`Pass::moe`] without the steering of its output (`DefaultMoeFfn`).
+    fn moe_ffn(&mut self, m: &Moe, n: u32, last_only: bool) -> Result<()> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
         let stream = self.ctx.stream;
@@ -99,6 +106,9 @@ impl Pass<'_> {
             && [&m.shexp_gate, &m.shexp_up, &m.shexp_down]
                 .iter()
                 .all(|w| w.format() == GgmlType::Q8_0);
+        let shared_lora = [Slot::SharedGate, Slot::SharedUp, Slot::SharedDown]
+            .into_iter()
+            .any(|slot| self.lora_at(slot).is_some());
         let fork = if overlap {
             let side = self.ctx.side;
             let fork = stream
@@ -124,6 +134,9 @@ impl Pass<'_> {
                             .filter(|&slot| decode && Some(slot) != shared_rows)
                             .map(|slot| slots[slot].allocation()),
                     )
+                    // The shared expert's adapter updates take the rank
+                    // scratch on the side; the routed experts use none.
+                    .chain(shared_lora.then(|| self.ctx.lora.scratch_allocation()).flatten())
                     .try_for_each(|memory| fork.hand_over(memory))
                 })
                 .map_err(|e| format!("side stream fork: {e}"))?;
@@ -161,6 +174,13 @@ impl Pass<'_> {
     fn shared_expert(&mut self, m: &Moe, n: u32) -> Result<Option<usize>> {
         let (r, w) = (self.row, self.w);
         self.ctx.route.shexp_half_ready = false;
+        // The tiled Q8 SwiGLU keeps no rows an adapted down projection can
+        // read (Gufo #1538).
+        let lora = self.lora_at(Slot::SharedDown);
+        let regime = self.lora_regime(n);
+        let down =
+            (lora.is_none() || self.ctx.dense_f16_route(&m.shexp_down, n)).then_some(&m.shexp_down);
+        let inputs = self.shared_inputs();
         let shared_q8 = {
             let (shexp_gate, shexp_up) = (&mut self.s.shexp_gate, &mut self.s.shexp_up);
             self.ctx.gated_dense(
@@ -171,30 +191,43 @@ impl Pass<'_> {
                 at_mut(shexp_gate, r * w.shared_ff),
                 Some(at_mut(&mut self.s.shexp_half, r * w.shared_ff)),
                 n,
-                Some(&m.shexp_down),
+                down,
+                inputs,
             )?
         };
+        let stream = self.ctx.stream;
         if std::mem::replace(&mut self.ctx.route.shexp_half_ready, false) {
             let rows = m.shexp_down.rows as usize;
+            let half = at(&self.s.shexp_half, r * w.shared_ff).range(0..n as usize * w.shared_ff);
+            let mut out = at_mut(&mut self.s.shexp_out, r * w.hidden);
             launched(
                 k::dense_f16_gemm(
-                    self.ctx.stream,
+                    stream,
                     m.shexp_down.view(),
-                    at(&self.s.shexp_half, r * w.shared_ff).range(0..n as usize * w.shared_ff),
-                    at_mut(&mut self.s.shexp_out, r * w.hidden).range(0..n as usize * rows),
+                    half,
+                    out.reborrow().range(0..n as usize * rows),
                     n as usize,
                     rows,
                     m.shexp_down.cols as usize,
                 ),
                 "shared expert F16 GEMM failed",
             )?;
+            if let Some(site) = lora {
+                self.ctx
+                    .lora
+                    .add_fp16(stream, site, half, out, n, regime, None)
+                    .map_err(launch_error("shared expert down adapter"))?;
+            }
         } else {
-            self.ctx.dense(
-                &m.shexp_down,
-                at(&self.s.shexp_up, r * w.shared_ff),
-                at_mut(&mut self.s.shexp_out, r * w.hidden),
-                n,
-            )?;
+            let x = at(&self.s.shexp_up, r * w.shared_ff);
+            let mut out = at_mut(&mut self.s.shexp_out, r * w.hidden);
+            self.ctx.dense(&m.shexp_down, x, out.reborrow(), n)?;
+            if let Some(site) = lora {
+                self.ctx
+                    .lora
+                    .add(stream, site, x, out, n, regime, None)
+                    .map_err(launch_error("shared expert down adapter"))?;
+            }
         }
         Ok(shared_q8)
     }
@@ -442,6 +475,37 @@ impl Pass<'_> {
                 ),
                 "routed F16 down GEMM failed",
             )?;
+            // Both GEMMs scattered their rows to (token, slot) order; an
+            // adapted down projection updates each unweighted pair row,
+            // which the epilogue weights with the base row (Gufo #1681,
+            // #1964). Its runs name pairs below the row set's capacity, so
+            // its rows span it as the GEMMs' do.
+            if let Some(site) = self.lora_at(Slot::RoutedDown) {
+                let regime = self.lora_regime(n);
+                let ([up_half], [down]) =
+                    self.s.phase.views([self.s.up_e.at(0)], [self.s.down_e.at(0)]);
+                let up_half = up_half.cast::<F16>().ok_or("misaligned F16 view")?;
+                let down = down.cast::<F16>().ok_or("misaligned F16 view")?;
+                let pairs = self.s.ids.len();
+                let runs = HalfRuns {
+                    ids: &self.s.ids,
+                    ids_at,
+                    regime,
+                    offsets: self.s.routed_bounds.view(),
+                    slots: self.s.rows_slot.slice(0..down_rows),
+                };
+                self.ctx
+                    .lora
+                    .add_indexed_fp16(
+                        stream,
+                        site,
+                        up_half.range(0..pairs * ff),
+                        down.range(0..pairs * hidden),
+                        slots as u32,
+                        &runs,
+                    )
+                    .map_err(launch_error("routed expert down adapter"))?;
+            }
         } else if let Some(slot) =
             (n == 1 && !self.ctx.route.gated_ready && fused_down_input(m, &c))
                 .then(|| {
@@ -478,6 +542,7 @@ impl Pass<'_> {
                 ),
                 "routed expert vector projections failed",
             )?;
+            self.add_routed_down(ids_at, slots)?;
         } else {
             let ([], [gate_e, up_e]) = self.s.phase.views(
                 [],
@@ -515,7 +580,9 @@ impl Pass<'_> {
                     n,
                 )?;
             }
+            self.add_routed_down(ids_at, slots)?;
         }
+        let keeps = self.keeps_outputs();
         // The epilogue reads the shared expert's output (`JoinSide`).
         if let Some(fork) = side {
             fork.join().map_err(|e| format!("side stream join: {e}"))?;
@@ -525,15 +592,24 @@ impl Pass<'_> {
         let shared = at(&self.s.shexp_out, r * w.hidden);
         let out = at_mut(&mut self.s.block_out, r * w.hidden);
         let (e1, hidden) = (c.num_experts + 1, c.hidden_size);
-        if wmma {
+        if wmma && !keeps {
             // The combine that follows folds this epilogue in.
             self.ctx.route.moe_pending = true;
             return Ok(());
         }
+        if wmma {
+            // A steered write lands in `block_out` first (`KeepsOutputs`).
+            let down = self.s.phase.slice(self.s.down_e.at(0)).cast::<F16>();
+            let down = down.ok_or("misaligned F16 view")?;
+            return k::moe_epilogue_vec4_f16(
+                stream, down, weights, shared, gate, e1, out, n, used, hidden,
+            )
+            .map_err(launch_error("MoE epilogue"));
+        }
         let down = self.s.phase.slice(self.s.down_e.at(r * w.used * w.hidden));
         if self.ctx.matrix_rows(n) {
             k::moe_epilogue_vec4(stream, down, weights, shared, gate, e1, out, n, used, hidden)
-        } else if self.ctx.route.moe_defer_ok && used <= k::FUSED_MOE_SLOTS {
+        } else if self.ctx.route.moe_defer_ok && used <= k::FUSED_MOE_SLOTS && !keeps {
             // The combine that follows computes it inside the next fused
             // mixer, or launches it there (Gufo #1459).
             self.ctx.route.moe_vec_pending = true;
@@ -542,6 +618,32 @@ impl Pass<'_> {
             k::moe_epilogue(stream, down, weights, shared, gate, e1, out, n, used, hidden)
         }
         .map_err(launch_error("MoE epilogue"))
+    }
+
+    /// The routed down update of the F32 rows of `slots` (token, slot)
+    /// pairs from `ids_at`: `gate_e`'s SwiGLU rows into `down_e`, each
+    /// unweighted, as the epilogue weights it with the base row
+    /// (`AddIndexed`, Gufo #1681).
+    fn add_routed_down(&mut self, ids_at: usize, slots: usize) -> Result<()> {
+        let Some(site) = self.lora_at(Slot::RoutedDown) else {
+            return Ok(());
+        };
+        let (r, w) = (self.row, self.w);
+        let ([gate_e], [down_e]) = self.s.phase.views(
+            [self.s.gate_e.at(r * w.used * w.expert_ff)],
+            [self.s.down_e.at(r * w.used * w.hidden)],
+        );
+        self.ctx
+            .lora
+            .add_indexed(
+                self.ctx.stream,
+                site,
+                gate_e.range(0..slots * w.expert_ff),
+                down_e.range(0..slots * w.hidden),
+                slots as u32,
+                self.s.ids.slice(ids_at..ids_at + slots),
+            )
+            .map_err(launch_error("routed expert down adapter"))
     }
 
     /// The F32 epilogue `moe` left to the combine, into `block_out`

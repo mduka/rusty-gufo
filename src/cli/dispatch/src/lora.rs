@@ -1,13 +1,15 @@
-//! Request-scoped text adapters. File order across both flags defines adapter IDs.
+//! Request-scoped text adapters and steering vectors. File order across all
+//! four flags defines adapter IDs.
 use crate::parser::{Kind, Parsed, Parser};
 
 // rusty-gufo: the C mirror of the C ABI (`GufoCliLoraFile`, `GufoCliLora`, `Lora::ffi`) is cut
-// with the ABI; the binary reads the adapters from the fields.
+// with the ABI; the binary reads the adapters from the fields. A file's kind is
+// `GufoCliLoraFile::kind`: 0 LoRA, 1 steering ablation, 2 steering addition.
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Lora {
-    pub files: Vec<(Vec<u8>, f32)>, // rusty-gufo: pub for the binary
-    pub init_without_apply: bool,   // rusty-gufo: pub for the binary
+    pub files: Vec<(Vec<u8>, f32, u8)>, // rusty-gufo: pub for the binary
+    pub init_without_apply: bool,       // rusty-gufo: pub for the binary
 }
 
 impl Lora {
@@ -37,6 +39,8 @@ impl Lora {
 pub(crate) struct LoraOptions {
     plain: usize,
     scaled: usize,
+    ablation: usize,
+    addition: usize,
     init: usize,
 }
 
@@ -58,6 +62,22 @@ impl LoraOptions {
                 b"--lora-scaled",
                 b"PATH:SCALE",
                 b"Register text GGUF adapters at their scales, in CSV order",
+                b"Text adapters",
+                Kind::Custom,
+            ),
+            ablation: add(
+                b"",
+                b"--steering-ablation",
+                b"PATH:SCALE",
+                b"Register control-vector GGUFs that remove each layer's direction from its residual writes, in CSV order",
+                b"Text adapters",
+                Kind::Custom,
+            ),
+            addition: add(
+                b"",
+                b"--steering-addition",
+                b"PATH:SCALE",
+                b"Register control-vector GGUFs added to each layer's output write, in CSV order",
                 b"Text adapters",
                 Kind::Custom,
             ),
@@ -84,8 +104,15 @@ impl LoraOptions {
         name: &[u8],
         row: &[u8],
     ) -> Result<(), Vec<u8>> {
-        if index == self.plain || index == self.scaled {
-            read_row(&mut lora.files, row, index == self.scaled)
+        let kind = if index == self.ablation {
+            1
+        } else if index == self.addition {
+            2
+        } else {
+            0
+        };
+        if index == self.plain || index == self.scaled || kind != 0 {
+            read_row(&mut lora.files, row, index != self.plain, kind)
                 .map_err(|why| [name, b": ", why.as_bytes()].concat())?;
         }
         Ok(())
@@ -93,9 +120,10 @@ impl LoraOptions {
 }
 
 fn read_row(
-    files: &mut Vec<(Vec<u8>, f32)>,
+    files: &mut Vec<(Vec<u8>, f32, u8)>,
     mut row: &[u8],
     scaled: bool,
+    kind: u8,
 ) -> Result<(), &'static str> {
     loop {
         let mut path = Vec::new();
@@ -147,7 +175,7 @@ fn read_row(
         if path.is_empty() {
             return Err("empty adapter path");
         }
-        files.push((path, scale));
+        files.push((path, scale, kind));
         if row.is_empty() {
             return Ok(());
         }

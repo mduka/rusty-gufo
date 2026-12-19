@@ -8,7 +8,8 @@ Validates that:
    (gufo-loom-embed, the Loom runtime's C API), in the jobserver handoff
    of src/kernel_build/src/compile.rs and in the libopus calls of
    src/formats/audio_decode/src/opus.rs (gufo-audio-decode).
-2. Kernel crates (src/models/*/kernels, src/families/*/*/kernels, src/cli/kernels)
+2. Kernel crates (src/models/*/kernels, src/families/*/*/kernels, src/cli/kernels,
+   src/runtime/lora/kernels)
    allow `unsafe_code`
    only on their generated module and deny it everywhere else.
 3. Every other crate root forbids `unsafe_code`.
@@ -33,7 +34,8 @@ UNSAFE_CRATE_ROOTS = {"src/runtime/hip/src/lib.rs", "src/ffmpeg/src/lib.rs",
 # `unsafe` everywhere else.
 UNSAFE_FILES = {"src/kernel_build/src/compile.rs", "src/formats/audio_decode/src/opus.rs"}
 DENY_ROOTS = {"src/kernel_build/src/lib.rs", "src/formats/audio_decode/src/lib.rs"}
-KERNEL_ROOT = re.compile(r"^src/(models/[^/]+|families/[^/]+/[^/]+|cli)/kernels/src/lib\.rs$")
+KERNEL_ROOT = re.compile(
+    r"^src/(models/[^/]+|families/[^/]+/[^/]+|cli|runtime/lora)/kernels/src/lib\.rs$")
 UNSAFE_TOKEN = re.compile(r"\bunsafe\s*(\{|fn\b|impl\b|extern\b|trait\b)|allow\s*\(\s*unsafe_code\s*\)")
 GENERATED_MODULE = re.compile(r"#\[allow\(unsafe_code\)\]\s*mod generated\s*\{")
 RAW_STRING = re.compile(r'r(#*)"(?:.|\n)*?"\1')

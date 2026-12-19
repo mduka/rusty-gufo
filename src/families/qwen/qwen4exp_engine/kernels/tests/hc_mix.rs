@@ -9,7 +9,10 @@
 //! `hc_mix_q8_fused_moe`), at Flash-Next's 2560 x rank 320 and at
 //! Qwen4-35B-A3B's 2048 x rank 256 (Gufo #1614's cases of
 //! `hc_mix_ops_test`), each through its model's operator table (Gufo #1628:
-//! the fused mixer instantiated at the model's geometry):
+//! the fused mixer instantiated at the model's geometry). A steered mix
+//! (Gufo #2070, `HcFusedMix::steer`) writes what the separate kernels write
+//! after the standalone steer of the block output's row (the MoE epilogue's
+//! row with it):
 //! cargo test --profile gpu-test -p gufo-qwen4exp-kernels --features gpu --test hc_mix
 
 #![cfg(feature = "gpu")]
@@ -171,6 +174,21 @@ fn check_fused_decode_mixer(
     reference: Reference,
     with_moe: bool,
 ) {
+    check_steered_decode_mixer(shape, n, with_inject, input_scale, reference, with_moe, None);
+}
+
+/// [`check_fused_decode_mixer`] with the block output's write steered by an
+/// ablation (`Some(true)`) or addition term (reference: the standalone
+/// steer of the row, then the separate kernels reading it).
+fn check_steered_decode_mixer(
+    shape: Shape,
+    n: u32,
+    with_inject: bool,
+    input_scale: f32,
+    reference: Reference,
+    with_moe: bool,
+    ablate: Option<bool>,
+) {
     let stream = Stream::new().unwrap();
     let rows = n as usize;
     let (hidden, rank, dim, lo_cols) = (shape.hidden, shape.rank, shape.dim(), shape.lo_cols());
@@ -218,6 +236,36 @@ fn check_fused_decode_mixer(
         .unwrap();
     }
     let block_out = block_out;
+    // The steering term: a unit direction for ablation.
+    let term = ablate.map(|ablate| {
+        let mut v = make_values(hidden as usize, 0x57EE_0000 + n, 1.0);
+        if ablate {
+            let norm = v.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>().sqrt();
+            v.iter_mut().for_each(|x| *x = (f64::from(*x) / norm) as f32);
+        }
+        (upload(&stream, &v), if ablate { 0.75 } else { 1.5 }, ablate)
+    });
+    let steered = term.as_ref().map(|(v, coefficient, ablate)| {
+        let mut rows = stream.alloc::<f32>(mixed_count).unwrap();
+        stream.copy(block_out.as_slice(), rows.as_mut_slice()).unwrap();
+        gufo_lora_kernels::steer(
+            &stream,
+            rows.as_mut_slice(),
+            v.as_slice(),
+            *coefficient,
+            *ablate,
+            n,
+            hidden,
+            hidden as usize,
+        )
+        .unwrap();
+        rows
+    });
+    let reference_block = steered.as_ref().unwrap_or(&block_out);
+    let (steer_v, steer_c, steer_a) = match &term {
+        Some((v, coefficient, ablate)) => (Some(v.as_slice()), *coefficient, *ablate),
+        None => (None, 0.0, false),
+    };
     let inject = make_values(inject_count, 0xC0FF_EE00 + n, 0.05);
     let gamma: Vec<f32> =
         make_values(dim as usize, 0x6A6A_6A6A, 0.25).into_iter().map(|g| g + 1.0).collect();
@@ -237,7 +285,7 @@ fn check_fused_decode_mixer(
             launched(k::hc_combine_q8_1(
                 &stream,
                 r.res.as_mut_slice(),
-                block_out.as_slice(),
+                reference_block.as_slice(),
                 r.inject.as_slice(),
                 parts,
                 gamma.as_slice(),
@@ -247,6 +295,9 @@ fn check_fused_decode_mixer(
                 hidden,
                 STREAMS,
                 EPS,
+                None,
+                0.0,
+                false,
             ));
             launched(k::mmq_q8_dense_vec(
                 &stream,
@@ -305,7 +356,7 @@ fn check_fused_decode_mixer(
             k::hc_combine(
                 &stream,
                 r.res.as_mut_slice(),
-                block_out.as_slice(),
+                reference_block.as_slice(),
                 r.inject.as_slice(),
                 parts,
                 Some(gamma.as_slice()),
@@ -315,6 +366,9 @@ fn check_fused_decode_mixer(
                 STREAMS,
                 EPS,
                 true,
+                None,
+                0.0,
+                false,
             )
             .unwrap();
             launched(k::mmq_quantize_q8_1(
@@ -424,6 +478,9 @@ fn check_fused_decode_mixer(
                 state.as_mut_slice(),
                 ops.hc_mix_q8_fused_state_words,
                 n,
+                steer_v,
+                steer_c,
+                steer_a,
                 inject_len,
             )
         } else {
@@ -454,12 +511,17 @@ fn check_fused_decode_mixer(
                 state.as_mut_slice(),
                 ops.hc_mix_q8_fused_state_words,
                 n,
+                steer_v,
+                steer_c,
+                steer_a,
                 inject_len,
             )
         }
     };
-    let what =
-        format!("{shape:?}, {n} rows, inject {with_inject}, scale {input_scale}, {reference:?}");
+    let what = format!(
+        "{shape:?}, {n} rows, inject {with_inject}, scale {input_scale}, {reference:?}, \
+         ablate {ablate:?}"
+    );
     let compare = |out: &Outputs, when: &str| {
         let same = |a: &[u8], b: &[u8], name: &str| {
             assert!(a == b, "fused decode mixer changed {name} ({when}, {what})");
@@ -561,5 +623,21 @@ fn fused_decode_mixer_at_the_qwen4_shape() {
         check_fused_decode_mixer(QWEN4, n, true, 1.0, Reference::Session, false);
         check_fused_decode_mixer(QWEN4, n, n % 2 == 0, 1e4, Reference::Session, true);
         check_fused_decode_mixer(QWEN4, n, true, 1e-4, Reference::Batch, false);
+    }
+}
+
+/// Gufo #2070: the steered mix at both geometries, with and without the
+/// MoE epilogue, against both routes.
+#[test]
+fn steered_decode_mixer_equals_the_steered_routes() {
+    for shape in [FLASH_NEXT, QWEN4] {
+        for n in [1, 3, 8] {
+            for ablate in [true, false] {
+                let steer = Some(ablate);
+                check_steered_decode_mixer(shape, n, true, 1.0, Reference::Session, false, steer);
+                check_steered_decode_mixer(shape, n, n == 3, 1.0, Reference::Batch, false, steer);
+                check_steered_decode_mixer(shape, n, n != 3, 1.0, Reference::Session, true, steer);
+            }
+        }
     }
 }

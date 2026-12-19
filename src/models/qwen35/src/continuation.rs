@@ -117,7 +117,7 @@ pub(crate) fn inventory(
         identify(&mut inventory, u64::from(value));
     }
     if let Some(dflash) = dflash {
-        if dflash.config.max_context != context {
+        if dflash.config().max_context != context {
             return Err("draft context differs from target context".into());
         }
         let d = &dflash.model.config;
@@ -134,7 +134,7 @@ pub(crate) fn inventory(
             8 * d.target_layer_ids.len() * d.hidden_size as usize * 4,
         );
         identify(&mut inventory, u64::from(max_draft_tokens));
-        identify(&mut inventory, dflash.config.policy as u64);
+        identify(&mut inventory, dflash.config().policy as u64);
         identify(&mut inventory, u64::from(d.sliding_window));
         identify(&mut inventory, u64::from(d.num_layers));
         for &layer in &d.target_layer_ids {

@@ -97,29 +97,47 @@ void NarrowToHalf(const float* x, __half* out, std::size_t count,
                                      std::uint32_t hidden,
                                      std::uint32_t streams, hipStream_t stream);
 
+// The combines below take the steering term of the block output's write
+// as its direction `steer_v`, `steer_coefficient` and `steer_ablate`
+// (hip::SteeringTerm, Gufo #2070): the combine applies it to the row as it
+// reads it, and a null direction leaves the row unsteered (the stock
+// kernels).
+
+/// HcCombine with its steering term.
+void HcCombineSteered(float* res, const float* block_out, const float* inject,
+                      std::uint32_t inject_parts, const float* gamma, float* xn,
+                      std::uint32_t n_tokens, std::uint32_t hidden,
+                      std::uint32_t streams, float eps, hipStream_t stream,
+                      bool decode, const float* steer_v,
+                      float steer_coefficient, bool steer_ablate);
+
 /// HcCombineQ8_1; false, launching nothing, unless the norm's Q8_1 rows are
 /// unpadded (streams * hidden % 512 == 0).
 [[nodiscard]] bool HcCombineQ8_1Rows(
     float* res, const float* block_out, const float* inject,
     std::uint32_t inject_parts, const float* gamma, float* xn, void* xn_rows,
     std::uint32_t n_tokens, std::uint32_t hidden, std::uint32_t streams,
-    float eps, hipStream_t stream);
+    float eps, const float* steer_v, float steer_coefficient, bool steer_ablate,
+    hipStream_t stream);
 
 /// HcCombineF16 without deferral.
 void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
                        std::uint32_t inject_parts, const float* gamma,
                        __half* xn, void* xn_q8, std::uint32_t n_tokens,
                        std::uint32_t hidden, std::uint32_t streams, float eps,
-                       hipStream_t stream);
+                       const float* steer_v, float steer_coefficient,
+                       bool steer_ablate, hipStream_t stream);
 
-/// HcCombineMoeF16 without a deferred update or inject partials.
+/// HcCombineMoeF16 without a deferred update or inject partials; the
+/// steering term is the MoE write's.
 [[nodiscard]] bool HcCombineMoeF16Plain(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
     std::uint32_t used, const float* inject, std::uint32_t inject_parts,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
     std::uint32_t hidden, std::uint32_t streams, float eps, void* res16,
-    bool res16_in, hipStream_t stream);
+    bool res16_in, const float* steer_v, float steer_coefficient,
+    bool steer_ablate, hipStream_t stream);
 
 /// SiluScaleQ8_1 over `n` rows of `k`, each padded to the tier's width (its
 /// padding blocks left as they are); false unless k % 32 == 0.
@@ -137,21 +155,23 @@ void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
 /// `inject_w`, replaces the `inject` logits it reads with the next mixer's
 /// inject partials (every thread reads them before its first barrier).
 /// False, launching nothing, unless four streams of at most 2,560 (a
-/// multiple of 128) take the deferring kernel.
+/// multiple of 128) take the deferring kernel. A steered row is also stored
+/// back over `block_out` for the combine that settles the update.
 [[nodiscard]] bool HcCombineF16Deferred(
-    float* res, const float* block_out, float* inject,
-    std::uint32_t inject_parts, const float* gamma, __half* xn, void* xn_q8,
-    std::uint32_t n_tokens, std::uint32_t hidden, std::uint32_t streams,
-    float eps, float* defer_w, const float* inject_w, const void* res16,
-    hipStream_t stream);
+    float* res, float* block_out, float* inject, std::uint32_t inject_parts,
+    const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
+    std::uint32_t hidden, std::uint32_t streams, float eps, float* defer_w,
+    const float* inject_w, const void* res16, const float* steer_v,
+    float steer_coefficient, bool steer_ablate, hipStream_t stream);
 
 /// ExpandRes16 over `count` BF16 residual values (count % 4 == 0).
 void ExpandRes16Rows(const void* src, float* dst, std::size_t count,
                      hipStream_t stream);
 
 /// HcCombineMoeF16 that first applies a deferred combine's update
-/// (`prior_out`, `prior_w`) and, given `inject_w`, replaces the `inject`
-/// logits it reads with the next mixer's inject partials.
+/// (`prior_out`, `prior_w`, read already steered) and, given `inject_w`,
+/// replaces the `inject` logits it reads with the next mixer's inject
+/// partials.
 [[nodiscard]] bool HcCombineMoeF16Prior(
     float* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -159,7 +179,8 @@ void ExpandRes16Rows(const void* src, float* dst, std::size_t count,
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t n_tokens,
     std::uint32_t hidden, std::uint32_t streams, float eps,
     const float* prior_out, const float* prior_w, const float* inject_w,
-    void* res16, bool res16_in, hipStream_t stream);
+    void* res16, bool res16_in, const float* steer_v, float steer_coefficient,
+    bool steer_ablate, hipStream_t stream);
 
 /// DenseF16Gemm over F16 rows `input_stride` elements apart.
 [[nodiscard]] bool DenseF16GemmStrided(const void* w, const __half* x,

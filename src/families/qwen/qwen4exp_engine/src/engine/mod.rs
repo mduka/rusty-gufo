@@ -12,6 +12,7 @@ use gufo_core::sampling::{self, SamplerState, SamplingDistribution, TokenId};
 use gufo_core::text::BatchFallbackLog;
 use gufo_formats::GgmlType;
 use gufo_hip::{CodeObjectLoad, MappedFile, Stream};
+use gufo_lora::device::{DeviceLoraModel, DeviceLoraPlan};
 use gufo_qwen::vision::{Encoder, Prompt};
 use gufo_qwen4exp_kernels::Qwen4expOps;
 
@@ -21,9 +22,10 @@ use crate::checkpoint::{CheckpointStorage, MAX_PASS_CHECKPOINTS, PrefillCheckpoi
 use crate::config::Config;
 use crate::device::DeviceModel;
 use crate::dflash2::{self, Dflash2};
-use crate::dflash2_policy::{CHAIN_PRIOR, Calibration, ChainRatio, Costs, Rate};
+use crate::dflash2_policy::{ChainRatio, Costs};
 use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode};
 use crate::lookup::{self, LookupState, PromptLookup};
+use crate::lora::{LoraBase, SelectionFeedback};
 use crate::model_traits::ModelTraits;
 use crate::mtp::{self, ArgmaxCandidate, MTP_CANDIDATES, MtpCandidates, MtpOutput};
 use crate::ngram::NgramTable;
@@ -45,6 +47,8 @@ mod components;
 pub(crate) use components::Frontier;
 mod decode;
 mod draft2;
+use draft2::D2Estimates;
+mod lora;
 mod session;
 pub use session::{InPassCheckpoint, InPassConsumer, PausedSync, ReachedBoundary, SyncProgress};
 mod snapshots;
@@ -79,6 +83,9 @@ const PREFILL_TAIL_TOKENS: u32 = 128;
 /// arithmetic changes (`kSnapshotPayloadVersion`).
 pub const SNAPSHOT_PAYLOAD_VERSION: u32 = 20;
 const SESSION_MAGIC: [u8; 8] = *b"QFNSESS1";
+/// The magic of a snapshot taken under an adapter selection, whose identity
+/// follows the header (`kLoraSnapshotMagic`).
+const LORA_SESSION_MAGIC: [u8; 8] = *b"QFNLORA1";
 /// `sizeof(SessionSnapshotHeader)`.
 const SESSION_HEADER_BYTES: usize = 128;
 
@@ -222,6 +229,12 @@ pub struct Model {
     tokenizer: QwenTokenizer,
     executor: Executor,
     batch_policy: BatchController,
+    /// The sites request adapters may target (`RegisterLora`'s walk), the
+    /// registrations' model identity, and the batched draft policy under
+    /// each recent adapter selection (`adapted_batch_policy_`, Gufo #1538).
+    lora: LoraBase,
+    lora_model: DeviceLoraModel,
+    adapted_batch_policy: SelectionFeedback<BatchController>,
     vision: Option<Arc<Encoder>>,
     /// The special tokens above the draft prefix, ascending, when MTP drafts
     /// may use the small head ([`gufo_qwen::draft_vocab`]).
@@ -382,20 +395,18 @@ pub struct Session {
     /// long as a sampled one before it replaces the drafter's proposal.
     copy_trust: f32,
     /// DFlash2 sessions (speculative mode with a DFlash2 drafter): the
-    /// drafter's context rings, the model's costs, and the acceptance
-    /// calibrations and long-run rates its own widths use (greedy across
-    /// requests; sampled per request, so a seeded request replays the same
-    /// widths).
+    /// drafter's context rings, the model's costs, and the estimates its
+    /// own widths use (greedy across requests; sampled per request, so a
+    /// seeded request replays the same widths).
     d2: Option<dflash2::State>,
     d2_costs: Costs,
-    d2_cal: Calibration,
-    d2_cal_sampled: Calibration,
-    d2_rate: Rate,
-    d2_rate_sampled: Rate,
-    /// P(every DFlash2 draft survives | its calibrated estimate), observed
-    /// on cycles that verify grammar tokens after the drafts (Gufo #1780).
-    d2_chain_cal: Calibration,
-    d2_chain_cal_sampled: Calibration,
+    d2_greedy: D2Estimates,
+    d2_sampled: D2Estimates,
+    /// The greedy estimates under each recent adapter selection, so a
+    /// request's widths never depend on another selection's history, stock
+    /// included (`d2_adapted_`, Gufo #1538); `d2_greedy` is the stock
+    /// target's.
+    d2_adapted: SelectionFeedback<D2Estimates>,
     /// The same when the last draft is the drafter's own choice (ending a
     /// string, picking a value): observed over estimated survivals, recent
     /// cycles weighing most, since such guesses succeed or fail by context.
@@ -817,6 +828,13 @@ impl Model {
         } else {
             (max_logit_rows, 0)
         };
+        let lora = LoraBase::new(
+            traits.display_name(),
+            traits.text_lora_sites(),
+            &headers[0],
+            &tensors,
+            &device,
+        );
         let device = Arc::new(device);
         let executor = Executor::new(
             Arc::clone(&device),
@@ -858,6 +876,9 @@ impl Model {
             tokenizer,
             executor,
             batch_policy: BatchController::new(traits.mtp_costs()),
+            lora,
+            lora_model: DeviceLoraModel::new(),
+            adapted_batch_policy: SelectionFeedback::new(BatchController::new(traits.mtp_costs())),
             vision,
             draft_specials,
             draft_extension,

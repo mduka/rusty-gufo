@@ -520,7 +520,7 @@ A text server (`gufo serve llm`) answers:
 | `POST` | `/v1/chat/completions/input_tokens`, `/v1/responses/input_tokens`, `/v1/messages/count_tokens` | Input token counts without generation ([token counts](#openai-input-token-counts)) |
 | `POST` | `/apply-template` | The rendered prompt of a Chat Completions body, as llama-server returns it |
 | `POST` | `/tokenize`, `/detokenize` | llama-server's token IDs of raw text, and the text of token IDs ([tokenizing](#tokenizing)) |
-| `GET`, `POST` | `/lora-adapters` | The registered text adapters, none, and their default scales: `POST` accepts only `[]`. No model of this build applies text LoRA adapters, so a request's nonempty `lora` is refused with 400 `invalid_lora` |
+| `GET`, `POST` | `/lora-adapters` | The registered text adapters and their default scales; `POST` replaces the defaults ([text adapters](#text-adapters)) |
 | `GET` | `/props`, `/slots` (alias `/v1/slots`) | llama-server's server properties and per-session slots ([metrics](#metrics)) |
 | `GET` | `/health` (aliases `/v1/health`, `/healthz`, `/`) | Process liveness and GPU context |
 | `GET` | `/ready` (aliases `/v1/ready`, `/readyz`) | Model and backend readiness |
@@ -1227,6 +1227,42 @@ Malformed requests return 400, a model that is not served returns 404, and a
 backend without prompt-count support returns 501. As with generation, Responses
 clients must supply the complete conversation; server-side history is not
 resolved by these endpoints.
+
+## Text adapters
+
+On a model that applies them (dense Qwen,
+[text adapters](models/qwen3.8-27b/README.md#text-adapters); Inkling 2 Mini,
+[text adapters](models/inkling-2-mini/README.md#text-adapters);
+[Qwen3.8-Flash-Next](models/qwen3.8-flash-next/README.md#text-adapters) and
+[Qwen4-35B-A3B](models/qwen4-35b-a3b/README.md#text-adapters)), the files of
+`--lora`, `--lora-scaled`, `--steering-ablation` and `--steering-addition`
+are registered when the model loads (Gufo #1536, #1537, #1978). `GET /lora-adapters`
+returns them in ID order with `id`, configured `path`, current `scale`,
+`task_name` and `prompt_prefix`; a control vector adds `"steering":
+"ablation"` or `"addition"`, and its `scale` is its coefficient. POST an
+array such as `[{"id":0,"scale":0.5}]` to the same route to replace every
+default: omitted IDs get scale zero, an empty array clears them, and an
+invalid entry rejects the whole replacement.
+
+Chat Completions, Responses, `/v1/completions` and `/completion` accept the
+same array in a request's `lora` field, and the input-token routes and
+`/apply-template` validate it. An omitted, null or empty field takes the
+defaults when the request is admitted; a nonempty one replaces them for that
+request, and a registered ID at scale zero selects stock. Queued requests and
+streams keep their selection. Anthropic Messages and its count route use the
+defaults. Each of these answers 400 `invalid_lora`, in a request and in
+`POST /lora-adapters`: an unknown ID or more entries than registered files,
+an ID listed twice, an entry without a numeric `scale`, and a scale whose
+effective multiplier (scale × alpha / rank) leaves float32 or rounds to zero.
+On a model without adapters, any nonempty list is refused the same way.
+
+Each selection caches prompts apart from stock and from every other
+selection ([KV cache](KV-CACHE.md#what-invalidates-reuse)), while RAM, disk
+and sessions stay shared as between conversations. Requests with different
+selections never share a pass: while an adapted request decodes, a stock
+request on the same server waits for that pass each round, so its wall
+decode rate roughly halves, though its own `timings.predicted_per_second`
+does not show the wait.
 
 ## Responses API Subset
 

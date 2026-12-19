@@ -7,6 +7,8 @@ use std::sync::Arc;
 
 use crate::json_constraint::JsonConstraint;
 
+use super::lora::TextLoraScale;
+
 /// Provider-neutral reasoning levels accepted by the HTTP and CLI surfaces;
 /// model formatters map them onto their own effort sets
 /// (`core/reasoning.hpp`).
@@ -200,6 +202,9 @@ pub struct ChatRequest {
     /// The Responses `namespace` of each function flattened out of one,
     /// echoed on its calls.
     pub tool_namespaces: BTreeMap<String, String>,
+    /// The request's adapter list (`lora`); empty inherits the server's
+    /// defaults at admission.
+    pub lora: Vec<TextLoraScale>,
 }
 
 impl Default for ChatRequest {
@@ -222,6 +227,7 @@ impl Default for ChatRequest {
             response_format: None,
             response_format_description: String::new(),
             tool_namespaces: BTreeMap::new(),
+            lora: Vec::new(),
         }
     }
 }

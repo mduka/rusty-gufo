@@ -73,9 +73,9 @@ fn rerank_refuses_a_directory_no_model_claims() {
     assert!(stderr.contains("event=load_failed kind=rerank"), "{stderr}");
 }
 
-/// `serve llm --lora` fails to load as Gufo's adapter registry fails a
-/// runner without text LoRA, naming the first adapter, exit 1, before any
-/// weights load (Gufo #1536).
+/// `serve llm --lora` with a model whose runner has no text adapters fails
+/// to load as Gufo's adapter registry fails it, naming the first adapter,
+/// exit 1, before any weights load (Gufo #1536).
 #[test]
 fn text_adapters_are_refused() {
     let dir = tempfile::tempdir().unwrap();

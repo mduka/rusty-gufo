@@ -99,6 +99,44 @@ The native context is the GGUF's `qwen4exp.context_length`; a larger
 `--context` needs `--enable-yarn`, as on
 [Flash-Next](../qwen3.8-flash-next/README.md#load-and-run).
 
+## Text adapters
+
+Load a GGUF LoRA with `gufo serve llm --model "$MODEL" --lora adapter.gguf`
+and select it per request with `"lora":[{"id":0,"scale":1}]`
+([server guide](../../SERVER.md#text-adapters); Gufo #1681, #1964, #2039,
+#2040). The 40 trunk layers accept pairs on `attn_q` (query and gate
+interleaved by head), `attn_k`, `attn_v` and `attn_output` for full
+attention, `attn_qkv_gate` and `ssm_out` for GDN, `ffn_gate_shexp`,
+`ffn_up_shexp` and `ffn_down_shexp` for the shared expert, and
+`ffn_down_exps` for the routed experts. The fused GDN pair spans the whole
+12,288-column row in file order. Separate `attn_qkv` and `attn_gate` pairs,
+alpha and beta, routed expert gate and up pairs and MTP targets fail the
+registration, and so do Prism (Hadamard-folded) bases.
+
+Control vectors register with `--steering-ablation PATH:SCALE` or
+`--steering-addition PATH:SCALE` (Gufo #1978): ablation removes each trunk
+layer's unit direction from both of its residual writes (mixer output and
+MoE output), addition adds the scaled vector to the MoE write. A
+single-session pass applies each write's term in the combine that reads the
+write (Gufo #2070), bit for bit the separate steer; a selection that only
+steers keeps the captured decode graphs, one set per selection's terms.
+Batched passes, and selections with more than one term at a write, steer
+the written rows before the combines read them, so such a pass leaves no
+MoE epilogue to a combine.
+
+Input updates run before Q/K normalization, RoPE and K/V storage, or before
+the GDN convolution and recurrence; only layers with one leave the fused
+prefill projections. Packed verification updates the whole batch's rows once
+before any session reads them. Shared gate and up updates land before
+SwiGLU. A routed down update adds to each (token, slot) row before the
+epilogue weights it. The MTP block and the DFlash2 drafter keep their
+weights and the adapted target verifies their drafts; targets under LoRA
+files run without decode graphs, and requests with different selections
+decode in separate passes. Each registered file keeps its factors in device memory;
+the first adds a 128 KiB rank scratch that every session shares, and the
+first LoRA file the widest pass's routed expert IDs (4 bytes per token and
+slot), which a routed down update of a row window past the first row reads.
+
 ## Images
 
 Use this model's `mmproj-BF16.gguf`, discovered beside the target or

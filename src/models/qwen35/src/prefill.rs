@@ -14,8 +14,11 @@ use gufo_hip::{
 };
 use gufo_qwen_kernels as k;
 
+use gufo_lora::device::{DeviceLoraPlan, LowRankRegime, check_lora_logits};
+
 use crate::arena::{Forward, Scratch, SessionBuffers};
 use crate::config::NORM_EPS;
+use crate::lora::{Adapted, Slot, has_ffn_inputs, site, steer_residual, steer_rows};
 use crate::routes::{
     bf16_weights, fused_norm_quantize_supported, fused_ssm_epilogue_supported,
     quantized_activation_bytes, reads_q8_activation, use_fp16_prefill,
@@ -129,6 +132,79 @@ fn project(
         param: "weights",
         reason: "the Rust Qwen prefill takes quantized and BF16 projections",
     })
+}
+
+/// An input update at `slot` of `layer` (`add_input`): it reads the normed
+/// rows the projection read, as FP32 or, in the half prefill, as halves.
+#[allow(clippy::too_many_arguments)]
+fn add_input(
+    lora: Option<&mut Adapted<'_>>,
+    s: &Stream,
+    half: bool,
+    normed: DeviceSlice<'_, f32>,
+    normed16: DeviceSlice<'_, F16>,
+    layer: u32,
+    slot: Slot,
+    y: DeviceSliceMut<'_, f32>,
+    rows: usize,
+) -> Result<(), LaunchError> {
+    let Some(lora) = lora else {
+        return Ok(());
+    };
+    if half {
+        lora.add_fp16(s, layer, slot, normed16, y, rows, LowRankRegime::Matrix)
+    } else {
+        lora.add(s, layer, slot, normed, y, rows, LowRankRegime::Matrix)
+    }
+}
+
+/// The FP16 output projection of `slot` (`half_output`): the GEMM adds into
+/// the residual rows `hidden`, unless the site is adapted or steered; then
+/// the FP32 projection lands in `projection` first, takes its update and
+/// joins the residual steered.
+#[allow(clippy::too_many_arguments)]
+fn half_output(
+    s: &Stream,
+    lora: Option<&mut Adapted<'_>>,
+    layer: u32,
+    slot: Slot,
+    weight: &QuantTensor,
+    input: DeviceSlice<'_, F16>,
+    mut projection: DeviceSliceMut<'_, f32>,
+    mut hidden: DeviceSliceMut<'_, f32>,
+    rows: usize,
+    width: usize,
+    inputs: usize,
+) -> Result<(), LaunchError> {
+    let at = site(layer, slot);
+    if let Some(lora) = lora
+        && (lora.plan.has_updates(at) || lora.plan.steers(at))
+    {
+        // The logical FP32 projection, before it joins the residual.
+        k::batched_quant_gemm_fp16(
+            s,
+            weight.view(),
+            input,
+            projection.reborrow(),
+            rows,
+            width,
+            inputs,
+        )?;
+        lora.add_fp16(s, layer, slot, input, projection.reborrow(), rows, LowRankRegime::Matrix)?;
+        if !steer_residual(
+            Some(lora.plan),
+            s,
+            at,
+            hidden.reborrow(),
+            projection.reborrow(),
+            rows,
+            width,
+        )? {
+            k::batched_residual_add(s, projection.as_const(), hidden, rows, width)?;
+        }
+        return Ok(());
+    }
+    k::batched_quant_gemm_residual_fp16(s, weight.view(), input, hidden, rows, width, inputs)
 }
 
 /// The unfused RMSNorm (`LaunchBatchedRMSNorm`): FP32 rows in `x.normed`
@@ -255,13 +331,15 @@ impl ChunkPass {
         self.layer >= f.weights.config.num_layers
     }
 
-    /// Runs the next layer, after its checkpoint.
+    /// Runs the next layer, after its checkpoint, with the updates of
+    /// `lora` (`ForwardPromptChunkImpl<true>`) or stock.
     pub(crate) fn run_layer(
         &mut self,
         f: Forward<'_>,
         x: &mut Scratch,
         st: &mut SessionBuffers,
         mut capture: Option<Capture<'_, '_>>,
+        mut lora: Option<&mut Adapted<'_>>,
     ) -> Result<(), PrefillError> {
         let (batch, start_pos, l) = (self.batch, self.start_pos, self.layer);
         let (s, w, max_context) = (f.stream, f.weights, f.max_context);
@@ -306,6 +384,17 @@ impl ChunkPass {
         let ffn_feeds_q8_only =
             fusable_norm && reads_q8(&layer.ffn_gate) && reads_q8(&layer.ffn_up);
         let ffn_reads_q8 = reads_q8(&layer.ffn_gate) || reads_q8(&layer.ffn_up);
+        let plan: Option<&DeviceLoraPlan> = lora.as_deref().map(|a| a.plan);
+        let input_slots: &[Slot] = match &layer.mixer {
+            Mixer::Attention(_) => &[Slot::AttnQ, Slot::AttnK, Slot::AttnV],
+            Mixer::Recurrent(_) => &[Slot::SsmQkv, Slot::SsmGate, Slot::SsmAlpha, Slot::SsmBeta],
+        };
+        let adapted_inputs =
+            plan.is_some_and(|p| input_slots.iter().any(|&slot| p.has_updates(site(l, slot))));
+        let adapted_output = plan.is_some_and(|p| p.has_updates(site(l, Slot::MixerOut)));
+        let adapted_ffn_inputs = plan.is_some_and(|p| has_ffn_inputs(p, l));
+        // A side-path update on ffn_down reads the FP32 SwiGLU rows.
+        let ffn_down_side_path = plan.is_some_and(|p| p.has_updates(site(l, Slot::FfnDown)));
 
         if half {
             k::batched_rms_norm_fp16(
@@ -316,6 +405,25 @@ impl ChunkPass {
                 batch,
                 hidden,
                 NORM_EPS,
+            )?;
+        } else if norm_feeds_q8_only && adapted_inputs {
+            // An input update reads the FP32 rows. Quantizing them directly
+            // gives the projections the fused norm's codes.
+            k::batched_rms_norm(
+                s,
+                x.hidden.slice(0..batch * hidden),
+                layer.attn_norm.view(),
+                x.normed.slice_mut(0..batch * hidden),
+                batch,
+                hidden,
+                NORM_EPS,
+            )?;
+            k::quantize_q8_1_from_f32(
+                s,
+                x.normed.slice(0..batch * hidden),
+                x.q8.slice_mut(0..q8_bytes(hidden)),
+                batch,
+                hidden,
             )?;
         } else if norm_feeds_q8_only {
             k::batched_rms_norm_quantize_q8_1(
@@ -370,6 +478,23 @@ impl ChunkPass {
                     kv,
                     hidden,
                 )?;
+                for (slot, y) in [
+                    (Slot::AttnQ, x.ssm_qkv.slice_mut(0..batch * 2 * attention)),
+                    (Slot::AttnK, x.k.slice_mut(0..batch * kv)),
+                    (Slot::AttnV, x.v.slice_mut(0..batch * kv)),
+                ] {
+                    add_input(
+                        lora.as_deref_mut(),
+                        s,
+                        half,
+                        x.normed.slice(0..batch * hidden),
+                        x.scratch16.slice(0..batch * hidden),
+                        l,
+                        slot,
+                        y,
+                        batch,
+                    )?;
+                }
                 k::batched_unpack_qg(
                     s,
                     x.ssm_qkv.slice(0..batch * 2 * attention),
@@ -444,10 +569,14 @@ impl ChunkPass {
                         x.scratch16.slice_mut(0..output_rows * attention),
                         output_rows * attention,
                     )?;
-                    k::batched_quant_gemm_residual_fp16(
+                    half_output(
                         s,
-                        at.output.view(),
+                        lora.as_deref_mut(),
+                        l,
+                        Slot::MixerOut,
+                        &at.output,
                         x.scratch16.slice(0..output_rows * attention),
+                        x.attn_out.slice_mut(0..output_rows * hidden),
                         x.hidden.slice_mut(output_hidden.clone()),
                         output_rows,
                         hidden,
@@ -475,6 +604,25 @@ impl ChunkPass {
                         hidden,
                         attention,
                     )?;
+                    if let Some(lora) = lora.as_deref_mut() {
+                        lora.add(
+                            s,
+                            l,
+                            Slot::MixerOut,
+                            x.ssm_out.slice(0..batch * attention),
+                            x.attn_out.slice_mut(0..batch * hidden),
+                            batch,
+                            LowRankRegime::Matrix,
+                        )?;
+                        steer_rows(
+                            lora.plan,
+                            s,
+                            site(l, Slot::MixerOut),
+                            x.attn_out.slice_mut(0..batch * hidden),
+                            batch,
+                            hidden,
+                        )?;
+                    }
                 }
             }
             Mixer::Recurrent(r) => {
@@ -526,11 +674,32 @@ impl ChunkPass {
                     rank,
                     hidden,
                 )?;
+                for (slot, y) in [
+                    (Slot::SsmQkv, x.ssm_qkv.slice_mut(0..batch * qkv)),
+                    (Slot::SsmGate, x.ssm_gate.slice_mut(0..batch * inner)),
+                    (Slot::SsmAlpha, x.alpha.slice_mut(0..batch * rank)),
+                    (Slot::SsmBeta, x.beta.slice_mut(0..batch * rank)),
+                ] {
+                    add_input(
+                        lora.as_deref_mut(),
+                        s,
+                        half,
+                        x.normed.slice(0..batch * hidden),
+                        x.scratch16.slice(0..batch * hidden),
+                        l,
+                        slot,
+                        y,
+                        batch,
+                    )?;
+                }
                 // The row-split epilogue writes what ssm_out reads: FP16 in
                 // the half prefill, else the Q8_1 activation when ssm_out
-                // reads it and the head shape allows it.
-                let epilogue_q8 =
-                    reads_q8(&r.out) && fused_ssm_epilogue_supported(c.ssm_value_size(), inner);
+                // reads it and the head shape allows it. A side-path update
+                // reads the FP32 rows, so an adapted output keeps the FP32
+                // epilogue and quantizes from it.
+                let epilogue_q8 = reads_q8(&r.out)
+                    && !adapted_output
+                    && fused_ssm_epilogue_supported(c.ssm_value_size(), inner);
                 let io = st.recurrent.io();
                 let deltanet_in = match io.deltanet_in {
                 Some(state) => Some(state.cast::<u8>().ok_or(LaunchError::InvalidArgument {
@@ -568,10 +737,14 @@ impl ChunkPass {
                     half.then(|| x.scratch16.slice_mut(0..batch * inner)),
                 )?;
                 if half {
-                    k::batched_quant_gemm_residual_fp16(
+                    half_output(
                         s,
-                        r.out.view(),
+                        lora.as_deref_mut(),
+                        l,
+                        Slot::MixerOut,
+                        &r.out,
                         x.scratch16.slice(0..batch * inner),
+                        x.attn_out.slice_mut(0..batch * hidden),
                         x.hidden.slice_mut(0..batch * hidden),
                         batch,
                         hidden,
@@ -599,6 +772,25 @@ impl ChunkPass {
                         hidden,
                         inner,
                     )?;
+                    if let Some(lora) = lora.as_deref_mut() {
+                        lora.add(
+                            s,
+                            l,
+                            Slot::MixerOut,
+                            x.ssm_out.slice(0..batch * inner),
+                            x.attn_out.slice_mut(0..batch * hidden),
+                            batch,
+                            LowRankRegime::Matrix,
+                        )?;
+                        steer_rows(
+                            lora.plan,
+                            s,
+                            site(l, Slot::MixerOut),
+                            x.attn_out.slice_mut(0..batch * hidden),
+                            batch,
+                            hidden,
+                        )?;
+                    }
                 }
             }
         }
@@ -616,19 +808,10 @@ impl ChunkPass {
                 hidden,
                 NORM_EPS,
             )?;
-            // SwiGLU in FP16 lands in the up rows, read as halves by ffn_down.
-            let up16 = cast::<f32, F16>(x.ffn_up.as_mut_slice(), "ffn_up")?;
-            let paired = k::dual_quant_gemm_swiglu_fp16(
-                s,
-                layer.ffn_gate.view(),
-                layer.ffn_up.view(),
-                x.scratch16.slice(0..rows * hidden),
-                up16.range(0..rows * ffn),
-                rows,
-                ffn,
-                hidden,
-            )?;
-            if paired == Launch::Unsupported {
+            if adapted_ffn_inputs {
+                // The input updates read the normed halves and land in the
+                // FP32 gate and up rows; SwiGLU then runs in FP32 and
+                // ffn_down reads its FP16 copy.
                 k::batched_quant_gemm_fp16(
                     s,
                     layer.ffn_gate.view(),
@@ -638,30 +821,109 @@ impl ChunkPass {
                     ffn,
                     hidden,
                 )?;
-                let up16 = cast::<f32, F16>(x.ffn_up.as_mut_slice(), "ffn_up")?;
-                k::batched_quant_gemm_swiglu_fp16(
+                k::batched_quant_gemm_fp16(
                     s,
                     layer.ffn_up.view(),
                     x.scratch16.slice(0..rows * hidden),
+                    x.ffn_up.slice_mut(0..rows * ffn),
+                    rows,
+                    ffn,
+                    hidden,
+                )?;
+                for (slot, y) in [
+                    (Slot::FfnGate, x.ffn_gate.slice_mut(0..rows * ffn)),
+                    (Slot::FfnUp, x.ffn_up.slice_mut(0..rows * ffn)),
+                ] {
+                    add_input(
+                        lora.as_deref_mut(),
+                        s,
+                        half,
+                        x.normed.slice(0..rows * hidden),
+                        x.scratch16.slice(0..rows * hidden),
+                        l,
+                        slot,
+                        y,
+                        rows,
+                    )?;
+                }
+                k::batched_swiglu(
+                    s,
                     x.ffn_gate.slice(0..rows * ffn),
+                    x.ffn_up.slice(0..rows * ffn),
+                    x.ffn_act.slice_mut(0..rows * ffn),
+                    rows * ffn,
+                )?;
+                k::float_to_fp16(
+                    s,
+                    x.ffn_act.slice(0..rows * ffn),
+                    x.scratch16.slice_mut(0..rows * ffn),
+                    rows * ffn,
+                )?;
+                half_output(
+                    s,
+                    lora.as_deref_mut(),
+                    l,
+                    Slot::FfnDown,
+                    &layer.ffn_down,
+                    x.scratch16.slice(0..rows * ffn),
+                    x.ffn_out.slice_mut(0..rows * hidden),
+                    x.hidden.slice_mut(output_hidden),
+                    rows,
+                    hidden,
+                    ffn,
+                )?;
+            } else {
+                // SwiGLU in FP16 lands in the up rows, read as halves by ffn_down.
+                let up16 = cast::<f32, F16>(x.ffn_up.as_mut_slice(), "ffn_up")?;
+                let paired = k::dual_quant_gemm_swiglu_fp16(
+                    s,
+                    layer.ffn_gate.view(),
+                    layer.ffn_up.view(),
+                    x.scratch16.slice(0..rows * hidden),
                     up16.range(0..rows * ffn),
                     rows,
                     ffn,
                     hidden,
                 )?;
+                if paired == Launch::Unsupported {
+                    k::batched_quant_gemm_fp16(
+                        s,
+                        layer.ffn_gate.view(),
+                        x.scratch16.slice(0..rows * hidden),
+                        x.ffn_gate.slice_mut(0..rows * ffn),
+                        rows,
+                        ffn,
+                        hidden,
+                    )?;
+                    let up16 = cast::<f32, F16>(x.ffn_up.as_mut_slice(), "ffn_up")?;
+                    k::batched_quant_gemm_swiglu_fp16(
+                        s,
+                        layer.ffn_up.view(),
+                        x.scratch16.slice(0..rows * hidden),
+                        x.ffn_gate.slice(0..rows * ffn),
+                        up16.range(0..rows * ffn),
+                        rows,
+                        ffn,
+                        hidden,
+                    )?;
+                }
+                let up16 = cast::<f32, F16>(x.ffn_up.as_mut_slice(), "ffn_up")?;
+                half_output(
+                    s,
+                    lora.as_deref_mut(),
+                    l,
+                    Slot::FfnDown,
+                    &layer.ffn_down,
+                    up16.as_const().range(0..rows * ffn),
+                    x.ffn_out.slice_mut(0..rows * hidden),
+                    x.hidden.slice_mut(output_hidden),
+                    rows,
+                    hidden,
+                    ffn,
+                )?;
             }
-            let up16 = cast::<f32, F16>(x.ffn_up.as_mut_slice(), "ffn_up")?;
-            k::batched_quant_gemm_residual_fp16(
-                s,
-                layer.ffn_down.view(),
-                up16.as_const().range(0..rows * ffn),
-                x.hidden.slice_mut(output_hidden),
-                rows,
-                hidden,
-                ffn,
-            )?;
         } else {
-            if ffn_feeds_q8_only {
+            if ffn_feeds_q8_only && !adapted_ffn_inputs {
                 // The residual add folds into the norm.
                 k::batched_residual_rms_norm_quantize_q8_1(
                     s,
@@ -681,7 +943,28 @@ impl ChunkPass {
                     batch,
                     hidden,
                 )?;
-                unfused_norm(s, x, layer.ffn_norm.view(), batch, hidden, ffn_reads_q8)?;
+                if ffn_feeds_q8_only {
+                    // The input updates read the FP32 rows; quantizing them
+                    // gives the fused norm's codes.
+                    k::batched_rms_norm(
+                        s,
+                        x.hidden.slice(0..batch * hidden),
+                        layer.ffn_norm.view(),
+                        x.normed.slice_mut(0..batch * hidden),
+                        batch,
+                        hidden,
+                        NORM_EPS,
+                    )?;
+                    k::quantize_q8_1_from_f32(
+                        s,
+                        x.normed.slice(0..batch * hidden),
+                        x.q8.slice_mut(0..q8_bytes(hidden)),
+                        batch,
+                        hidden,
+                    )?;
+                } else {
+                    unfused_norm(s, x, layer.ffn_norm.view(), batch, hidden, ffn_reads_q8)?;
+                }
             }
             // The dual and fused-epilogue routes of C++ give the same values
             // as these two projections and the SwiGLU quantizer.
@@ -709,7 +992,36 @@ impl ChunkPass {
                 ffn,
                 hidden,
             )?;
-            if reads_q8(&layer.ffn_down) {
+            if adapted_ffn_inputs {
+                for (slot, y) in [
+                    (Slot::FfnGate, x.ffn_gate.slice_mut(0..batch * ffn)),
+                    (Slot::FfnUp, x.ffn_up.slice_mut(0..batch * ffn)),
+                ] {
+                    add_input(
+                        lora.as_deref_mut(),
+                        s,
+                        half,
+                        x.normed.slice(0..batch * hidden),
+                        x.scratch16.slice(0..batch * hidden),
+                        l,
+                        slot,
+                        y,
+                        batch,
+                    )?;
+                }
+            }
+            if reads_q8(&layer.ffn_down) && ffn_down_side_path {
+                // The side path reads the FP32 rows the quantizer stores.
+                k::swiglu_quantize_q8_1_with_primal(
+                    s,
+                    x.ffn_gate.slice(0..batch * ffn),
+                    x.ffn_up.slice(0..batch * ffn),
+                    x.q8.slice_mut(0..q8_bytes(ffn)),
+                    x.ffn_act.slice_mut(0..batch * ffn),
+                    batch,
+                    ffn,
+                )?;
+            } else if reads_q8(&layer.ffn_down) {
                 k::batched_swiglu_quantize_q8_1(
                     s,
                     x.ffn_gate.slice(0..batch * ffn),
@@ -739,13 +1051,34 @@ impl ChunkPass {
                 hidden,
                 ffn,
             )?;
-            k::batched_residual_add(
+            if let Some(lora) = lora.as_mut() {
+                lora.add(
+                    s,
+                    l,
+                    Slot::FfnDown,
+                    x.ffn_act.slice(0..batch * ffn),
+                    x.ffn_out.slice_mut(0..batch * hidden),
+                    batch,
+                    LowRankRegime::Matrix,
+                )?;
+            }
+            if !steer_residual(
+                plan,
                 s,
-                x.ffn_out.slice(0..batch * hidden),
+                site(l, Slot::FfnDown),
                 x.hidden.slice_mut(0..batch * hidden),
+                x.ffn_out.slice_mut(0..batch * hidden),
                 batch,
                 hidden,
-            )?;
+            )? {
+                k::batched_residual_add(
+                    s,
+                    x.ffn_out.slice(0..batch * hidden),
+                    x.hidden.slice_mut(0..batch * hidden),
+                    batch,
+                    hidden,
+                )?;
+            }
         }
         if let Some((taps, download, offset)) = capture.as_mut()
             && let Some(tap) = taps.iter().position(|&t| t == l)
@@ -765,12 +1098,14 @@ impl ChunkPass {
 
     /// After the last layer: the final hidden rows of a capture without
     /// taps, and the logits.
+    /// An `adapted` chunk marks nonfinite logits (`CheckLoraLogits`).
     pub(crate) fn finish(
         self,
         f: Forward<'_>,
         x: &mut Scratch,
         st: &mut SessionBuffers,
         mut capture: Option<Capture<'_, '_>>,
+        adapted: bool,
     ) -> Result<(), PrefillError> {
         let (batch, compute_logits) = (self.batch, self.compute_logits);
         let (s, w) = (f.stream, f.weights);
@@ -810,6 +1145,9 @@ impl ChunkPass {
                 hidden,
             )?;
             k::argmax(s, st.logits.as_slice(), x.sampled.as_mut_slice(), vocab)?;
+            if adapted {
+                check_lora_logits(s, st.logits.as_slice(), x.sampled.slice_mut(0..1), 1, vocab)?;
+            }
         }
         Ok(())
     }

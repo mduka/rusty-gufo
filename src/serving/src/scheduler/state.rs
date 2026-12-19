@@ -33,6 +33,7 @@ impl<R: TextModelRunner> Worker<R> {
             tokens,
             &work.prompt,
             work.prompt_context.as_deref(),
+            &work.lora,
             work.cache_prompt,
             work.cache_prefix_tokens,
             work.cache_capture,
@@ -139,8 +140,11 @@ impl<R: TextModelRunner> Worker<R> {
             if need >= end || need >= position + STATE_LEAD_TOKENS {
                 return true;
             }
-            self.pool
-                .extend_state(request, end.min(position + TextRunnerPool::<R>::STATE_DECODE_TOKENS))
+            self.pool.extend_state(
+                request,
+                &work.lora,
+                end.min(position + TextRunnerPool::<R>::STATE_DECODE_TOKENS),
+            )
         };
         let mut index = 0;
         while index < paused.len() {
@@ -155,6 +159,7 @@ impl<R: TextModelRunner> Worker<R> {
             if let Some(mut work) = paused.remove(index) {
                 self.log_state_wait(&work, "state_resumed");
                 work.memory_wait_start = None;
+                self.enter_runnable(&mut work);
                 work.decode_due = true;
                 decoding.push_back(work);
             }
@@ -169,6 +174,13 @@ impl<R: TextModelRunner> Worker<R> {
                 work.memory_wait_start = Some(Instant::now());
                 self.shared.state_pauses.fetch_add(1, Ordering::Relaxed);
                 self.log_state_wait(&work, "state_paused");
+                // A paused row of the grouped round's unserved prefix leaves
+                // it.
+                let ordinary = self.ordinary_remaining.get();
+                if index < ordinary {
+                    self.ordinary_remaining.set(ordinary - 1);
+                }
+                self.leave_runnable(&mut work);
                 paused.push_back(work);
             }
         }

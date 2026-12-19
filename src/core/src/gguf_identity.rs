@@ -138,6 +138,18 @@ pub fn identity_hex(shards: &[PathBuf]) -> Result<String, String> {
     identity_with_cache(shards, cache_directory().as_deref())
 }
 
+/// The identity of a GGUF file read into memory (`GgufIdentityHex` of a
+/// reader from `GgufReader::OpenMemory`, whose one region has no file to
+/// stamp or cache): the same value [`identity_hex`] gives the file holding
+/// these bytes.
+pub fn identity_hex_of_bytes(bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(SCHEME.as_bytes());
+    hash.update(format!(":{}:", bytes.len()).as_bytes());
+    hash.update(sha256_hex(bytes).as_bytes());
+    hex(&hash.finalize())
+}
+
 fn identity_with_cache(shards: &[PathBuf], cache: Option<&Path>) -> Result<String, String> {
     let mut hash = Sha256::new();
     hash.update(SCHEME.as_bytes());
@@ -180,6 +192,23 @@ mod tests {
             fs::write(entry.unwrap().path(), format!("{}\n", "0".repeat(64))).unwrap();
         }
         assert_ne!(identity_with_cache(&shards, Some(&cache)).unwrap(), expected);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bytes_in_memory_have_their_files_identity() {
+        let dir = std::env::temp_dir().join(format!("gufo-identity-bytes-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cache = dir.join("cache");
+        DirBuilder::new().mode(0o700).create(&cache).unwrap();
+        for (name, bytes) in [("empty.gguf", Vec::new()), ("large.gguf", vec![3u8; 9 << 20])] {
+            let path = dir.join(name);
+            fs::write(&path, &bytes).unwrap();
+            let shards = [path];
+            let expected = identity_hex_of_bytes(&bytes);
+            assert_eq!(identity_with_cache(&shards, None).unwrap(), expected);
+            assert_eq!(identity_with_cache(&shards, Some(&cache)).unwrap(), expected);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -12,6 +12,7 @@ use gufo_cache::testing::{DRAFT, TARGET};
 use gufo_core::text::Token;
 use gufo_serve::component_text_cache::{ComponentLease, ComponentTextCache};
 use gufo_serve::continuation_types::SnapshotPurpose;
+use gufo_serve::text_lora::RequestLora;
 
 use component_fixture::FakeRunner;
 
@@ -1950,7 +1951,7 @@ fn uncaptured_request_reuses_without_capturing() {
         generate(&mut cold);
         let cold_commit = cold.commit().expect("commit");
         assert!(cold_commit.snapshot_bytes == 0 && cold_commit.disk_queued_bytes == 0);
-        assert_eq!(pool.cached_prefix_tokens(&prefix, None), 0);
+        assert_eq!(pool.cached_prefix_tokens(&prefix, None, &RequestLora::default()), 0);
         // Nothing was retained in RAM or as an idle live frontier.
         let mut again = acquire(&pool, &prefix, false);
         assert!(!again.cache_hit() && again.cached_prompt_tokens() == 0);
@@ -1966,7 +1967,7 @@ fn uncaptured_request_reuses_without_capturing() {
         prefill(&mut seed);
         generate(&mut seed);
         assert!(seed.commit().expect("commit").disk_queued_bytes > 0);
-        assert_eq!(pool.cached_prefix_tokens(&prefix, None), prefix.len());
+        assert_eq!(pool.cached_prefix_tokens(&prefix, None, &RequestLora::default()), prefix.len());
 
         // Read-only turns reuse the prefix without capturing their own
         // tails.
@@ -1978,7 +1979,7 @@ fn uncaptured_request_reuses_without_capturing() {
         generate(&mut ro_a);
         let ro_commit = ro_a.commit().expect("commit");
         assert!(ro_commit.snapshot_bytes == 0 && ro_commit.disk_queued_bytes == 0);
-        assert_eq!(pool.cached_prefix_tokens(&turn_a, None), prefix.len());
+        assert_eq!(pool.cached_prefix_tokens(&turn_a, None, &RequestLora::default()), prefix.len());
 
         // A later read-only turn still hits the untouched shared prefix.
         let mut ro_b = acquire(&pool, &turn_b, false);
@@ -1994,7 +1995,7 @@ fn uncaptured_request_reuses_without_capturing() {
                 && cancel_commit.disk_queued_bytes == 0
                 && cancel_commit.component_cache.is_some()
         );
-        assert_eq!(pool.cached_prefix_tokens(&unseen, None), 0);
+        assert_eq!(pool.cached_prefix_tokens(&unseen, None, &RequestLora::default()), 0);
         pool.flush_disk();
     }
     let persisted = managed_bytes(temp.path());
@@ -2018,7 +2019,7 @@ fn uncaptured_request_reuses_without_capturing() {
                 && component.restored_bytes > 0
                 && component.captures == 0
         );
-        assert_eq!(pool.cached_prefix_tokens(&turn_a, None), prefix.len());
+        assert_eq!(pool.cached_prefix_tokens(&turn_a, None, &RequestLora::default()), prefix.len());
         // Neither the restored prefix nor the new suffix went into RAM.
         let mut again = acquire(&pool, &turn_a, false);
         assert!(again.cache_disk_hit());
@@ -2054,7 +2055,10 @@ fn uncaptured_request_skips_prompt_checkpoints() {
             generate(&mut request);
             let commit = request.commit().expect("commit");
             assert!(capture || (commit.snapshot_bytes == 0 && commit.disk_queued_bytes == 0));
-            assert_eq!(pool.cached_prefix_tokens(&branch, None), if capture { 35 } else { 0 });
+            assert_eq!(
+                pool.cached_prefix_tokens(&branch, None, &RequestLora::default()),
+                if capture { 35 } else { 0 }
+            );
             pool.flush_disk();
         }
         assert_eq!(capture, managed_bytes(temp.path()) > 0);
@@ -2073,7 +2077,20 @@ fn uncaptured_request_keeps_another_conversations_live_frontier() {
                 tokens: &[Token],
                 capture: bool| {
         let mut lease = cache
-            .acquire_claiming(tokens, None, None, true, 0, true, true, None, None, 0, capture)
+            .acquire_claiming(
+                tokens,
+                None,
+                None,
+                true,
+                0,
+                true,
+                true,
+                None,
+                None,
+                0,
+                capture,
+                &RequestLora::default(),
+            )
             .expect("acquire")
             .expect("not cancelled");
         let live = lease.cache_hit() && lease.restored_snapshot_bytes() == 0;
@@ -2465,20 +2482,32 @@ fn warm_disk_reads_only_disk_checkpoints() {
     {
         let pool = TextRunnerPool::new(Arc::new(FakeRunner::default()), 1, Some(disk.clone()))
             .expect("pool");
-        assert!(pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX).is_none());
+        assert!(
+            pool.warm_disk(&prompt, None, &RequestLora::default(), 0, std::time::Duration::MAX)
+                .is_none()
+        );
         let mut first = request(&pool, &prompt, options(true, 0));
         prefill(&mut first);
         token = generate(&mut first);
         first.commit().expect("commit");
         // Live or in RAM: a restore reads nothing from disk.
-        assert!(pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX).is_none());
+        assert!(
+            pool.warm_disk(&prompt, None, &RequestLora::default(), 0, std::time::Duration::MAX)
+                .is_none()
+        );
     }
     let pool = TextRunnerPool::new(Arc::new(FakeRunner::default()), 1, Some(disk)).expect("pool");
-    assert!(pool.warm_disk(&other, None, 0, std::time::Duration::MAX).is_none());
+    assert!(
+        pool.warm_disk(&other, None, &RequestLora::default(), 0, std::time::Duration::MAX)
+            .is_none()
+    );
     // None too when the host lacks the free pages it keeps.
-    if let Some(warm) = pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX) {
+    if let Some(warm) =
+        pool.warm_disk(&prompt, None, &RequestLora::default(), 0, std::time::Duration::MAX)
+    {
         // One read per checkpoint.
-        let again = pool.warm_disk(&prompt, None, 0, std::time::Duration::MAX);
+        let again =
+            pool.warm_disk(&prompt, None, &RequestLora::default(), 0, std::time::Duration::MAX);
         assert!(
             again.is_none_or(|again| {
                 Arc::ptr_eq(&again, &warm) || again.load(Ordering::Acquire)
@@ -3160,32 +3189,53 @@ fn unbacked_deep_rows_survive_disk_restart() {
         assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         assert!(lease.metrics().disk_queued_bytes > 40000);
         assert!(wait_signal(&gate.reading, std::time::Duration::from_secs(5)));
-        let pending = cache.pending_publication(&prompt, None, 0).expect("pending");
+        let pending =
+            cache.pending_publication(&prompt, None, &RequestLora::default(), 0).expect("pending");
         assert!(pending.checkpoint_id != 0 && pending.pending_tokens == prompt.len());
         assert!(pending.available_tokens == 0 && pending.gain() == prompt.len());
-        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id + 1).is_none());
-        assert!(cache.pending_publication(&prompt[..4096], None, 0).is_none());
+        assert!(
+            cache
+                .pending_publication(
+                    &prompt,
+                    None,
+                    &RequestLora::default(),
+                    pending.checkpoint_id + 1
+                )
+                .is_none()
+        );
+        assert!(
+            cache.pending_publication(&prompt[..4096], None, &RequestLora::default(), 0).is_none()
+        );
         let mut different = prompt.clone();
         different[0] += 1;
-        assert!(cache.pending_publication(&different, None, 0).is_none());
+        assert!(cache.pending_publication(&different, None, &RequestLora::default(), 0).is_none());
         let image = FakeContext { identity: vec![99], ..FakeContext::default() };
-        assert!(cache.pending_publication(&prompt, Some(&image), 0).is_none());
+        assert!(
+            cache.pending_publication(&prompt, Some(&image), &RequestLora::default(), 0).is_none()
+        );
         lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
         // A newly usable live frontier makes the pending write unhelpful.
         // The tracked job stays identifiable; a fresh admission does not
         // wait for it.
-        let tracked =
-            cache.pending_publication(&prompt, None, pending.checkpoint_id).expect("tracked");
+        let tracked = cache
+            .pending_publication(&prompt, None, &RequestLora::default(), pending.checkpoint_id)
+            .expect("tracked");
         assert_eq!(tracked.gain(), 0);
-        assert!(cache.pending_publication(&prompt, None, 0).is_none());
+        assert!(cache.pending_publication(&prompt, None, &RequestLora::default(), 0).is_none());
         signal(&gate.release);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while cache.pending_publication(&prompt, None, pending.checkpoint_id).is_some()
+        while cache
+            .pending_publication(&prompt, None, &RequestLora::default(), pending.checkpoint_id)
+            .is_some()
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(cache.pending_publication(&prompt, None, pending.checkpoint_id).is_none());
+        assert!(
+            cache
+                .pending_publication(&prompt, None, &RequestLora::default(), pending.checkpoint_id)
+                .is_none()
+        );
     }
     {
         let seed_size = prompt.len();
@@ -3815,7 +3865,10 @@ fn over_budget_capture_reclaims_for_its_metadata() {
             assert_eq!(ids.len(), 1);
             let ledger = runner.ledger();
             await_settled(|| {
-                (persist && cache.pending_publication(tokens, None, ids[0]).is_some())
+                (persist
+                    && cache
+                        .pending_publication(tokens, None, &RequestLora::default(), ids[0])
+                        .is_some())
                     || ledger.snapshot().persistence_pinned_bytes != 0
             });
         }
@@ -3831,8 +3884,14 @@ fn over_budget_capture_reclaims_for_its_metadata() {
         assert!(snapshot.payload_bytes() > RAM);
         assert_eq!(lease.publish_snapshot(prompt.clone(), Arc::new(snapshot), false), 0);
         lease.commit(Vec::new(), None, prompt.clone()).expect("commit");
-        assert_eq!(cache.cached_prefix_tokens(&other, None, false), other.len());
-        assert_eq!(cache.cached_prefix_tokens(&prompt[..300], None, false), 256);
+        assert_eq!(
+            cache.cached_prefix_tokens(&other, None, &RequestLora::default(), false),
+            other.len()
+        );
+        assert_eq!(
+            cache.cached_prefix_tokens(&prompt[..300], None, &RequestLora::default(), false),
+            256
+        );
     });
     assert!(log_lines(&log, "event=capture_refused").is_empty(), "{log}");
     let removed = log_lines(
@@ -4037,13 +4096,27 @@ fn retokenized_answer_continues_the_live_frontier() {
         acquire(&cache, &[90, 91], true).invalidate();
         let mut prompt = vec![1, 2, 22, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, false));
+        assert!(cache.align_to_live_frontier(
+            &mut prompt,
+            &mut None,
+            &mut stable,
+            4096,
+            false,
+            &[]
+        ));
         assert_eq!(prompt, [1, 2, 20, 21, 50, 6]);
         let mut resumed = acquire(&cache, &prompt, true);
         assert_eq!(resumed.cached_tokens(), frontier.len());
         resumed.invalidate();
         let mut edited = vec![1, 2, 22, 34, 50, 6];
-        assert!(!cache.align_to_live_frontier(&mut edited, &mut None, &mut stable, 4096, false));
+        assert!(!cache.align_to_live_frontier(
+            &mut edited,
+            &mut None,
+            &mut stable,
+            4096,
+            false,
+            &[]
+        ));
     }
     {
         // After a restart the frontier is durable only, and its tokens live
@@ -4064,7 +4137,14 @@ fn retokenized_answer_continues_the_live_frontier() {
                 .expect("cache");
         let mut prompt = vec![1, 2, 22, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, false));
+        assert!(cache.align_to_live_frontier(
+            &mut prompt,
+            &mut None,
+            &mut stable,
+            4096,
+            false,
+            &[]
+        ));
         assert_eq!(prompt, [1, 2, 20, 21, 50, 6]);
         let mut resumed = acquire(&cache, &prompt, true);
         assert!(resumed.restored_from_disk());
@@ -4082,7 +4162,14 @@ fn retokenized_answer_continues_the_live_frontier() {
         commit(&cache, &[1, 2, 22, 50, 6, 7], 5);
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut stable = 0;
-        assert!(!cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, false));
+        assert!(!cache.align_to_live_frontier(
+            &mut retry,
+            &mut None,
+            &mut stable,
+            4096,
+            false,
+            &[]
+        ));
         assert!(retry == [1, 2, 22, 50, 6] && stable == 0);
     }
     {
@@ -4100,7 +4187,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         // The stable boundary before the user turn moves with the rewrite.
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut stable = 4;
-        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true, &[]));
         assert!(retry == aligned && stable == 5);
         let mut again = acquire_stable(&cache, &retry, stable);
         assert!(again.cache_hit());
@@ -4108,12 +4195,19 @@ fn retokenized_answer_continues_the_live_frontier() {
         // "sk\u{fd}" ends at the same text as the frontier's "sk" "\u{fd}".
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut stable = 3;
-        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true, &[]));
         assert!(retry == aligned && stable == 4);
         // Without that checkpoint a prompt ending inside the frontier stays.
         let mut shorter = vec![1, 2, 22, 50];
         let mut stable = 0;
-        assert!(!cache.align_to_live_frontier(&mut shorter, &mut None, &mut stable, 4096, true));
+        assert!(!cache.align_to_live_frontier(
+            &mut shorter,
+            &mut None,
+            &mut stable,
+            4096,
+            true,
+            &[]
+        ));
         assert_eq!(shorter, [1, 2, 22, 50]);
     }
     {
@@ -4123,7 +4217,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         commit(&cache, &[1, 40, 42, 50], 1);
         let mut prompt = vec![1, 40, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true, &[]));
         let aligned = [1, 40, 42, 50, 6];
         assert_eq!(prompt, aligned);
         let mut lease = acquire(&cache, &prompt, true);
@@ -4135,7 +4229,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         // The stable boundary after the trimmed edge maps across it.
         let mut retry = vec![1, 40, 50, 6];
         let mut stable = 3;
-        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut retry, &mut None, &mut stable, 4096, true, &[]));
         assert!(retry == aligned && stable == 4);
         let mut again = acquire(&cache, &retry, true);
         assert!(again.cache_hit() && again.cached_tokens() == aligned.len());
@@ -4148,7 +4242,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         let mut prompt = prompt.to_vec();
         let original = prompt.clone();
         let mut stable = 0;
-        if !cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, trimmed) {
+        if !cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, trimmed, &[]) {
             assert!(prompt == original && stable == 0);
             return None;
         }
@@ -4197,7 +4291,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         commit(&cache, &[1, 40, 42, 50], 1);
         let mut prompt = vec![1, 40, 50, 6];
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true, &[]));
         assert_eq!(prompt, vec![1, 40, 42, 50, 6]);
         let mut lease = acquire(&cache, &prompt, true);
         assert!(lease.cache_hit() && lease.cached_tokens() == 4);
@@ -4205,7 +4299,7 @@ fn retokenized_answer_continues_the_live_frontier() {
         append(&runner, &mut lease, &[6, 7]);
         lease.commit(Vec::new(), None, vec![1, 40, 42, 50, 6, 7]).expect("commit");
         let mut next = vec![1, 40, 50, 6, 7, 8];
-        assert!(cache.align_to_live_frontier(&mut next, &mut None, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(&mut next, &mut None, &mut stable, 4096, true, &[]));
         assert_eq!(next, vec![1, 40, 42, 50, 6, 7, 8]);
     }
     let cache = off(&runner);
@@ -4214,8 +4308,14 @@ fn retokenized_answer_continues_the_live_frontier() {
     let unchanged = |prompt: &[Token], stable: usize, limit: usize| {
         let mut changed = prompt.to_vec();
         let mut new_stable = stable;
-        let aligned =
-            cache.align_to_live_frontier(&mut changed, &mut None, &mut new_stable, limit, true);
+        let aligned = cache.align_to_live_frontier(
+            &mut changed,
+            &mut None,
+            &mut new_stable,
+            limit,
+            true,
+            &[],
+        );
         !aligned && changed == prompt && new_stable == stable
     };
     // Already the frontier's own tokens.
@@ -4232,7 +4332,7 @@ fn retokenized_answer_continues_the_live_frontier() {
     assert!(unchanged(&[1, 2, 3, 22, 4, 30, 31, 5, 6, 7], 0, 11));
     let mut prompt = vec![1, 2, 3, 22, 4, 30, 31, 5, 6, 7];
     let mut stable = 8;
-    assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true));
+    assert!(cache.align_to_live_frontier(&mut prompt, &mut None, &mut stable, 4096, true, &[]));
     assert_eq!(prompt, vec![1, 2, 3, 20, 21, 4, 32, 33, 5, 6, 7]);
     assert_eq!(stable, 9);
     let mut lease = cache
@@ -4243,7 +4343,7 @@ fn retokenized_answer_continues_the_live_frontier() {
     // A busy frontier is not offered.
     let mut busy = vec![1, 2, 3, 22, 4, 30, 31, 5, 6, 7];
     let mut busy_stable = 0;
-    assert!(!cache.align_to_live_frontier(&mut busy, &mut None, &mut busy_stable, 4096, true));
+    assert!(!cache.align_to_live_frontier(&mut busy, &mut None, &mut busy_stable, 4096, true, &[]));
     lease.invalidate();
 }
 
@@ -4311,7 +4411,7 @@ fn retokenized_answer_moves_later_images() {
         let mut context = context;
         let (original, original_context) = (prompt.clone(), context.clone());
         let mut stable = 0;
-        if !cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true) {
+        if !cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true, &[]) {
             assert!(
                 prompt == original
                     && match (&context, &original_context) {
@@ -4425,7 +4525,7 @@ fn retokenized_answer_moves_later_images() {
         let mut context = images(&[(5, 2, pixels), (10, 2, 8)], true);
         let mut stable = 0;
         let aligned =
-            cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true);
+            cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true, &[]);
         // Not when the frontier ran other pixels.
         assert_eq!(aligned, pixels == 9);
         if !aligned {
@@ -4465,7 +4565,7 @@ fn retokenized_answer_moves_later_images() {
         let mut context = images(&[(5, 2, pixels)], true);
         let mut stable = 0;
         let aligned =
-            cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true);
+            cache.align_to_live_frontier(&mut prompt, &mut context, &mut stable, 4096, true, &[]);
         // Not when the checkpoint ran other pixels.
         assert_eq!(aligned, pixels == 9);
         if !aligned {
@@ -4512,11 +4612,21 @@ fn retokenized_answer_moves_later_images() {
         append(&runner, &mut lease, &[8]);
         extended.push(8);
         lease.commit(Vec::new(), None, extended).expect("commit");
-        assert_eq!(cache.cached_prefix_tokens(&split, None, false), split.len());
+        assert_eq!(
+            cache.cached_prefix_tokens(&split, None, &RequestLora::default(), false),
+            split.len()
+        );
         let mut retry = vec![1, 2, 22, 50, 6];
         let mut context = None;
         let mut stable = 0;
-        assert!(cache.align_to_live_frontier(&mut retry, &mut context, &mut stable, 4096, true));
+        assert!(cache.align_to_live_frontier(
+            &mut retry,
+            &mut context,
+            &mut stable,
+            4096,
+            true,
+            &[]
+        ));
         assert_eq!(retry, split);
         let mut resumed = acquire(&cache, &retry, context);
         assert_eq!(resumed.cached_tokens(), split.len(), "image {image}");
@@ -5926,4 +6036,609 @@ fn shared_rows_need_no_backing_and_restore_in_place() {
     prefill(&mut again);
     assert_eq!(generate(&mut again), token);
     again.invalidate();
+}
+
+// Text adapter selections' prompt-cache partitions (Gufo #1536, the LoRA
+// cases of `component_text_cache_test.cpp`).
+
+use gufo_cache::Adapter as _;
+use gufo_serve::selection_partitions::SelectionPartitions;
+use gufo_serve::text_lora::ResolvedLora;
+use sha2::{Digest as _, Sha256};
+
+/// A text adapter selection named by `identity`, without terms
+/// (`TestSelection`).
+fn selection(identity: u8) -> RequestLora {
+    let snapshot = ResolvedLora {
+        scales: Vec::new(),
+        terms: Some(Arc::new(Vec::new())),
+        identity: vec![identity],
+    };
+    RequestLora::new(Some(Arc::new(snapshot)), None::<&FakeContext>)
+}
+
+/// Stock inputs that carry `lora`'s input bytes: another conversation.
+fn carried(lora: &RequestLora) -> Arc<FakeContext> {
+    Arc::new(FakeContext { identity: lora.selection().to_vec(), ..FakeContext::default() })
+}
+
+/// A capturing lease for `prompt` in `lora`'s selection.
+fn acquire_lora(
+    cache: &ComponentTextCache<FakeRunner>,
+    prompt: &[Token],
+    context: Option<Arc<FakeContext>>,
+    lora: &RequestLora,
+) -> ComponentLease<FakeRunner> {
+    acquire_lora_capturing(cache, prompt, context, lora, true)
+}
+
+fn acquire_lora_capturing(
+    cache: &ComponentTextCache<FakeRunner>,
+    prompt: &[Token],
+    context: Option<Arc<FakeContext>>,
+    lora: &RequestLora,
+    capture: bool,
+) -> ComponentLease<FakeRunner> {
+    cache
+        .acquire_claiming(prompt, None, context, true, 0, true, true, None, None, 0, capture, lora)
+        .expect("acquire")
+        .expect("not cancelled")
+}
+
+/// Stock keeps the model's identity and digest; a selection's digest is
+/// the first half of the model's and half a hash of it with the selection,
+/// and its disk records carry it.
+#[test]
+fn selection_digests_keep_stock_unchanged() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let runner = Arc::new(FakeRunner::default());
+    let own = selection(1);
+    {
+        let cache = disk_cache(&runner, &disk);
+        for (tokens, lora) in [(iota(8, 10), RequestLora::default()), (iota(8, 40), own.clone())] {
+            let mut lease = acquire_lora(&cache, &tokens, None, &lora);
+            append(&runner, &mut lease, &tokens);
+            publish(&mut lease, &tokens);
+            lease.commit(Vec::new(), None, tokens.clone()).expect("commit");
+        }
+        cache.flush_disk();
+    }
+    let identity =
+        gufo_cache::device_arch::with_device_arch(runner.adapter().compatibility_identity(), "");
+    let stock: [u8; 32] = Sha256::digest(&identity).into();
+    let adapted = SelectionPartitions::digest_for(&stock, own.selection());
+    assert_eq!(SelectionPartitions::digest_for(&stock, &[]), stock);
+    assert!(adapted[..16] == stock[..16] && adapted != stock);
+    assert!(SelectionPartitions::adapted(&stock, &adapted));
+    assert!(!SelectionPartitions::adapted(&stock, &stock));
+    assert_eq!(SelectionPartitions::digest_of(&identity, &stock, &identity), Some(stock));
+    let tree = [&identity[..], &adapted[..]].concat();
+    assert_eq!(SelectionPartitions::digest_of(&identity, &stock, &tree), Some(adapted));
+    assert_eq!(SelectionPartitions::digest_of(&identity, &stock, &tree[1..]), None);
+    let manifests = disk_entries(temp.path(), 1 << 20);
+    for (first, digest) in [(10, stock), (40, adapted)] {
+        assert!(
+            manifests.iter().any(|m| m.tokens.first() == Some(&first) && m.compatibility == digest),
+            "no record of {first} under its digest"
+        );
+    }
+    assert!(manifests.iter().all(|m| m.compatibility == stock || m.compatibility == adapted));
+}
+
+/// Each selection looks up, restores and continues only its own frontiers
+/// and checkpoints, on the same tokens as stock's; stock inputs that carry
+/// a selection's input bytes are another conversation.
+#[test]
+fn selections_keep_their_own_frontiers() {
+    let runner = Arc::new(FakeRunner::default());
+    let cache = cache(&runner, 2);
+    let stock = RequestLora::default();
+    let (own, other) = (selection(1), selection(2));
+    let prompt = iota(8, 10);
+    let mut lease = acquire(&cache, &prompt, true);
+    let stock_slot = slot_id(&lease);
+    append(&runner, &mut lease, &prompt);
+    lease.commit(Vec::new(), None, prompt.clone()).expect("commit");
+    assert_eq!(cache.cached_prefix_tokens(&prompt, None, &stock, false), prompt.len());
+    // Unregistered selections hold nothing.
+    for lora in [&own, &other] {
+        assert_eq!(cache.cached_prefix_tokens(&prompt, None, lora, false), 0);
+        assert_eq!(cache.cached_prefix_tokens(&prompt, None, lora, true), 0);
+    }
+    let mut lease = acquire_lora(&cache, &prompt, None, &own);
+    assert!(!lease.cache_hit());
+    let own_slot = slot_id(&lease);
+    assert_ne!(own_slot, stock_slot);
+    append(&runner, &mut lease, &prompt);
+    lease.commit(Vec::new(), None, prompt.clone()).expect("commit");
+    assert_eq!(cache.cached_prefix_tokens(&prompt, None, &own, false), prompt.len());
+    assert_eq!(cache.cached_prefix_tokens(&prompt, None, &other, false), 0);
+    let carried = carried(&own);
+    assert_eq!(cache.cached_prefix_tokens(&prompt, Some(&carried), &stock, false), 0);
+    // Each continues its own live frontier.
+    let mut longer = prompt.clone();
+    longer.push(99);
+    for (lora, slot) in [(&stock, stock_slot), (&own, own_slot)] {
+        let mut lease = acquire_lora(&cache, &longer, None, lora);
+        assert!(lease.cache_hit() && lease.cached_tokens() == prompt.len());
+        assert_eq!(slot_id(&lease), slot);
+        append(&runner, &mut lease, &longer[prompt.len()..]);
+        lease.commit(Vec::new(), None, longer.clone()).expect("commit");
+    }
+    // Another selection and the carried inputs miss both.
+    for (lora, context) in [(&other, None), (&stock, Some(carried))] {
+        let mut lease = acquire_lora(&cache, &longer, context, lora);
+        assert!(!lease.cache_hit());
+        lease.invalidate();
+    }
+}
+
+/// Selections register on demand and leave once nothing holds or retains
+/// them: requests with ever new selections do not grow the cache's
+/// metadata.
+#[test]
+fn selections_leave_once_nothing_holds_them() {
+    let runner = Arc::new(FakeRunner::default());
+    let cache = cache(&runner, 1);
+    let used: Vec<usize> = (1..=4)
+        .map(|identity| {
+            acquire_lora(&cache, &[90, 91], None, &selection(identity)).invalidate();
+            cache.ledger().snapshot().total_bytes
+        })
+        .collect();
+    assert!(used[0] < used[1] && used[1] == used[2] && used[2] == used[3], "{used:?}");
+}
+
+/// A read-only turn restores only its own selection's prefix, from RAM or
+/// disk, also after a restart; stock, also with inputs that carry the
+/// selection's input bytes, and another selection miss
+/// (`ReadOnlySelectionRestoresItsOwnPrefix`).
+#[test]
+fn read_only_selection_restores_its_own_prefix() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let own = selection(1);
+    let carried = carried(&own);
+    let prefix = iota(9, 10);
+    let lora_options = |lora: &RequestLora, capture: bool, context: Option<Arc<FakeContext>>| {
+        AcquireOptions { lora: lora.clone(), capture, context, ..AcquireOptions::default() }
+    };
+    let pool = disk_pool(&Arc::new(FakeRunner::default()), 2, &disk);
+    let mut seed = request(&pool, &prefix, lora_options(&own, true, None));
+    prefill(&mut seed);
+    let generated = generate(&mut seed);
+    assert!(seed.commit().expect("commit").disk_queued_bytes > 0);
+    pool.flush_disk();
+    let mut turn = prefix.clone();
+    turn.push(generated + 1);
+    let check = |pool: &TextRunnerPool<FakeRunner>, restart: bool| {
+        for (lora, context) in [
+            (RequestLora::default(), Some(carried.clone())),
+            (RequestLora::default(), None),
+            (selection(2), None),
+        ] {
+            let mut miss = request(pool, &turn, lora_options(&lora, false, context));
+            assert!(!miss.cache_hit() && miss.cached_prompt_tokens() == 0);
+            miss.invalidate();
+        }
+        let mut hit = request(pool, &turn, lora_options(&own, false, None));
+        assert_eq!(hit.cached_prompt_tokens(), prefix.len());
+        assert_eq!(hit.cache_disk_hit(), restart);
+        prefill(&mut hit);
+        generate(&mut hit);
+        let committed = hit.commit().expect("commit");
+        assert!(committed.snapshot_bytes == 0 && committed.disk_queued_bytes == 0);
+        assert_eq!(pool.cached_prefix_tokens(&turn, None, &own), prefix.len());
+    };
+    check(&pool, false);
+    drop(pool);
+    check(&disk_pool(&Arc::new(FakeRunner::default()), 2, &disk), true);
+}
+
+/// Another selection's queued write is no pending publication of a prompt:
+/// neither a selection that never registered nor stock inputs carrying its
+/// input bytes see it, while its own selection does, also by checkpoint ID
+/// (`QueuedWriteServesOnlyItsSelection`).
+#[test]
+fn queued_write_serves_only_its_selection() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let prompt = iota(5001, 10);
+    let gate = Arc::new(Gate::default());
+    // Over-RAM rows that the write reads in place, as in
+    // `unbacked_deep_rows_survive_disk_restart`.
+    let runner = Arc::new(FakeRunner {
+        rows_per_chunk: 64,
+        row_backing_bytes: 64 * 4,
+        ..FakeRunner::with_hooks(HeldHooks(gate.clone()))
+    });
+    let cache = big_disk_cache(&runner, &disk);
+    let (own, unseen, stock) = (selection(1), selection(2), RequestLora::default());
+    let mut lease = acquire_lora(&cache, &prompt, None, &own);
+    append(&runner, &mut lease, &prompt);
+    assert_eq!(publish(&mut lease, &prompt), 0);
+    assert!(wait_signal(&gate.reading, std::time::Duration::from_secs(5)));
+    let pending = cache.pending_publication(&prompt, None, &own, 0).expect("pending");
+    assert!(pending.pending_tokens == prompt.len() && pending.gain() == prompt.len());
+    assert!(cache.pending_publication(&prompt, None, &own, pending.checkpoint_id).is_some());
+    assert!(cache.pending_publication(&prompt, None, &unseen, 0).is_none());
+    assert!(cache.pending_publication(&prompt, None, &stock, 0).is_none());
+    let carried = carried(&own);
+    assert!(cache.pending_publication(&prompt, Some(&carried), &stock, 0).is_none());
+    assert!(
+        cache.pending_publication(&prompt, Some(&carried), &stock, pending.checkpoint_id).is_none()
+    );
+    signal(&gate.release);
+    lease.commit(prompt.clone(), None, prompt.clone()).expect("commit");
+    cache.flush_disk();
+    assert!(cache.pending_publication(&prompt, None, &own, pending.checkpoint_id).is_none());
+}
+
+/// A write whose selection's partition was pruned while it was queued joins
+/// it again when it publishes, so the selection restores it without a
+/// restart (the accepted path of `UnjoinedWriteStaysUntracked`).
+#[test]
+fn queued_write_rejoins_its_pruned_partition() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let gate = Arc::new(Gate::default());
+    let runner = Arc::new(FakeRunner::with_hooks(HeldHooks(gate.clone())));
+    let cache = ComponentTextCache::new(runner.clone(), 2, 1 << 22, Some(&disk), false, 0, false)
+        .expect("cache");
+    let own = selection(1);
+    let publish_with = |tokens: &[Token], lora: &RequestLora| {
+        let mut lease = acquire_lora(&cache, tokens, None, lora);
+        append(&runner, &mut lease, tokens);
+        publish(&mut lease, tokens);
+        lease.commit(Vec::new(), None, tokens.to_vec()).expect("commit");
+    };
+    // The stock write holds the writer, reading its slot in place; the
+    // adapted one, shorter than a chunk, reads only staged copies and queues
+    // behind it. Stock then takes the adapted slot, so the next selection
+    // prunes the adapted one's partition.
+    publish_with(&iota(8, 10), &RequestLora::default());
+    assert!(wait_signal(&gate.reading, std::time::Duration::from_secs(5)));
+    let adapted = [20, 21, 22];
+    publish_with(&adapted, &own);
+    acquire(&cache, &[90], true).invalidate();
+    acquire_lora(&cache, &[91], None, &selection(2)).invalidate();
+    assert_eq!(cache.cached_prefix_tokens(&adapted, None, &own, false), 0);
+    signal(&gate.release);
+    cache.flush_disk();
+    let mut lease = acquire_lora_capturing(&cache, &adapted, None, &own, false);
+    assert!(lease.restored_from_disk() && lease.cached_tokens() == adapted.len());
+    lease.invalidate();
+}
+
+/// Gufo #1536's cases of `RetokenizedAnswerContinuesTheLiveFrontier`: a
+/// replayed answer aligns only to frontiers its own adapter selection ran,
+/// live, retained or on disk.
+#[test]
+fn retokenized_answer_keeps_its_selection() {
+    let runner = Arc::new(FakeRunner::with_hooks(TextHooks));
+    let fresh = |sessions: usize| cache(&runner, sessions);
+    let off =
+        || ComponentTextCache::new(runner.clone(), 2, 0, None, false, 0, false).expect("cache");
+    // Commits `frontier`, whose reply the model generated from `reply` on.
+    let commit = |cache: &ComponentTextCache<FakeRunner>,
+                  frontier: &[Token],
+                  reply: usize,
+                  lora: &RequestLora| {
+        let mut lease = acquire_lora(cache, &frontier[..reply], None, lora);
+        lease.prepare_prefill(reply);
+        append(&runner, &mut lease, frontier);
+        lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
+    };
+    // Another conversation takes the only slot: the frontier is retained.
+    let peer =
+        |cache: &ComponentTextCache<FakeRunner>| acquire(cache, &[90, 91], true).invalidate();
+    let align = |cache: &ComponentTextCache<FakeRunner>,
+                 prompt: &mut Vec<Token>,
+                 trimmed: bool,
+                 lora: &RequestLora| {
+        let mut stable = 0;
+        cache.align_to_live_frontier(
+            prompt,
+            &mut None,
+            &mut stable,
+            4096,
+            trimmed,
+            lora.selection(),
+        )
+    };
+    let stock = RequestLora::default();
+    let (active, half) = (selection(1), selection(2));
+    let frontier = [1, 2, 20, 21, 50];
+    let replay = [1, 2, 22, 50, 6];
+    let aligned = vec![1, 2, 20, 21, 50, 6];
+    for retained in [false, true] {
+        // A selection keeps the rewrite for frontiers it ran, live or
+        // retained. Stock and another selection ran other states, and the
+        // selection does not continue a stock frontier.
+        {
+            let cache = fresh(1);
+            commit(&cache, &frontier, 2, &stock);
+            assert!(!align(&cache, &mut replay.to_vec(), false, &active));
+        }
+        let cache = fresh(1);
+        commit(&cache, &frontier, 2, &active);
+        if retained {
+            peer(&cache);
+        }
+        for other in [&stock, &half] {
+            assert!(!align(&cache, &mut replay.to_vec(), false, other));
+        }
+        let mut prompt = replay.to_vec();
+        assert!(align(&cache, &mut prompt, false, &active));
+        assert_eq!(prompt, aligned);
+        let mut resumed = acquire_lora(&cache, &prompt, None, &active);
+        assert_eq!(resumed.cached_tokens(), frontier.len());
+        resumed.invalidate();
+    }
+    for adapted in [false, true] {
+        let (own, other) = if adapted { (&active, &stock) } else { (&stock, &active) };
+        // A prompt ignores another selection's frontiers. One beginning with
+        // the rendered tokens does not cover it: the replay keeps its own
+        // selection's frontier, whose newer one keeps the retry.
+        for foreign in [false, true] {
+            let cache = off();
+            commit(&cache, &frontier, 2, own);
+            commit(&cache, &[1, 2, 22, 50, 6, 7], 5, if foreign { other } else { own });
+            let mut prompt = replay.to_vec();
+            assert_eq!(align(&cache, &mut prompt, false, own), foreign);
+            assert_eq!(prompt, if foreign { aligned.clone() } else { replay.to_vec() });
+        }
+        // The same with one slot: the covering frontier, as long as the
+        // prompt or longer, is retained once the replay's own frontier
+        // commits, and that one too once a peer takes the slot. Another
+        // selection's checkpoint leaves the replay to its own frontier.
+        for foreign in [false, true] {
+            for longer in [false, true] {
+                for retained in [false, true] {
+                    let cache = fresh(1);
+                    let mut covering = replay.to_vec();
+                    if longer {
+                        covering.push(7);
+                    }
+                    commit(
+                        &cache,
+                        &covering,
+                        covering.len() - 1,
+                        if foreign { other } else { own },
+                    );
+                    commit(&cache, &frontier, 2, own);
+                    if retained {
+                        peer(&cache);
+                    }
+                    let mut prompt = replay.to_vec();
+                    assert_eq!(align(&cache, &mut prompt, false, own), foreign);
+                    if !foreign {
+                        assert_eq!(prompt, replay);
+                        continue;
+                    }
+                    assert_eq!(prompt, aligned);
+                    let mut resumed = acquire_lora(&cache, &prompt, None, own);
+                    assert_eq!(resumed.cached_tokens(), frontier.len());
+                    resumed.invalidate();
+                }
+            }
+        }
+        // A retained checkpoint borrows reply edges only from a live
+        // frontier of its selection. The whitespace before <|im_end|> was
+        // the user's (the reply is <|im_end|> alone), so removing it is an
+        // edit; the other selection's frontier on the same tokens replied
+        // from its start.
+        let cache = fresh(1);
+        let trimmed_frontier = [1, 40, 42, 50];
+        let edited = [1, 40, 50, 6];
+        commit(&cache, &trimmed_frontier, 3, own);
+        peer(&cache);
+        let mut prompt = edited.to_vec();
+        assert!(!align(&cache, &mut prompt, true, own));
+        commit(&cache, &trimmed_frontier, 1, other);
+        assert!(!align(&cache, &mut prompt, true, own));
+        assert_eq!(prompt, edited);
+        assert!(align(&cache, &mut prompt, true, other));
+        assert_eq!(prompt, [1, 40, 42, 50, 6]);
+    }
+    // Durable frontiers keep their selection across a restart: another
+    // selection's checkpoint covering the replay, as long as it or longer,
+    // leaves it to its own selection's frontier, and the replay's own
+    // covering one keeps it. A selection's recovered checkpoints serve its
+    // first request after the restart.
+    for adapted in [false, true] {
+        let (own, other) = if adapted { (&active, &stock) } else { (&stock, &active) };
+        for foreign in [false, true] {
+            for longer in [false, true] {
+                let temp = tempfile::tempdir().expect("temporary directory");
+                let disk = disk_options(temp.path(), 0, 2048);
+                let durable = || {
+                    ComponentTextCache::new(runner.clone(), 1, 1 << 22, Some(&disk), false, 0, true)
+                        .expect("cache")
+                };
+                {
+                    let cache = durable();
+                    let mut covering = replay.to_vec();
+                    if longer {
+                        covering.push(7);
+                    }
+                    commit(
+                        &cache,
+                        &covering,
+                        covering.len() - 1,
+                        if foreign { other } else { own },
+                    );
+                    commit(&cache, &frontier, 2, own);
+                    peer(&cache);
+                }
+                let cache = durable();
+                let mut prompt = replay.to_vec();
+                assert_eq!(align(&cache, &mut prompt, false, own), foreign);
+                if !foreign {
+                    assert_eq!(prompt, replay);
+                    continue;
+                }
+                assert_eq!(prompt, aligned);
+                let mut resumed = acquire_lora(&cache, &prompt, None, own);
+                assert!(resumed.restored_from_disk());
+                assert_eq!(resumed.cached_tokens(), frontier.len());
+                resumed.invalidate();
+            }
+        }
+    }
+}
+
+/// Gufo #1536's cases of `RetokenizedAnswerMovesLaterImages`: an adapted
+/// prompt with image positions keeps its rendered tokens, and a stock image
+/// replay ignores an adapted frontier that ran its image and covers it.
+#[test]
+fn retokenized_images_keep_their_selection() {
+    let runner = Arc::new(FakeRunner::with_hooks(TextHooks));
+    // Commits `frontier`, whose reply the model generated from `reply` on.
+    let commit = |cache: &ComponentTextCache<FakeRunner>,
+                  frontier: &[Token],
+                  reply: usize,
+                  context: Option<Arc<FakeContext>>,
+                  lora: &RequestLora| {
+        let mut lease = acquire_lora(cache, &frontier[..reply], context, lora);
+        lease.prepare_prefill(reply);
+        append(&runner, &mut lease, frontier);
+        lease.commit(Vec::new(), None, frontier.to_vec()).expect("commit");
+    };
+    let stock = RequestLora::default();
+    // An adapter selection's identity covers the whole prompt, whose images
+    // would move under it, so such a prompt keeps its rendered tokens.
+    {
+        let cache =
+            ComponentTextCache::new(runner.clone(), 1, 0, None, false, 0, false).expect("cache");
+        commit(&cache, &[1, 2, 20, 21, 50], 2, None, &stock);
+        let rendered = vec![1, 2, 22, 50, 6, 60, 60, 7];
+        let mut prompt = rendered.clone();
+        let mut context = images(&[(5, 2, 9)], true);
+        let mut stable = 0;
+        assert!(!cache.align_to_live_frontier(
+            &mut prompt,
+            &mut context,
+            &mut stable,
+            4096,
+            true,
+            &[1]
+        ));
+        assert_eq!(prompt, rendered);
+    }
+    // A stock image replay ignores an adapted frontier, live or retained,
+    // that ran its image and covers it, and aligns to the stock text
+    // frontier. A stock frontier covering it keeps the retry.
+    for retained in [false, true] {
+        for foreign in [false, true] {
+            let cache = ComponentTextCache::new(
+                runner.clone(),
+                if retained { 1 } else { 2 },
+                if retained { 1 << 22 } else { 0 },
+                None,
+                false,
+                0,
+                retained,
+            )
+            .expect("cache");
+            let rendered = vec![1, 2, 22, 50, 6, 60, 60, 7];
+            let image = images(&[(5, 2, 9)], true);
+            let lora = if foreign {
+                let snapshot = ResolvedLora {
+                    scales: Vec::new(),
+                    terms: Some(Arc::new(Vec::new())),
+                    identity: vec![21],
+                };
+                RequestLora::new(Some(Arc::new(snapshot)), image.as_deref())
+            } else {
+                RequestLora::default()
+            };
+            let mut frontier = rendered.clone();
+            frontier.push(8);
+            commit(&cache, &frontier, rendered.len(), image.clone(), &lora);
+            commit(&cache, &[1, 2, 20, 21, 50], 2, None, &stock);
+            let mut prompt = rendered.clone();
+            let mut context = image.clone();
+            let mut stable = 0;
+            assert_eq!(
+                cache.align_to_live_frontier(
+                    &mut prompt,
+                    &mut context,
+                    &mut stable,
+                    4096,
+                    true,
+                    &[]
+                ),
+                foreign
+            );
+            if !foreign {
+                assert_eq!(prompt, rendered);
+                continue;
+            }
+            assert_eq!(prompt, [1, 2, 20, 21, 50, 6, 60, 60, 7]);
+            let mut resumed = acquire_with(&cache, &prompt, context);
+            assert_eq!(resumed.cached_tokens(), 5);
+            resumed.invalidate();
+        }
+    }
+}
+
+/// An adapted prompt's image boundary keys its prefix as a stock one's
+/// does: a text-only turn's frontier serves the image prompt's text prefix,
+/// and after a restart the selection restores the whole image prompt from
+/// disk while other image bytes restore only the text prefix and another
+/// selection nothing (`LoraRestoreUsesEveryImageBoundary`).
+#[test]
+fn lora_restore_uses_every_image_boundary() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let disk = disk_options(temp.path(), 0, 1);
+    let snapshot = |identity: u8| {
+        Some(Arc::new(ResolvedLora {
+            scales: Vec::new(),
+            terms: Some(Arc::new(Vec::new())),
+            identity: vec![identity],
+        }))
+    };
+    let text = iota(32, 10);
+    let mut image = text.clone();
+    image.extend([100; 8]);
+    let pictured = |pixels: u8| {
+        Arc::new(FakeContext {
+            identity: vec![pixels, 11],
+            prefixes: vec![ContinuationInputPrefix {
+                token_count: text.len(),
+                identity: Vec::new(),
+            }],
+            ..FakeContext::default()
+        })
+    };
+    let context = pictured(7);
+    let adapted = |identity: u8, context: Option<&Arc<FakeContext>>| AcquireOptions {
+        context: context.cloned(),
+        lora: RequestLora::new(snapshot(identity), context.map(Arc::as_ref)),
+        ..AcquireOptions::default()
+    };
+    {
+        let pool = disk_pool(&Arc::new(FakeRunner::default()), 1, &disk);
+        let mut first = request(&pool, &text, adapted(1, None));
+        assert!(!first.cache_hit());
+        prefill(&mut first);
+        assert!(first.commit().expect("commit").disk_queued_bytes > 0);
+        let mut next = request(&pool, &image, adapted(1, Some(&context)));
+        assert_eq!(next.cached_prompt_tokens(), text.len());
+        prefill(&mut next);
+        assert!(next.commit().expect("commit").disk_queued_bytes > 0);
+        pool.flush_disk();
+    }
+    let pool = disk_pool(&Arc::new(FakeRunner::default()), 1, &disk);
+    let mut miss = request(&pool, &image, adapted(2, Some(&context)));
+    assert!(!miss.cache_hit() && miss.cached_prompt_tokens() == 0);
+    miss.invalidate();
+    let mut restored = request(&pool, &image, adapted(1, Some(&context)));
+    assert!(restored.cache_disk_hit() && restored.cached_prompt_tokens() == image.len());
+    restored.invalidate();
+    let mut prefix = request(&pool, &image, adapted(1, Some(&pictured(8))));
+    assert!(prefix.cache_hit() && prefix.cached_prompt_tokens() == text.len());
+    prefix.invalidate();
 }

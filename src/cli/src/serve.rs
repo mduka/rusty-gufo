@@ -38,6 +38,7 @@ use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::rerank_service::{RerankProvider, RerankService, RerankServiceOptions};
 use gufo_serve::scheduled_backend::ScheduledBackend;
+use gufo_serve::text_lora::TextLoraRegistry;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
 use gufo_serve::video_jobs::{VideoJobService, VideoJobServiceOptions};
 use gufo_voxcpm::tts::VoxCpmTts;
@@ -680,13 +681,19 @@ fn start_backend<R: TextModelRunner>(
     if runner.descriptor().capabilities.constrained_multi_token_decode {
         logging::info("loader", "event=runner_capability constrained_multi_token_decode=on");
     }
+    // The adapters register before the pool reads the runner's claim
+    // (`InferenceBackend::load`); a runner without them refuses them.
+    let registry = TextLoraRegistry::for_sessions(&runner, &options.lora, session_count)?;
     let pool = TextRunnerPool::with_ram_cache(
         Arc::new(runner),
         session_count,
         disk_cache,
         options.cache_ram,
     )?;
-    let backend = ScheduledBackend::new(Arc::new(pool), options.scheduler.clone())?;
+    let mut backend = ScheduledBackend::new(Arc::new(pool), options.scheduler.clone())?;
+    if let Some(registry) = registry {
+        backend = backend.with_text_lora(registry);
+    }
     backend.set_model_ids(options.served_model_names.clone());
     // As `gufo --version` prints it.
     backend.set_served_artifact(
@@ -759,12 +766,51 @@ fn start_text(
     if gufo_qwen35moe::runner::is_qwen35moe(model) {
         return start_qwen35moe(options, session_count);
     }
-    // Dense Qwen with the refusals of the C++ `InferenceBackend::load` (its
-    // `QwenGpuModel` overload); its loader reports any other artifact.
+    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
+    let runner = dense_qwen_runner(
+        &DenseQwen {
+            model: &options.model,
+            max_context: options.max_context,
+            speculative: options.speculative,
+            draft_model_path: &options.draft_model_path,
+            max_draft_tokens: options.max_draft_tokens,
+            min_draft_tokens: options.min_draft_tokens,
+            vision_model: &options.vision_model,
+        },
+        session_count,
+        disk_cache,
+    )?;
+    let disk_cache = disk_cache.then(|| options.disk_cache());
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+}
+
+/// What the dense Qwen runner loads with.
+pub(crate) struct DenseQwen<'a> {
+    pub model: &'a str,
+    pub max_context: u32,
+    pub speculative: serve_cli::SpeculativeBackend,
+    pub draft_model_path: &'a str,
+    pub max_draft_tokens: u32,
+    pub min_draft_tokens: u32,
+    /// Empty: the 27B's sidecar beside the model, if any.
+    pub vision_model: &'a str,
+}
+
+/// The dense Qwen runner of `options` (`qwen35`: the 27B with its vision
+/// sidecar, dense Qwen3.5), with the refusals of the C++
+/// `InferenceBackend::load` (its `QwenGpuModel` overload); its loader
+/// reports any other artifact. `persistence` fingerprints the artifacts for
+/// a disk cache.
+pub(crate) fn dense_qwen_runner(
+    options: &DenseQwen<'_>,
+    session_count: usize,
+    persistence: bool,
+) -> Result<gufo_qwen35::runner::QwenRunner> {
+    let model = Path::new(options.model);
     let dflash = match options.speculative {
         serve_cli::SpeculativeBackend::Disabled => None,
         serve_cli::SpeculativeBackend::DFlash => Some(QwenDFlashOptions {
-            model_path: options.draft_model_path.clone().into(),
+            model_path: options.draft_model_path.into(),
             max_draft_tokens: options.max_draft_tokens,
             min_draft_tokens: options.min_draft_tokens,
             // Each model sets its draft policy: the 27B adapts its blocks.
@@ -779,19 +825,16 @@ fn start_text(
             ));
         }
     };
-    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
     let runner = gufo_qwen35::runner::load(&QwenRunnerOptions {
         model_path: model.into(),
         max_context: options.max_context,
-        persistence: disk_cache,
+        persistence,
         dflash,
         sessions: session_count,
-        vision_model_path: (!options.vision_model.is_empty())
-            .then(|| options.vision_model.clone().into()),
+        vision_model_path: (!options.vision_model.is_empty()).then(|| options.vision_model.into()),
     })?;
     prepare_vision(runner.engine().vision_encoder())?;
-    let disk_cache = disk_cache.then(|| options.disk_cache());
-    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+    Ok(runner)
 }
 
 /// Qwen3.6 35B-A3B (`qwen35moe`) text serving, autoregressive, with DFlash2
@@ -888,12 +931,54 @@ fn prepare_vision(encoder: Option<&gufo_qwen::vision::Encoder>) -> Result<()> {
     Ok(())
 }
 
+/// What a `qwen4exp` model's runner (Flash-Next, Qwen4-35B-A3B) loads
+/// with.
+pub(crate) struct Qwen4expLoad<'a> {
+    pub model: &'a str,
+    /// The resolved context.
+    pub max_context: u32,
+    pub speculative: serve_cli::SpeculativeBackend,
+    pub draft_model_path: &'a str,
+    pub max_draft_tokens: u32,
+    pub min_draft_tokens: u32,
+    pub vision_model: &'a str,
+    pub enable_yarn: bool,
+}
+
+impl<'a> Qwen4expLoad<'a> {
+    fn of(options: &'a LlmOptions) -> Self {
+        Self {
+            model: &options.model,
+            max_context: options.max_context,
+            speculative: options.speculative,
+            draft_model_path: &options.draft_model_path,
+            max_draft_tokens: options.max_draft_tokens,
+            min_draft_tokens: options.min_draft_tokens,
+            vision_model: &options.vision_model,
+            enable_yarn: options.enable_yarn,
+        }
+    }
+}
+
 /// Qwen3.8-Flash-Next text serving, with the checks the C++
 /// `InferenceBackend::load` makes for a `qwen4exp` model.
 fn start_flash_next(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
+    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
+    let runner = flash_next_runner(&Qwen4expLoad::of(options), session_count, disk_cache)?;
+    let disk_cache = disk_cache.then(|| options.disk_cache());
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+}
+
+/// The Flash-Next runner of `options` with its load lines; `persistence`
+/// fingerprints the artifacts for a disk cache.
+pub(crate) fn flash_next_runner(
+    options: &Qwen4expLoad<'_>,
+    session_count: usize,
+    persistence: bool,
+) -> Result<impl TextModelRunner + use<>> {
     use gufo_qwen38_flash_next::runner::{MtpOptions, RunnerOptions};
     let mtp = match options.speculative {
         serve_cli::SpeculativeBackend::Disabled => None,
@@ -909,7 +994,7 @@ fn start_flash_next(
                 ));
             }
             Some(MtpOptions {
-                model_path: Some(options.draft_model_path.clone().into()),
+                model_path: Some(options.draft_model_path.into()),
                 max_draft_tokens: options.max_draft_tokens,
             })
         }
@@ -926,19 +1011,17 @@ fn start_flash_next(
                 "Qwen3.8-Flash-Next DFlash2 decoding requires --dflash-model",
             ));
         }
-        serve_cli::SpeculativeBackend::DFlash => Some(options.draft_model_path.clone().into()),
+        serve_cli::SpeculativeBackend::DFlash => Some(options.draft_model_path.into()),
         _ => None,
     };
-    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
     let runner = gufo_qwen38_flash_next::llm_engine::new(&RunnerOptions {
-        model_path: options.model.clone().into(),
+        model_path: options.model.into(),
         max_context: options.max_context,
-        persistence: disk_cache,
+        persistence,
         mtp,
         dflash_model_path,
         sessions: session_count,
-        vision_model_path: (!options.vision_model.is_empty())
-            .then(|| options.vision_model.clone().into()),
+        vision_model_path: (!options.vision_model.is_empty()).then(|| options.vision_model.into()),
         enable_yarn: options.enable_yarn,
     })?;
     if let Some(line) = runner.engine().dflash2_load_line() {
@@ -961,7 +1044,7 @@ fn start_flash_next(
         );
     }
     if options.enable_yarn {
-        let native = gufo_qwen38_flash_next::runner::native_context(Path::new(&options.model));
+        let native = gufo_qwen38_flash_next::runner::native_context(Path::new(options.model));
         if let Some(scaling) = gufo_qwen38_flash_next::rope_scaling::rope_scaling_for_context(
             options.max_context,
             native,
@@ -976,8 +1059,7 @@ fn start_flash_next(
         }
     }
     prepare_vision(runner.engine().vision_encoder())?;
-    let disk_cache = disk_cache.then(|| options.disk_cache());
-    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+    Ok(runner)
 }
 
 /// Qwen4-35B-A3B text serving (`CreateQwen4TextRunner`): Flash-Next's
@@ -988,6 +1070,19 @@ fn start_qwen4(
     options: &LlmOptions,
     session_count: usize,
 ) -> Result<Arc<dyn TextGenerationBackend>> {
+    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
+    let runner = qwen4_runner(&Qwen4expLoad::of(options), session_count, disk_cache)?;
+    let disk_cache = disk_cache.then(|| options.disk_cache());
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+}
+
+/// The Qwen4-35B-A3B runner of `options` with its load lines, as
+/// [`flash_next_runner`].
+pub(crate) fn qwen4_runner(
+    options: &Qwen4expLoad<'_>,
+    session_count: usize,
+    persistence: bool,
+) -> Result<impl TextModelRunner + use<>> {
     use gufo_qwen4_35b_a3b::runner::{MtpOptions, RunnerOptions};
     let mtp = match options.speculative {
         serve_cli::SpeculativeBackend::Disabled => None,
@@ -1000,7 +1095,7 @@ fn start_qwen4(
             Some(MtpOptions {
                 // The runner falls back to the model file's own MTP block.
                 model_path: (!options.draft_model_path.is_empty())
-                    .then(|| options.draft_model_path.clone().into()),
+                    .then(|| options.draft_model_path.into()),
                 max_draft_tokens: options.max_draft_tokens,
             })
         }
@@ -1015,19 +1110,17 @@ fn start_qwen4(
         serve_cli::SpeculativeBackend::DFlash if options.draft_model_path.is_empty() => {
             return Err(Error::invalid("Qwen4-35B-A3B DFlash2 decoding requires --dflash-model"));
         }
-        serve_cli::SpeculativeBackend::DFlash => Some(options.draft_model_path.clone().into()),
+        serve_cli::SpeculativeBackend::DFlash => Some(options.draft_model_path.into()),
         _ => None,
     };
-    let disk_cache = !options.cache_disk_directory.as_os_str().is_empty();
     let runner = gufo_qwen4_35b_a3b::llm_engine::new(&RunnerOptions {
-        model_path: options.model.clone().into(),
+        model_path: options.model.into(),
         max_context: options.max_context,
-        persistence: disk_cache,
+        persistence,
         mtp,
         dflash_model_path,
         sessions: session_count,
-        vision_model_path: (!options.vision_model.is_empty())
-            .then(|| options.vision_model.clone().into()),
+        vision_model_path: (!options.vision_model.is_empty()).then(|| options.vision_model.into()),
         enable_yarn: options.enable_yarn,
     })?;
     if let Some(line) = runner.engine().dflash2_load_line() {
@@ -1050,7 +1143,7 @@ fn start_qwen4(
         );
     }
     if options.enable_yarn {
-        let native = gufo_qwen4_35b_a3b::runner::native_context(Path::new(&options.model));
+        let native = gufo_qwen4_35b_a3b::runner::native_context(Path::new(options.model));
         if let Some(scaling) =
             gufo_qwen4_35b_a3b::rope_scaling::rope_scaling_for_context(options.max_context, native)
         {
@@ -1064,8 +1157,7 @@ fn start_qwen4(
         }
     }
     prepare_vision(runner.engine().vision_encoder())?;
-    let disk_cache = disk_cache.then(|| options.disk_cache());
-    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+    Ok(runner)
 }
 
 /// DeepSeek V4 Flash text serving, autoregressive or with DSpark, with the
@@ -1335,11 +1427,16 @@ fn start_loom(
 /// `--context 0`: the native context of the GGUF metadata
 /// (`<architecture>.context_length`), per session.
 fn resolve_context(options: &LlmOptions) -> Result<u32> {
-    if options.max_context != 0 {
-        return Ok(options.max_context);
+    context_of(&options.model, options.max_context)
+}
+
+/// `max_context`, or for zero the GGUF's native context.
+pub(crate) fn context_of(model: &str, max_context: u32) -> Result<u32> {
+    if max_context != 0 {
+        return Ok(max_context);
     }
     // An unreadable file fails in the loader, with its message.
-    let Ok(file) = gufo_hip::MappedFile::open(Path::new(&options.model)) else {
+    let Ok(file) = gufo_hip::MappedFile::open(Path::new(model)) else {
         return Ok(0);
     };
     let Ok(gguf) = gufo_core::gguf::Gguf::parse(file.bytes()) else {
@@ -1404,7 +1501,9 @@ fn load_text_stages(
             return Err(1);
         }
     };
-    // No runner registers text adapters (Gufo #1536).
+    // Only dense Qwen's, Inkling 2 Mini's, Flash-Next's and Qwen4's runners
+    // register text adapters (Gufo #1536, #1537, #1538, #1681): the others
+    // are refused before their weights load.
     if let Some(message) = crate::text_lora::refusal(&options.model, &options.lora) {
         eprintln!("{message}");
         return Err(1);

@@ -34,10 +34,10 @@ use gufo_cache::streaming::{
 };
 use gufo_cache::{
     Adapter, BorrowedLocation, BorrowedRows, Checkpoint, CheckpointId, CheckpointPurpose,
-    Completion, ComponentKind, ComponentPosition, ExecutionHistory, IdleSpillConfig, InputPrefix,
-    LeasedSlot, Region, ResourceCategory, ResourceCharge, ResourceLedger, ResourceLimits,
-    ResourceSnapshot, RestoreSource, Rows, Signal, SlotId, SlotLease, SpillMetrics, StopSource,
-    StopToken, Stream, TransferResult, first_chunk_row,
+    Completion, ComponentDescriptor, ComponentKind, ComponentPosition, ExecutionHistory,
+    IdleSpillConfig, InputPrefix, LeasedSlot, Region, ResourceCategory, ResourceCharge,
+    ResourceLedger, ResourceLimits, ResourceSnapshot, RestoreSource, Rows, Signal, SlotId,
+    SlotLease, SpillMetrics, StopSource, StopToken, Stream, TransferResult, first_chunk_row,
 };
 use gufo_core::json::Value;
 use gufo_core::text::{
@@ -52,6 +52,8 @@ use crate::frontier_text::{TrimEdges, frontier_text_end};
 use crate::logging::{self, LogLevel};
 use crate::pool::{TextRunnerDiskCacheOptions, TextRunnerRamCacheOptions};
 use crate::publication_wait::PendingPublication;
+use crate::selection_partitions::{Partition, SelectionPartitions};
+use crate::text_lora::RequestLora;
 
 type DynAdapter<R> = dyn Adapter<Slot = <R as TextModelRunner>::State>;
 type CacheResult<T> = gufo_cache::Result<T>;
@@ -500,6 +502,19 @@ fn inputs<C: PromptContext + ?Sized>(count: usize, context: Option<&C>) -> Resul
         })
         .collect();
     Ok(CacheInput::new(count as Rows, context.cache_identity().to_vec(), prefixes)?)
+}
+
+/// The identity of a request's inputs (`Inputs(count, lora.Inputs(context))`):
+/// an adapted request's selection inputs, else its context's.
+fn request_inputs<C: PromptContext + ?Sized>(
+    count: usize,
+    context: Option<&C>,
+    lora: &RequestLora,
+) -> Result<CacheInput> {
+    match lora.inputs() {
+        Some(adapted) => inputs(count, Some(adapted)),
+        None => inputs(count, context),
+    }
 }
 
 /// The input identity of the first `boundary` tokens (`At`); boundaries past
@@ -957,6 +972,8 @@ struct Entry {
     /// The live frontier's prompt, to tell whether a checkpoint covers it.
     live_tokens: Vec<Token>,
     live_input: gufo_cache::Identity,
+    /// The adapter selection its latest lease ran; `None` for stock.
+    adapted: Option<Arc<Partition>>,
     /// Edges of replies within `live_tokens`, where a chat template trims
     /// whitespace from message content: where a reply begins, and where it
     /// ends or its final token begins. Kept across live continuations.
@@ -1135,6 +1152,8 @@ struct State {
     /// to another write, while descendants hold it: that write pins itself
     /// there when it publishes (Gufo #1549).
     handed_over: Vec<Weak<ChunkCoverage>>,
+    /// Adapter selections' partitions (Gufo #1536); stock needs none.
+    selections: Option<SelectionPartitions>,
 }
 
 /// At most one pressure demotion may hold its payload beyond logical
@@ -1213,6 +1232,74 @@ impl State {
     /// an acquire waiting for its writes ([`Shared::await_writes`]).
     fn writer_idle(&self) -> bool {
         self.entries.iter().all(|entry| !entry.busy || entry.write_waiting)
+    }
+
+    /// Stock's tree `model` for the model's `digest`, or a registered
+    /// selection's tree; `None` for any other digest (`IdentityOf`).
+    fn identity_of<'a>(
+        &'a self,
+        model: &'a gufo_cache::Identity,
+        digest: &CompatibilityDigest,
+        compatibility: &CompatibilityDigest,
+    ) -> Option<&'a gufo_cache::Identity> {
+        if compatibility == digest {
+            return Some(model);
+        }
+        self.selections.as_ref()?.find(compatibility).map(|partition| &partition.identity)
+    }
+
+    /// A selection digest's partition beside the `model` identity's tree,
+    /// registered if new (`Register`): an acquire's, or a recovered or
+    /// published checkpoint's ([`State::join`]), even if pruned while it was
+    /// queued.
+    fn register(
+        &mut self,
+        model: &gufo_cache::Identity,
+        components: &[ComponentDescriptor],
+        compatibility: &CompatibilityDigest,
+    ) -> CacheResult<Arc<Partition>> {
+        let selections = match self.selections.take() {
+            Some(selections) => selections,
+            None => SelectionPartitions::new(self.retention.index().ledger())?,
+        };
+        let selections = self.selections.insert(selections);
+        selections.register(compatibility, model, self.retention.index_mut(), components)
+    }
+
+    /// The tree a recovered or published checkpoint's digest names
+    /// (`Join`): the model's for its `digest`, a selection's partition,
+    /// registered again if pruned, or `None` for another model's.
+    fn join(
+        &mut self,
+        model: &gufo_cache::Identity,
+        digest: &CompatibilityDigest,
+        components: &[ComponentDescriptor],
+        compatibility: &CompatibilityDigest,
+    ) -> CacheResult<Option<Tree>> {
+        if compatibility == digest {
+            return Ok(Some(Tree::Model));
+        }
+        if !SelectionPartitions::adapted(digest, compatibility) {
+            return Ok(None);
+        }
+        Ok(Some(Tree::Selection(self.register(model, components, compatibility)?)))
+    }
+}
+
+/// A tree of the cache's prefix index ([`State::join`]): the model's own
+/// (stock) or an adapter selection's partition, which the holder keeps.
+enum Tree {
+    Model,
+    Selection(Arc<Partition>),
+}
+
+impl Tree {
+    /// Its compatibility identity, `model` for the model's own.
+    fn identity<'a>(&'a self, model: &'a gufo_cache::Identity) -> &'a gufo_cache::Identity {
+        match self {
+            Self::Model => model,
+            Self::Selection(partition) => &partition.identity,
+        }
     }
 }
 
@@ -1350,7 +1437,11 @@ impl<R: TextModelRunner> Shared<R> {
             && !st
                 .index()
                 .has_checkpoint(
-                    &self.query(&entry.live_tokens, entry.live_input.clone()),
+                    &self.query(
+                        self.compatibility(entry.adapted.as_deref()),
+                        &entry.live_tokens,
+                        entry.live_input.clone(),
+                    ),
                     (entry.live_tokens.len() - UNCOVERED_TOKENS) as Rows,
                 )
                 .unwrap_or(false);
@@ -1387,8 +1478,58 @@ impl<R: TextModelRunner> Shared<R> {
         self.runner.descriptor().capabilities.prefill_alignment.max(1)
     }
 
-    fn query<'a>(&self, tokens: &'a [Token], input: gufo_cache::Identity) -> PrefixQuery<'a> {
-        PrefixQuery::new(self.identity.clone(), tokens, input)
+    fn query<'a>(
+        &self,
+        compatibility: &[u8],
+        tokens: &'a [Token],
+        input: gufo_cache::Identity,
+    ) -> PrefixQuery<'a> {
+        PrefixQuery::new(compatibility.to_vec(), tokens, input)
+    }
+
+    /// A partition's compatibility identity, the model's for stock
+    /// (`Compatibility`).
+    fn compatibility<'a>(&'a self, partition: Option<&'a Partition>) -> &'a gufo_cache::Identity {
+        partition.map_or(&self.identity, |partition| &partition.identity)
+    }
+
+    /// A partition's digest, the model's for stock (`Digest`).
+    fn partition_digest(&self, partition: Option<&Partition>) -> CompatibilityDigest {
+        partition.map_or(self.digest, |partition| partition.digest)
+    }
+
+    /// The digest of the model's tree or a selection partition's, from the
+    /// identity alone; reads no registry (`DigestOf`).
+    fn digest_of(&self, tree: &[u8]) -> Option<CompatibilityDigest> {
+        SelectionPartitions::digest_of(&self.identity, &self.digest, tree)
+    }
+
+    /// Stock's or a registered selection's tree; `None` for any other
+    /// digest (`IdentityOf`).
+    fn identity_of<'a>(
+        &'a self,
+        st: &'a State,
+        compatibility: &CompatibilityDigest,
+    ) -> Option<&'a gufo_cache::Identity> {
+        st.identity_of(&self.identity, &self.digest, compatibility)
+    }
+
+    /// A selection's tree: stock's for none, `None` for an unregistered
+    /// one, which holds nothing (`TreeOf`).
+    fn tree_of<'a>(&'a self, st: &'a State, selection: &[u8]) -> Option<&'a gufo_cache::Identity> {
+        if selection.is_empty() {
+            return Some(&self.identity);
+        }
+        self.identity_of(st, &SelectionPartitions::digest_for(&self.digest, selection))
+    }
+
+    /// A selection digest's partition, registered if new (`Register`).
+    fn register(
+        &self,
+        st: &mut State,
+        compatibility: &CompatibilityDigest,
+    ) -> CacheResult<Arc<Partition>> {
+        st.register(&self.identity, self.adapter().components(), compatibility)
     }
 
     /// A payload file name: SHA-256 of the publication nonce, the kind and
@@ -1532,9 +1673,10 @@ impl<R: TextModelRunner> Shared<R> {
     /// rows in place from the slot, so assigning the slot to another prompt
     /// fails its queued write. A write is worth waiting for when the prefill
     /// it saves exceeds the cost of restoring it from disk. A prefix of the
-    /// prompt saves the request's prefill from its best restorable boundary
-    /// in `found`; any other write saves its own conversation's prefill past
-    /// what is published or shared with the prompt. Skips `waited`, a write
+    /// prompt in its selection saves the request's prefill from its best
+    /// restorable boundary in `found`; any other write saves its own
+    /// conversation's prefill past what is published or, in the prompt's
+    /// selection only, shared with the prompt (Gufo #1536). Skips `waited`, a write
     /// the caller already waited for (the scheduler's publication wait),
     /// which decided that waiting longer is not worth it. One candidate per
     /// checkpoint, among `only` when it is not empty. Under the state lock.
@@ -1585,9 +1727,16 @@ impl<R: TextModelRunner> Shared<R> {
             };
             let manifest = &capture.manifest;
             let tokens = &manifest.tokens;
-            let common = tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count();
-            // Acquire skips an unaligned checkpoint below the prompt end.
+            let same = self.digest_of(&query.compatibility) == Some(manifest.compatibility);
+            let common = if same {
+                tokens.iter().zip(prompt).take_while(|(a, b)| a == b).count()
+            } else {
+                0
+            };
+            // No prefix across selections; acquire skips unaligned interior
+            // ones.
             let own = query.reuse
+                && same
                 && common == tokens.len()
                 && manifest.input == at(&query.input, tokens.len())
                 && (manifest.purpose == CheckpointPurpose::Generated
@@ -1596,7 +1745,17 @@ impl<R: TextModelRunner> Shared<R> {
             let from = if own {
                 best
             } else {
-                restorable(&st.index().lookup(&self.query(tokens, manifest.input.clone()))?, common)
+                match self.identity_of(st, &manifest.compatibility) {
+                    Some(compatibility) => restorable(
+                        &st.index().lookup(&self.query(
+                            compatibility,
+                            tokens,
+                            manifest.input.clone(),
+                        ))?,
+                        common,
+                    ),
+                    None => common,
+                }
             };
             if from >= tokens.len() {
                 continue;
@@ -1914,16 +2073,22 @@ impl<R: TextModelRunner> Shared<R> {
         }
     }
 
-    /// The deepest published or pending boundary below `tokens` lies within
-    /// the minimum disk step (`WithinDiskStep`).
+    /// The deepest published or pending boundary below `tokens` in the tree
+    /// of digest `own` lies within the minimum disk step (`WithinDiskStep`).
     /// The prefix lookup reserves metadata, which can fail under pressure.
     fn within_disk_step(
         &self,
         tokens: &[Token],
         input: &gufo_cache::Identity,
+        own: &CompatibilityDigest,
     ) -> CacheResult<bool> {
         let state = lock(&self.state);
-        let found = state.index().lookup(&self.query(tokens, input.clone()))?;
+        let found = match self.identity_of(&state, own) {
+            Some(registered) => {
+                state.index().lookup(&self.query(registered, tokens, input.clone()))?
+            }
+            None => PrefixLookup::default(),
+        };
         let mut prior = 0;
         for candidate in &found.candidates {
             if published(candidate) && spaced_checkpoint(candidate) {
@@ -1936,12 +2101,16 @@ impl<R: TextModelRunner> Shared<R> {
                 && tokens.starts_with(prefix)
         };
         for checkpoint in state.pending.iter().flatten() {
-            if compatible(checkpoint.tokens(), checkpoint.input()) && spaced(checkpoint.purpose()) {
+            if self.digest_of(checkpoint.compatibility()).as_ref() == Some(own)
+                && compatible(checkpoint.tokens(), checkpoint.input())
+                && spaced(checkpoint.purpose())
+            {
                 prior = prior.max(checkpoint.boundary() as usize);
             }
         }
         for capture in state.pending_durable.iter().flatten() {
-            if compatible(&capture.manifest.tokens, &capture.manifest.input)
+            if capture.manifest.compatibility == *own
+                && compatible(&capture.manifest.tokens, &capture.manifest.input)
                 && spaced(capture.manifest.purpose)
             {
                 prior = prior.max(capture.manifest.tokens.len());
@@ -1967,6 +2136,9 @@ impl<R: TextModelRunner> Shared<R> {
         let Some(queue) = &self.queue else {
             return Ok(0);
         };
+        let Some(compatibility) = self.digest_of(checkpoint.compatibility()) else {
+            return Ok(0);
+        };
         if checkpoint.purpose() == CheckpointPurpose::Grid && !grid {
             return Ok(0);
         }
@@ -1977,9 +2149,11 @@ impl<R: TextModelRunner> Shared<R> {
                     && tokens.len() as Rows <= checkpoint.boundary()
                     && checkpoint.tokens().starts_with(tokens)
             };
-            let found = state
-                .index()
-                .lookup(&self.query(checkpoint.tokens(), checkpoint.input().clone()))?;
+            let found = state.index().lookup(&self.query(
+                checkpoint.compatibility(),
+                checkpoint.tokens(),
+                checkpoint.input().clone(),
+            ))?;
             let mut prior = 0;
             for candidate in &found.candidates {
                 if published(candidate) && spaced_checkpoint(candidate) {
@@ -1987,12 +2161,16 @@ impl<R: TextModelRunner> Shared<R> {
                 }
             }
             for queued in state.pending.iter().flatten() {
-                if compatible_prefix(queued.tokens(), queued.input()) && spaced(queued.purpose()) {
+                if self.digest_of(queued.compatibility()) == Some(compatibility)
+                    && compatible_prefix(queued.tokens(), queued.input())
+                    && spaced(queued.purpose())
+                {
                     prior = prior.max(queued.boundary() as usize);
                 }
             }
             for queued in state.pending_durable.iter().flatten() {
-                if compatible_prefix(&queued.manifest.tokens, &queued.manifest.input)
+                if queued.manifest.compatibility == compatibility
+                    && compatible_prefix(&queued.manifest.tokens, &queued.manifest.input)
                     && spaced(queued.manifest.purpose)
                 {
                     prior = prior.max(queued.manifest.tokens.len());
@@ -2015,7 +2193,7 @@ impl<R: TextModelRunner> Shared<R> {
         let mut manifest = DiskManifest {
             checkpoint: checkpoint.id(),
             lineage: checkpoint.lineage(),
-            compatibility: self.digest,
+            compatibility,
             input: checkpoint.input().clone(),
             tokens: checkpoint.tokens().to_vec(),
             components: Vec::new(),
@@ -2194,7 +2372,11 @@ impl<R: TextModelRunner> Shared<R> {
         // once too: rows it observes in place would otherwise read as a
         // pending write.
         let job = match self
-            .within_disk_step(&capture.manifest.tokens, &capture.manifest.input)
+            .within_disk_step(
+                &capture.manifest.tokens,
+                &capture.manifest.input,
+                &capture.manifest.compatibility,
+            )
             .and_then(|within| {
                 if within && spacing_source(capture.manifest.purpose) {
                     return Ok(None);
@@ -2333,15 +2515,25 @@ impl Drop for ReleaseTokens<'_> {
     }
 }
 
+/// What a completion needs of the model to join a publication to its tree
+/// ([`State::join`]): its compatibility identity, digest and component
+/// inventory.
+struct ModelTree {
+    identity: gufo_cache::Identity,
+    digest: CompatibilityDigest,
+    components: Vec<ComponentDescriptor>,
+}
+
 /// A queue's completed job: release its pending handle, track the
-/// publication and attach it to the resident checkpoint or index it.
+/// publication and attach it to the resident checkpoint or index it in its
+/// selection's tree.
 #[allow(clippy::too_many_arguments)]
 fn persistence_completed(
     state: &Mutex<State>,
     store: &DiskStore,
     reclamation: &DiskReclamation,
     demotion: &Mutex<DemotionSlot>,
-    identity: &gufo_cache::Identity,
+    model: &ModelTree,
     disk_step: usize,
     id: CheckpointId,
     success: bool,
@@ -2360,15 +2552,19 @@ fn persistence_completed(
         was
     };
     let mut tokens = 0;
+    let mut partition = None;
     for checkpoint in &mut state.pending {
         if let Some(c) = checkpoint.take_if(|c| c.id() == id) {
             tokens = c.tokens().len();
+            partition =
+                SelectionPartitions::digest_of(&model.identity, &model.digest, c.compatibility());
         }
     }
     let mut completed = None;
     for capture in &mut state.pending_durable {
         if let Some(c) = capture.take_if(|c| c.manifest.checkpoint == id) {
             tokens = c.manifest.tokens.len();
+            partition = Some(c.manifest.compatibility);
             completed = Some(c);
         }
     }
@@ -2402,6 +2598,20 @@ fn persistence_completed(
         );
         return;
     }
+    if state.catalog.is_none() {
+        return;
+    }
+    // Rejoin its selection's partition before tracking: one pruned while
+    // the write was queued registers again. When that does not fit, the
+    // publication stays untracked, as after a failed track, and restart
+    // recovers it.
+    let tree = match partition
+        .map(|partition| state.join(&model.identity, &model.digest, &model.components, &partition))
+    {
+        Some(Ok(tree)) => tree,
+        Some(Err(_)) => return,
+        None => None,
+    };
     let Some(catalog) = state.catalog.as_mut() else {
         return;
     };
@@ -2474,8 +2684,14 @@ fn persistence_completed(
     let count = count as usize;
     let index = state.retention.index_mut();
     let tokens = description.tokens();
-    let query = PrefixQuery::new(identity.clone(), &tokens, description.manifest().input.clone());
-    let found = index.lookup(&query).unwrap_or_default();
+    let compatibility = tree.as_ref().map(|tree| tree.identity(&model.identity));
+    let found = compatibility
+        .map(|compatibility| {
+            let input = description.manifest().input.clone();
+            index.lookup(&PrefixQuery::new(compatibility.clone(), &tokens, input))
+        })
+        .and_then(|found| found.ok())
+        .unwrap_or_default();
     let mut attached = false;
     for candidate in &found.candidates {
         if candidate.checkpoint.as_ref().is_some_and(|c| c.id() == id) {
@@ -2483,8 +2699,8 @@ fn persistence_completed(
             attached = true;
         }
     }
-    if !attached {
-        let _ = index.insert_durable(identity, description.clone(), 0);
+    if !attached && let Some(compatibility) = compatibility {
+        let _ = index.insert_durable(compatibility, description.clone(), 0);
     }
     let prior = found
         .candidates
@@ -2646,6 +2862,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             write_wakes: 0,
             queued_sequence: 0,
             handed_over: Vec::new(),
+            selections: None,
         }));
         let demotion = Arc::new(Mutex::new(DemotionSlot::default()));
         let writer_idle_changed = Arc::new(Signal::new());
@@ -2894,16 +3111,26 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 for durable in store.entries() {
                     let manifest = durable.manifest();
                     ExecutionHistory::observe_durable_id(manifest.checkpoint)?;
-                    if manifest.compatibility != digest {
+                    // The model's checkpoints and its selections' (Gufo
+                    // #1536), each in its own tree.
+                    let Some(tree) = st.join(
+                        &identity,
+                        &digest,
+                        resources.adapter.components(),
+                        &manifest.compatibility,
+                    )?
+                    else {
                         continue;
-                    }
+                    };
                     // The store holds no recovered tokens: rebuild each from
                     // the catalog's trie, one checkpoint at a time.
                     let id = manifest.checkpoint;
+                    let compatibility = tree.identity(&identity);
                     let index = st.retention.index_mut();
                     catalog.visit_tokens(id, &mut |tokens| {
                         if let Some(description) = catalog.find(id) {
-                            let _ = index.insert_durable_tokens(&identity, description, tokens, 0);
+                            let _ =
+                                index.insert_durable_tokens(compatibility, description, tokens, 0);
                         }
                     })?;
                 }
@@ -2957,7 +3184,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             }
             let idle_state = state.clone();
             let completed_state = state.clone();
-            let completed_identity = identity.clone();
+            let completed_model = ModelTree {
+                identity: identity.clone(),
+                digest,
+                components: resources.adapter.components().to_vec(),
+            };
             let completed_store = store.clone();
             let reclaim_state = state.clone();
             let reclamation = Arc::new(DiskReclamation {
@@ -2997,7 +3228,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     &completed_store,
                     &completed_reclamation,
                     &completed_demotion,
-                    &completed_identity,
+                    &completed_model,
                     completed_step,
                     id,
                     success,
@@ -3196,6 +3427,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             None,
             0,
             true,
+            &RequestLora::default(),
         )
     }
 
@@ -3218,6 +3450,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// does not continue another session's idle live frontier in place,
     /// which it would discard on release, unless it takes that frontier's
     /// slot cold anyway or its reservation was credited with it.
+    ///
+    /// An adapted request (`lora`, Gufo #1536) registers its selection's
+    /// partition and looks up, restores, captures and keeps its frontier
+    /// there alone, keyed by its selection's inputs; the lease installs the
+    /// selection, or stock, on the state after its prompt context.
     #[allow(clippy::too_many_arguments)]
     pub fn acquire_claiming(
         &self,
@@ -3232,21 +3469,22 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         state: Option<StateClaim<'_>>,
         waited_checkpoint: u64,
         capture: bool,
+        lora: &RequestLora,
     ) -> Result<Option<ComponentLease<R>>> {
         let is_cancelled = || cancelled.is_some_and(|check| check());
         if is_cancelled() {
             return Ok(None);
         }
         let shared = &self.shared;
-        let input = inputs(prompt.len(), context.as_deref())?;
+        let input = request_inputs(prompt.len(), context.as_deref(), lora)?;
         let (claim, pinned_slot) = match state {
             Some(StateClaim { tokens, reservation, pinned_slot }) => {
                 (Some((tokens, reservation)), Some(pinned_slot))
             }
             None => (None, None),
         };
-        let Some((found, index, mut live, reply_starts, reply_ends, common, history)) = self
-            .select_entry(
+        let Some((found, index, mut live, reply_starts, reply_ends, common, history, adapted)) =
+            self.select_entry(
                 prompt,
                 &input,
                 reuse,
@@ -3256,6 +3494,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 waited_checkpoint,
                 pinned_slot,
                 capture,
+                lora.selection(),
             )?
         else {
             return Ok(None);
@@ -3297,6 +3536,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             slot: Some(slot),
             history,
             input,
+            adapted,
             prompt: prompt.to_vec(),
             cached: 0,
             restored: 0,
@@ -3344,6 +3584,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             reply_ends,
             common,
             context,
+            lora,
             reuse,
             cancelled,
             stop_at_eos,
@@ -3358,7 +3599,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// worth it ([`Shared::await_writes`]), then selects again. A request
     /// whose reservation pinned a slot ([`SlotPin`]) takes that one, which
     /// no other request takes meanwhile, and lets go of the pin (Gufo
-    /// #1716).
+    /// #1716). A non-empty `selection` registers its partition first and
+    /// selects in its tree; the entry and the returned partition keep it.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn select_entry(
         &self,
@@ -3371,6 +3613,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         waited_checkpoint: u64,
         pinned_slot: Option<&mut Option<SlotPin>>,
         capture: bool,
+        selection: &[u8],
     ) -> Result<
         Option<(
             PrefixLookup,
@@ -3380,12 +3623,20 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             Vec<usize>,
             usize,
             Option<ExecutionHistory>,
+            Option<Arc<Partition>>,
         )>,
     > {
         let shared = &self.shared;
         let cancelled = || cancellation.is_some_and(|check| check());
         let pinned = pinned_slot.as_deref().and_then(Option::as_ref).map(|pin| pin.slot);
         let mut guard = lock(&shared.state);
+        let adapted = if selection.is_empty() {
+            None
+        } else {
+            let digest = SelectionPartitions::digest_for(&shared.digest, selection);
+            Some(shared.register(&mut guard, &digest)?)
+        };
+        let compatibility = shared.compatibility(adapted.as_deref());
         let mut awaited = false;
         let (found, index, live, common) = loop {
             // A frontier capture after a commit runs alone on the device;
@@ -3402,7 +3653,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 catalog.reconcile(st.retention.index_mut());
             }
             let found = st.index().lookup(&PrefixQuery {
-                compatibility: shared.identity.clone(),
+                compatibility: compatibility.clone(),
                 tokens: prompt,
                 input: input.clone(),
                 stable_prefix_tokens: stable as Rows,
@@ -3413,7 +3664,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             let mut common = 0;
             if reuse && found.selected.is_none() {
                 common = st.index().common_prefix_tokens(&PrefixQuery {
-                    compatibility: shared.identity.clone(),
+                    compatibility: compatibility.clone(),
                     tokens: prompt,
                     input: input.clone(),
                     stable_prefix_tokens: 0,
@@ -3454,7 +3705,11 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 let has_checkpoint = |entry: &Entry, minimum: usize| {
                     st.index()
                         .has_checkpoint(
-                            &shared.query(&entry.live_tokens, entry.live_input.clone()),
+                            &shared.query(
+                                shared.compatibility(entry.adapted.as_deref()),
+                                &entry.live_tokens,
+                                entry.live_input.clone(),
+                            ),
                             minimum as Rows,
                         )
                         .unwrap_or(false)
@@ -3554,7 +3809,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             }
             // Waiting is optional: without a lookup or estimate, proceed.
             let query = PrefixQuery {
-                compatibility: shared.identity.clone(),
+                compatibility: compatibility.clone(),
                 tokens: prompt,
                 input: input.clone(),
                 stable_prefix_tokens: stable as Rows,
@@ -3587,6 +3842,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let entry = &mut st.entries[index];
         entry.busy = true;
         entry.used = clock;
+        entry.adapted = adapted.clone();
         if live.is_none() {
             entry.branch = Some(Arc::new(0));
             entry.durable = None;
@@ -3600,7 +3856,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             (Vec::new(), Vec::new())
         };
         let history = entry.history.take();
-        Ok(Some((found, index, live, reply_starts, reply_ends, common, history)))
+        Ok(Some((found, index, live, reply_starts, reply_ends, common, history, adapted)))
     }
 
     /// When the checkpoint [`acquire`](Self::acquire) would select for
@@ -3610,24 +3866,27 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// would take free pages the host keeps
     /// ([`gufo_mem::host_free_floor_bytes`]), or when the restore would
     /// take `beside_after` or longer: the caller then copies it beside
-    /// running work ([`RestoreRunner`]), which reads it there.
+    /// running work ([`RestoreRunner`]), which reads it there. Only the
+    /// tree of `lora`'s selection counts (Gufo #1536).
     pub fn warm_disk(
         &self,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         stable: usize,
         beside_after: std::time::Duration,
     ) -> Option<Arc<AtomicBool>> {
         let shared = &self.shared;
         let disk = shared._disk.clone()?;
         shared.streaming.as_ref()?;
-        let input = inputs(prompt.len(), context).ok()?;
+        let input = request_inputs(prompt.len(), context, lora).ok()?;
         let (id, boundary, bytes) = {
             let state = lock(&shared.state);
+            let compatibility = shared.tree_of(&state, lora.selection())?;
             let found = state
                 .index()
                 .lookup(&PrefixQuery {
-                    compatibility: shared.identity.clone(),
+                    compatibility: compatibility.clone(),
                     tokens: prompt,
                     input,
                     stable_prefix_tokens: stable as Rows,
@@ -3727,31 +3986,41 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
 
     /// A disk job writing a prefix of the prompt much deeper than any
     /// restorable boundary; admission may wait for it. A nonzero checkpoint
-    /// ID follows that one job.
+    /// ID follows that one job. Only jobs of `lora`'s selection count, also
+    /// once its tree is gone; their digests are compared before their
+    /// inputs (Gufo #1536).
     pub fn pending_publication(
         &self,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         checkpoint_id: u64,
     ) -> Option<PendingPublication> {
         let shared = &self.shared;
         shared.queue.as_ref()?;
-        let input = inputs(prompt.len(), context).ok()?;
+        let input = request_inputs(prompt.len(), context, lora).ok()?;
         let alignment = shared.alignment();
+        let digest = SelectionPartitions::digest_for(&shared.digest, lora.selection());
         let state = lock(&shared.state);
-        let found = state
-            .index()
-            .lookup(&PrefixQuery {
-                compatibility: shared.identity.clone(),
-                tokens: prompt,
-                input: input.clone(),
-                stable_prefix_tokens: 0,
-                reuse: true,
-            })
-            .ok()?;
+        let found = match shared.identity_of(&state, &digest) {
+            Some(compatibility) => state
+                .index()
+                .lookup(&PrefixQuery {
+                    compatibility: compatibility.clone(),
+                    tokens: prompt,
+                    input: input.clone(),
+                    stable_prefix_tokens: 0,
+                    reuse: true,
+                })
+                .ok()?,
+            None => PrefixLookup::default(),
+        };
         let best = found.selected.as_ref().map_or(0, |s| s.boundary as usize);
         let mut selected: Option<PendingPublication> = None;
         for capture in state.pending_durable.iter().flatten() {
+            if capture.manifest.compatibility != digest {
+                continue;
+            }
             let id = capture.manifest.checkpoint.0;
             if checkpoint_id != 0 && id != checkpoint_id {
                 continue;
@@ -3786,18 +4055,25 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         selected
     }
 
+    /// The longest prefix of `prompt` an acquire could reuse in the tree of
+    /// `lora`'s selection, or with `common` the longest any record there
+    /// shares with it; 0 for an unregistered selection (Gufo #1536).
     pub fn cached_prefix_tokens(
         &self,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         common: bool,
     ) -> usize {
-        let Ok(input) = inputs(prompt.len(), context) else {
+        let Ok(input) = request_inputs(prompt.len(), context, lora) else {
             return 0;
         };
         let state = lock(&self.shared.state);
+        let Some(compatibility) = self.shared.tree_of(&state, lora.selection()) else {
+            return 0;
+        };
         let query = PrefixQuery {
-            compatibility: self.shared.identity.clone(),
+            compatibility: compatibility.clone(),
             tokens: prompt,
             input,
             stable_prefix_tokens: 0,
@@ -3823,7 +4099,10 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// `max_tokens`. A `context` that is not tokenization independent is
     /// replaced by its [`realigned`](PromptContext::realigned) copy, and the
     /// rewrite needs one whose inputs match the frontier's (Gufo #1539,
-    /// #1610). Returns whether the prompt changed.
+    /// #1610). Only frontiers that ran `selection`
+    /// ([`RequestLora::selection`], empty for stock) qualify, and a
+    /// non-empty one stands for an independent context's inputs (Gufo
+    /// #1536). Returns whether the prompt changed.
     pub fn align_to_live_frontier(
         &self,
         prompt: &mut Vec<Token>,
@@ -3831,15 +4110,37 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         stable: &mut usize,
         max_tokens: usize,
         trimmed: bool,
+        selection: &[u8],
     ) -> bool {
         let shared = &self.shared;
         let state = lock(&shared.state);
         // A context that holds no token positions follows any tokenization;
-        // others move their inputs through `realigned` (Gufo #1539).
+        // others move their inputs through `realigned` (Gufo #1539). An
+        // adapter selection's identity covers the whole prompt, so it needs
+        // an independent context.
         let independent = context.as_deref().is_none_or(|context| {
             context.tokenization_independent() && context.cache_identity().is_empty()
         });
+        if !independent && !selection.is_empty() {
+            return false;
+        }
+        // Only the prompt's selection's frontiers count, live or retained:
+        // other selections ran other states. An unregistered selection has
+        // none.
+        let Some(compatibility) = shared.tree_of(&state, selection) else {
+            return false;
+        };
+        let same_tree = |entry: &Entry| {
+            std::ptr::eq(shared.compatibility(entry.adapted.as_deref()), compatibility)
+        };
         let movable = if independent { None } else { context.as_deref() };
+        let inputs_of = |count: usize, moved: Option<&R::PromptContext>| {
+            if independent {
+                Ok(CacheInput::plain(count as Rows, selection.to_vec()))
+            } else {
+                inputs(count, moved)
+            }
+        };
         // The rewritten prompt and context of the deepest frontier so far.
         let mut selected: Vec<Token> = Vec::new();
         let mut selected_context: Option<Arc<R::PromptContext>> = None;
@@ -3848,7 +4149,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         // retry does. Rewriting it to an older frontier's tokens would only
         // change what the identical request samples.
         let mut covered = false;
-        let Ok(prompt_inputs) = inputs(prompt.len(), movable) else {
+        let Ok(prompt_inputs) = inputs_of(prompt.len(), movable) else {
             return false;
         };
         let original: &[Token] = prompt;
@@ -3951,9 +4252,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     }
                 }
             };
-            let Ok(aligned_inputs) =
-                inputs(aligned.len(), if independent { None } else { moved.as_deref() })
-            else {
+            let Ok(aligned_inputs) = inputs_of(aligned.len(), moved.as_deref()) else {
                 return;
             };
             if inside {
@@ -3961,7 +4260,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                 // hold a later image: the checkpoint at the cut checks the
                 // inputs reused (Gufo #1725, #1726).
                 let query = PrefixQuery {
-                    compatibility: shared.identity.clone(),
+                    compatibility: compatibility.clone(),
                     tokens: frontier,
                     input: aligned_inputs.through(frontier.len() as Rows),
                     stable_prefix_tokens: 0,
@@ -3983,7 +4282,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         };
         for entry in &state.entries {
             let frontier = &entry.live_tokens;
-            if entry.live.is_none() || entry.busy || frontier.is_empty() {
+            if entry.live.is_none() || entry.busy || frontier.is_empty() || !same_tree(entry) {
                 continue;
             }
             let edges = if trimmed {
@@ -3998,7 +4297,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         // edges, as when a cancelled stream continued it. Otherwise only
         // byte-identical text may be rewritten, as after a cold assignment
         // or a restart. A checkpoint carries its images' identity.
-        state.index().visit_generated(&shared.identity, &mut |frontier, input| {
+        state.index().visit_generated(compatibility, &mut |frontier, input| {
             let edges = state
                 .entries
                 .iter()
@@ -4006,6 +4305,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     trimmed
                         && entry.live.is_some()
                         && !entry.busy
+                        && same_tree(entry)
                         && entry.live_tokens.starts_with(frontier)
                 })
                 .map_or(TrimEdges { starts: &[], ends: &[] }, |entry| TrimEdges {
@@ -4224,8 +4524,9 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     }
 
     /// Reserves `bytes` of shared state for `prompt` (`ReserveState`, Gufo
-    /// #1716). With `reuse`, the idle live frontier `prompt` continues, as
-    /// the prefix lookup with the stable boundary `stable` selects it, is
+    /// #1716). With `reuse`, the idle live frontier `prompt` continues in the
+    /// tree of `lora`'s selection (Gufo #1536), as the prefix lookup with the
+    /// stable boundary `stable` selects it, is
     /// credited with what it holds and pinned ([`SlotPin`]): only the growth
     /// beyond it is reserved, and neither reclaim nor another request takes
     /// that slot before this request's acquire does. Other sessions' state
@@ -4240,6 +4541,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         bytes: usize,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         write_wait: Duration,
         reuse: bool,
         stable: usize,
@@ -4269,25 +4571,22 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             if let Some(catalog) = st.catalog.as_mut() {
                 catalog.reconcile(st.retention.index_mut());
             }
-            let continues = if reuse {
-                inputs(prompt.len(), context)
-                    .ok()
-                    .and_then(|input| {
-                        st.index()
-                            .lookup(&PrefixQuery {
-                                compatibility: shared.identity.clone(),
-                                tokens: prompt,
-                                input,
-                                stable_prefix_tokens: lookup_stable as Rows,
-                                reuse: true,
-                            })
-                            .ok()
-                    })
-                    .and_then(|found| found.selected.and_then(|selected| selected.live))
-                    .map(|live| live.slot.0 as usize - 1)
-            } else {
-                None
-            };
+            let compatibility = if reuse { shared.tree_of(st, lora.selection()) } else { None };
+            let continues = compatibility
+                .and_then(|compatibility| {
+                    let input = request_inputs(prompt.len(), context, lora).ok()?;
+                    st.index()
+                        .lookup(&PrefixQuery {
+                            compatibility: compatibility.clone(),
+                            tokens: prompt,
+                            input,
+                            stable_prefix_tokens: lookup_stable as Rows,
+                            reuse: true,
+                        })
+                        .ok()
+                })
+                .and_then(|found| found.selected.and_then(|selected| selected.live))
+                .map(|live| live.slot.0 as usize - 1);
             if let Some(slot) = continues
                 && !st.entries[slot].busy
                 && !st.entries[slot].reserved
@@ -4335,6 +4634,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                         bytes,
                         prompt,
                         context,
+                        lora,
                         write_wait,
                         reuse,
                         lookup_stable,
@@ -4365,6 +4665,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     needed,
                     prompt,
                     context,
+                    lora,
                     write_wait,
                     reuse,
                     lookup_stable,
@@ -4385,8 +4686,8 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
     /// shared budget (`ReclaimState`): first pages mapped past each
     /// session's need (no state lost), then the live frontiers of idle
     /// sessions, the cheapest to lose first, never the one `prompt` would
-    /// continue with `reuse` (looked up with the stable boundary `stable`)
-    /// nor a pinned one ([`SlotPin`]). Unmapping waits for the device: call
+    /// continue with `reuse` (looked up in the tree of `lora`'s selection
+    /// with the stable boundary `stable`) nor a pinned one ([`SlotPin`]). Unmapping waits for the device: call
     /// it where no model work is in flight (the scheduler, between work
     /// units). Returns whether `bytes` can be charged now.
     ///
@@ -4403,6 +4704,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         bytes: usize,
         prompt: &[Token],
         context: Option<&R::PromptContext>,
+        lora: &RequestLora,
         write_wait: Duration,
         reuse: bool,
         stable: usize,
@@ -4486,25 +4788,22 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
         let mut order: Vec<(usize, Option<Instant>, ColdRank)> = {
             let mut guard = lock(&shared.state);
             let st = &mut *guard;
-            let keep = if reuse {
-                inputs(prompt.len(), context)
-                    .ok()
-                    .and_then(|input| {
-                        st.index()
-                            .lookup(&PrefixQuery {
-                                compatibility: shared.identity.clone(),
-                                tokens: prompt,
-                                input,
-                                stable_prefix_tokens: stable.min(prompt.len()) as Rows,
-                                reuse: true,
-                            })
-                            .ok()
-                    })
-                    .and_then(|found| found.selected.and_then(|selected| selected.live))
-                    .map(|live| live.slot.0 as usize - 1)
-            } else {
-                None
-            };
+            let compatibility = if reuse { shared.tree_of(st, lora.selection()) } else { None };
+            let keep = compatibility
+                .and_then(|compatibility| {
+                    let input = request_inputs(prompt.len(), context, lora).ok()?;
+                    st.index()
+                        .lookup(&PrefixQuery {
+                            compatibility: compatibility.clone(),
+                            tokens: prompt,
+                            input,
+                            stable_prefix_tokens: stable.min(prompt.len()) as Rows,
+                            reuse: true,
+                        })
+                        .ok()
+                })
+                .and_then(|found| found.selected.and_then(|selected| selected.live))
+                .map(|live| live.slot.0 as usize - 1);
             let mut order = Vec::new();
             for i in 0..st.entries.len() {
                 let Some(account) = &shared.accounts[i] else {
@@ -4639,6 +4938,8 @@ struct FrontierTask<R: TextModelRunner> {
     index: usize,
     location: BorrowedLocation,
     input: CacheInput,
+    /// The lease's adapter selection; `None` for stock.
+    adapted: Option<Arc<Partition>>,
     prompt: Vec<Token>,
     stable: usize,
     cached: usize,
@@ -4673,6 +4974,7 @@ impl<R: TextModelRunner> FrontierTask<R> {
             slot: Some(slot),
             history,
             input: self.input,
+            adapted: self.adapted,
             prompt: self.prompt,
             cached: self.cached,
             restored: 0,
@@ -4736,6 +5038,8 @@ pub struct ComponentLease<R: TextModelRunner> {
     /// The entry's execution history while this lease holds the slot.
     history: Option<ExecutionHistory>,
     input: CacheInput,
+    /// The request's adapter selection (Gufo #1536); `None` for stock.
+    adapted: Option<Arc<Partition>>,
     prompt: Vec<Token>,
     cached: usize,
     restored: usize,
@@ -4842,7 +5146,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         protected: &'a [CheckpointId],
     ) -> RetentionRequest<'a> {
         let mut retain = retention_request(
-            &self.shared.identity,
+            self.shared.compatibility(self.adapted.as_deref()),
             &self.input,
             self.prompt.len(),
             tokens,
@@ -4930,6 +5234,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         reply_ends: Vec<usize>,
         common: usize,
         context: Option<Arc<R::PromptContext>>,
+        lora: &RequestLora,
         reuse: bool,
         cancelled: Option<&CancellationCheck>,
         stop_at_eos: bool,
@@ -4942,6 +5247,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             state.set_cancellation_check(cancelled.cloned());
             state.set_stop_at_eos(stop_at_eos)?;
             runner.set_prompt_context(state, context.as_ref())?;
+            lora.install(&*runner, state)?;
         }
         let started = Instant::now();
         // Cold acquisition has already reset the slot. Only an attempted
@@ -5064,14 +5370,16 @@ impl<R: TextModelRunner> ComponentLease<R> {
             self.history = Some(ExecutionHistory::cold(
                 &shared.ledger,
                 adapter.components(),
-                shared.identity.clone(),
+                shared.compatibility(self.adapted.as_deref()).clone(),
             )?);
         }
-        // Restore and reset may clear the attachment; install it again.
+        // Restore and reset may clear the attachment; install it, and this
+        // request's selection, again.
         let cached = self.cached;
         {
             let state = self.state_mut()?;
             runner.set_prompt_context(state, context.as_ref())?;
+            lora.install(&*runner, state)?;
             runner.reconcile_state(state, cached)?;
         }
         self.restore_time = if self.restored != 0 { elapsed_ms(started) } else { 0.0 };
@@ -5476,7 +5784,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         });
         let restored = streaming.restore_with(
             id,
-            shared.digest,
+            shared.partition_digest(self.adapted.as_deref()),
             adapter.as_ref(),
             slot.execution()?,
             &mut timing,
@@ -5508,7 +5816,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         self.history = Some(ExecutionHistory::restored_unshared(
             &shared.ledger,
             adapter.components(),
-            shared.identity.clone(),
+            shared.compatibility(self.adapted.as_deref()).clone(),
         )?);
         let mut guard = lock(&shared.state);
         if let Some(catalog) = guard.catalog.as_mut() {
@@ -5523,7 +5831,11 @@ impl<R: TextModelRunner> ComponentLease<R> {
         state
             .index()
             .has_checkpoint(
-                &shared.query(tokens, at(&self.input, tokens.len())),
+                &shared.query(
+                    shared.compatibility(self.adapted.as_deref()),
+                    tokens,
+                    at(&self.input, tokens.len()),
+                ),
                 tokens.len() as Rows,
             )
             .unwrap_or(false)
@@ -5560,7 +5872,13 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // persistence, which then refuses the write.
         if !shared.ram_enabled
             && purpose != SnapshotPurpose::BranchPoint
-            && shared.within_disk_step(tokens, &at(&self.input, tokens.len())).unwrap_or(false)
+            && shared
+                .within_disk_step(
+                    tokens,
+                    &at(&self.input, tokens.len()),
+                    &shared.partition_digest(self.adapted.as_deref()),
+                )
+                .unwrap_or(false)
         {
             return false;
         }
@@ -5739,7 +6057,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
         }
         let capture_tokens = self.capture_tokens.clone();
         let mut retain = retention_request(
-            &shared.identity,
+            shared.compatibility(self.adapted.as_deref()),
             &self.input,
             self.prompt.len(),
             &capture_tokens,
@@ -6086,7 +6404,13 @@ impl<R: TextModelRunner> ComponentLease<R> {
         let capture_input = at(&self.input, capture_tokens.len().min(self.prompt.len()));
         if !self.generated_frontier
             && self.purpose != SnapshotPurpose::BranchPoint
-            && shared.within_disk_step(&capture_tokens, &capture_input).unwrap_or(false)
+            && shared
+                .within_disk_step(
+                    &capture_tokens,
+                    &capture_input,
+                    &shared.partition_digest(self.adapted.as_deref()),
+                )
+                .unwrap_or(false)
         {
             return Ok(None);
         }
@@ -6241,7 +6565,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 (None, Some(ancestor)) => ancestor.manifest().lineage,
                 (None, None) => self.history()?.lineage(),
             },
-            compatibility: shared.digest,
+            compatibility: shared.partition_digest(self.adapted.as_deref()),
             input: capture_input.clone(),
             tokens: capture_tokens.clone(),
             components: Vec::with_capacity(descriptors.len()),
@@ -6588,7 +6912,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
             Err(_) => snapshot.bytes,
         };
         let mut retain = retention_request(
-            &shared.identity,
+            shared.compatibility(self.adapted.as_deref()),
             &self.input,
             self.prompt.len(),
             &tokens,
@@ -6719,12 +7043,13 @@ impl<R: TextModelRunner> ComponentLease<R> {
         // allocation, such as a full ledger, reclaims retained records until
         // the record fits, then leaves the frontier unindexed rather than
         // failing the reply.
+        let compatibility = shared.compatibility(self.adapted.as_deref());
         let index_live = |state: &mut State, index: usize| {
             let entry = &state.entries[index];
             let frontier = LiveFrontier {
                 location,
                 tokens: entry.live_tokens.clone(),
-                compatibility: shared.identity.clone(),
+                compatibility: compatibility.clone(),
                 input: entry.live_input.clone(),
                 positions: positions.clone(),
                 available: true,
@@ -6804,6 +7129,7 @@ impl<R: TextModelRunner> ComponentLease<R> {
                 index: self.index,
                 location,
                 input: self.input.clone(),
+                adapted: self.adapted.clone(),
                 prompt: self.prompt.clone(),
                 stable: self.stable,
                 cached: self.cached,

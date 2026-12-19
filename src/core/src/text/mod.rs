@@ -4,6 +4,7 @@
 mod chat;
 mod error;
 mod host_budget;
+pub mod lora;
 mod runner;
 mod tool_dialect;
 

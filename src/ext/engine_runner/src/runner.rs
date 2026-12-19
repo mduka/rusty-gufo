@@ -1042,6 +1042,10 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         self.engine.poll_device()
     }
 
+    fn text_lora(&self) -> Option<&dyn text::lora::TextLoraCapability<Self::State>> {
+        crate::lora::text_lora(self)
+    }
+
     fn build_constraint_vocabulary(&self) -> Result<ConstraintVocabulary> {
         let tokenizer = self.engine.tokenizer();
         ConstraintVocabulary::new(tokenizer.vocab_size() as u32, |id| {

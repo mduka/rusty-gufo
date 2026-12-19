@@ -23,6 +23,11 @@
 //!   steps split into 4 layer groups with another session decoding between
 //!   them) restore to the logits, block and continuation of a prefill that
 //!   stopped there.
+//! - `adapted_interior_checkpoints` (`InteriorCheckpoint` of Gufo's
+//!   `tests/models/inkling2/text_lora_test.cpp`, #1964, #2070): an interior
+//!   checkpoint of a prefill under a generated expert-only adapter, and one
+//!   under an ablation vector fused into the post-convolutions, restores to
+//!   the logits and continuation of a prefill under it that stopped there.
 //!
 //! The prefill kernels add expert outputs with f32 atomics, so two identical
 //! prefills can differ in the last bits: comparisons are exact when a
@@ -44,14 +49,23 @@ use gufo_cache::{
     Adapter, ComponentId, ComponentKind, ComponentPosition, MutationGuard, Region, ResourceLedger,
     ResourceLimits, Rows,
 };
+use gufo_core::gguf::Gguf;
+use gufo_core::text::lora::{
+    TextAdapterKind, TextLoraRegistration, TextLoraSelection, TextLoraTerm, text_lora_multiplier,
+};
 use gufo_core::text::{TextModelRunner, TextPrefillPass, TextPrefillProgress, Token};
 use gufo_engine_runner::EngineSlot;
+use gufo_hip::MappedFile;
 use gufo_hip::cache_backing::{PinnedPages, TransferPool};
 use gufo_inkling2::engine::{
     CheckpointConsumer, Engine, ForwardProgress, PassCall, PrefillCheckpoint, Session,
 };
 use gufo_inkling2::runner::{Inkling2Engine, Inkling2HostRunner, RunnerOptions};
 use gufo_inkling2::state_layout::{KV_ROW_BYTES, StateLayout, UBATCH};
+use gufo_lora::fixture::{
+    ControlDirection, FactorFixture, TemporaryDirectory, text_lora_metadata, write_control_vector,
+    write_text_lora,
+};
 
 /// A slot of the host's runner and the adapter that moves its components.
 type Slot = EngineSlot<Inkling2Engine>;
@@ -837,4 +851,113 @@ fn in_pass_checkpoints() {
     }
     assert!(pauses >= 3 * 3, "expected 3 pauses per step, got {pauses}");
     eprintln!("PASS in-pass checkpoints: {} boundaries, {pauses} pauses", checkpoints.len());
+}
+
+/// The selections of `adapted_interior_checkpoints`: a generated adapter of
+/// every block's routed down projection (rank 16 on block 0, which tiles in
+/// prefill, rank 1 elsewhere), and an ablation vector of a seeded direction
+/// per block alone, which fuses into the post-convolutions.
+fn interior_selections(engine: &mut Engine, dir: &std::path::Path) -> [Arc<TextLoraSelection>; 2] {
+    let file = MappedFile::open(model_path()).unwrap();
+    let gguf = Gguf::parse(file.bytes()).unwrap();
+    let arch = String::from_utf8_lossy(gguf.string("general.architecture").unwrap()).into_owned();
+    let mut metadata = text_lora_metadata(&arch);
+    metadata.add_f32("adapter.lora.alpha", 0.000_976_562_5);
+    let mut factors = Vec::new();
+    for block in 0..24u64 {
+        let rank = if block == 0 { 16 } else { 1 };
+        let name = format!("blk.{block}.ffn_down_exps.weight");
+        factors.push(FactorFixture::new(&format!("{name}.lora_a"), &[1152, rank, 128]));
+        factors.push(FactorFixture::new(&format!("{name}.lora_b"), &[rank, 2304, 128]));
+    }
+    let experts = dir.join("experts.gguf");
+    write_text_lora(&experts, &metadata, &factors, 3104);
+    let directions: Vec<_> = (0..24)
+        .map(|block| {
+            let values =
+                (0..2304).map(|i| if (i * 7 + block * 13) % 97 == 0 { 0.5 } else { 0.0 }).collect();
+            ControlDirection::new(&format!("direction.{block}"), values)
+        })
+        .collect();
+    let vector = dir.join("steering.gguf");
+    write_control_vector(&vector, &directions, "controlvector", Some(&arch), 24);
+    let term = |registration: &TextLoraRegistration| TextLoraTerm {
+        handle: Arc::clone(&registration.handle),
+        scale: 1.0,
+        multipliers: registration
+            .ranks
+            .iter()
+            .map(|&rank| text_lora_multiplier(1.0, registration.alpha, rank).unwrap())
+            .collect(),
+    };
+    let lora = engine.register_lora(experts.to_str().unwrap()).unwrap();
+    let steering = engine
+        .register_steering(vector.to_str().unwrap(), TextAdapterKind::SteeringAblation)
+        .unwrap();
+    [Arc::new(vec![term(&lora)]), Arc::new(vec![term(&steering)])]
+}
+
+/// Part 5: an in-pass checkpoint captures the routed tail's history from
+/// the adapted pair rows, or the steered writes of a fused steering
+/// selection; restoring it under the same selection equals a prefill
+/// stopped there.
+#[test]
+fn adapted_interior_checkpoints() {
+    const PROMPT: usize = 600;
+    const BOUNDARY: usize = 300;
+    let mut f = fixture();
+    let noise = f.noise();
+    let directory = TemporaryDirectory::new("gufo-inkling2-cache-lora");
+    let selections = interior_selections(&mut f.engine(), directory.path());
+    let prompt = f.prompt_tokens(PROMPT);
+    let cont: Vec<i32> = f.ids[PROMPT..PROMPT + 24].to_vec();
+    assert!(f.engine().can_capture_in_pass(0, PROMPT, BOUNDARY), "boundary not capturable");
+    let stopped = |f: &Fixture, selection: Option<&Arc<TextLoraSelection>>| {
+        let mut slot = f.slot();
+        f.engine().install_lora(session(&mut slot), selection.cloned()).unwrap();
+        f.prefill(&mut slot, &prompt[..BOUNDARY], 0);
+        let mut logits = f.logits(&mut slot);
+        logits.extend(f.run(&mut slot, &cont));
+        logits
+    };
+    let stock = stopped(&f, None);
+    for (selection, what) in selections.iter().zip(["expert adapter", "fused ablation"]) {
+        let want = stopped(&f, Some(selection));
+        assert!(!same(&want, &stock, noise), "the {what} changed nothing");
+        let mut source = f.slot();
+        f.engine().install_lora(session(&mut source), Some(Arc::clone(selection))).unwrap();
+        let pass = TextPrefillPass {
+            prompt: &prompt,
+            offset: 0,
+            max_input_tokens: PROMPT,
+            boundaries: &[BOUNDARY],
+            ..TextPrefillPass::default()
+        };
+        let mut progress = f.runner.begin_prefill(&mut source, pass).unwrap();
+        let mut checkpoint = None;
+        loop {
+            match progress {
+                TextPrefillProgress::Boundary(0) => {
+                    checkpoint = Some(f.capture(&mut source));
+                    progress = f.runner.resume_prefill(&mut source).unwrap();
+                }
+                TextPrefillProgress::Paused => {
+                    progress = f.runner.resume_prefill(&mut source).unwrap();
+                }
+                TextPrefillProgress::Done(step) => {
+                    assert_eq!(step.consumed_tokens, PROMPT);
+                    break;
+                }
+                _ => panic!("unexpected prefill progress"),
+            }
+        }
+        let checkpoint = checkpoint.expect("the interior checkpoint was not delivered");
+        let mut restored = f.slot();
+        f.engine().install_lora(session(&mut restored), Some(Arc::clone(selection))).unwrap();
+        f.restore(&mut restored, &checkpoint);
+        let mut got = f.logits(&mut restored);
+        got.extend(f.run(&mut restored, &cont));
+        assert!(same(&got, &want, noise), "{what}: the restored checkpoint differs from prefill");
+    }
+    eprintln!("PASS adapted interior checkpoints at {BOUNDARY} of {PROMPT}");
 }

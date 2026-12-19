@@ -38,6 +38,8 @@ gufo-hip = { workspace = true, features = ["cache"] }
 gufo-json.workspace = true
 # The engine's kernels (engine).
 gufo-inkling2-kernels = { path = "kernels" }
+# Text adapters on the target (engine/lora).
+gufo-lora.workspace = true
 # The session state declaration (state_layout).
 gufo-mem.workspace = true
 memchr.workspace = true
@@ -46,6 +48,10 @@ sha2.workspace = true
 
 [dev-dependencies]
 gufo-engine-runner = { workspace = true, features = ["testing"] }
+# Generated adapters and control vectors (tests/text_lora.rs).
+gufo-lora = { workspace = true, features = ["testing"] }
+# The routed down launchers against each other (tests/route_lora.rs).
+gufo-lora-kernels.workspace = true
 # Reads the renderer's output back with the serving parser (tests/text.rs).
 gufo-serve.workspace = true
 

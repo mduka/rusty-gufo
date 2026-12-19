@@ -91,6 +91,32 @@ pub struct ContinuationTags {
     pub chat_template_reference_sha256: &'static str,
 }
 
+/// The trunk projections request adapters may target, in every trunk
+/// layer (`LoraSites`, Gufo #1538, #1681, #2039, #2040).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LoraSites {
+    /// Attention Q/K/V or the Gated DeltaNet QKV and gate.
+    pub mixer_in: bool,
+    /// `attn_output.weight` or `ssm_out.weight`.
+    pub mixer_out: bool,
+    /// `ffn_gate_shexp.weight` and `ffn_up_shexp.weight`.
+    pub shared_gate_up: bool,
+    /// `ffn_down_shexp.weight`.
+    pub shared_down: bool,
+    /// `ffn_down_exps.weight`, every routed expert.
+    pub routed_down: bool,
+}
+
+impl LoraSites {
+    pub fn any(&self) -> bool {
+        self.mixer_in
+            || self.mixer_out
+            || self.shared_gate_up
+            || self.shared_down
+            || self.routed_down
+    }
+}
+
 /// A `qwen4exp` model as the engine runs it (`ModelTraits`).
 pub trait ModelTraits: Debug + Send + Sync {
     /// The kernel geometry this model runs (a
@@ -186,5 +212,12 @@ pub trait ModelTraits: Debug + Send + Sync {
     /// its final proposal.
     fn mtp_alone_drop_probability(&self) -> f32 {
         0.0
+    }
+
+    /// The projections request adapters may target (`TextLoraSites`).
+    /// Default: none; a model opts in once its routes are qualified with
+    /// adapters.
+    fn text_lora_sites(&self) -> LoraSites {
+        LoraSites::default()
     }
 }

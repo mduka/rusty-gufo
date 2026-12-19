@@ -163,6 +163,25 @@ CPU evidence-refusal checks run with
 `python3 -m unittest discover -s tests/functional -p test_qwen_recovery.py`;
 they do not establish model correctness.
 
+Steering vectors (Gufo #1923) have a row-isolation check that owns its
+server. It writes random ablation and addition control vectors for the
+model's trunk, then requires toggled requests and concurrent pairs (stock
+beside steered, two steered requests, ablation beside addition) to reproduce
+each request's solo tokens and logprob bits, and steered requests to accept
+drafts when a drafter is loaded:
+
+```sh
+python3 tests/functional/steering_batches.py \
+  --output /tmp/steering-batches -- \
+  /path/to/production/gufo serve llm --model /path/to/qwen27b.gguf \
+  --speculative dflash2 --dflash-model /path/to/draft.gguf
+```
+
+Run it for each engine with steering vectors (in this tree Qwen3.8-27B; Gufo
+also runs it for qwen4exp and Inkling 2) when steering placement, adapter
+batching or the speculative paths change. Its CPU checks run with
+`python3 -m unittest discover -s tests/functional -p test_steering_batches.py`.
+
 Qwen 27B cancellation inside a prefill pass has a focused latency regression
 check. It disconnects both a cold prompt and a partially completed prompt,
 serves a short cached peer, then verifies retained work and resumed output:

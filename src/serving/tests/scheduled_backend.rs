@@ -439,13 +439,15 @@ fn prompts_without_tokens_return_empty_results() {
         .expect("complete");
     assert_eq!(result.prompt_tokens, 0);
 
-    // Without a prepared prompt, start_chat defers to a blocking chat.
-    assert!(
-        backend
-            .start_chat(&ChatRequest::default(), 4, &SamplingConfig::default(), None, false)
-            .expect("start")
-            .is_none()
-    );
+    // Without a prepared prompt, start_chat defers a chat that prepares
+    // again when waited (`DeferredChat`).
+    let mut deferred = backend
+        .start_chat(&ChatRequest::default(), 4, &SamplingConfig::default(), None, false)
+        .expect("start")
+        .expect("deferred chat");
+    let result = deferred.wait(None).expect("wait");
+    assert_eq!(result.prompt_tokens, 0);
+    assert!(result.text.is_empty());
 }
 
 #[test]

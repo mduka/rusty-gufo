@@ -46,6 +46,37 @@ impl Pass<'_> {
         ffn_down: Option<&Matrix>,
         pending: Option<GdnPending<'_>>,
     ) -> Result<()> {
+        self.linear_mixer(
+            l,
+            state,
+            rows,
+            layer,
+            n,
+            speculative,
+            projections_ready,
+            project_output,
+            ffn_down,
+            pending,
+        )?;
+        if project_output { self.steer_output(n, false) } else { Ok(()) }
+    }
+
+    /// The Gated DeltaNet of [`Pass::linear`] without the steering of its
+    /// output (`DefaultLinearAttention`).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_mixer(
+        &mut self,
+        l: &Linear,
+        state: &mut LinearState,
+        rows: &mut [RollbackRow],
+        layer: usize,
+        n: u32,
+        speculative: bool,
+        projections_ready: bool,
+        project_output: bool,
+        ffn_down: Option<&Matrix>,
+        pending: Option<GdnPending<'_>>,
+    ) -> Result<()> {
         let c = self.c().clone();
         let (r, w) = (self.row, self.w);
         let stream = self.ctx.stream;
@@ -68,11 +99,14 @@ impl Pass<'_> {
         if let Some(ssm_in) = &l.ssm_in {
             // Wide prefill convolves q|k|v in the projection's LDS tile; the
             // raw boundary rows stay available for the rolling history.
+            // Adapted input projections need the F32 rows the fused
+            // convolution keeps in its tile (Gufo #2039).
             if !projections_ready
                 && !speculative
                 && self.ctx.wide_projections(n)
                 && n <= self.ctx.max_batch
                 && self.ctx.dense_f16_route(ssm_in, n)
+                && !self.has_mixer_input_lora(true)
             {
                 self.ctx.prepare_half(at(&self.s.mixed, r * w.hidden), n, ssm_in.cols as usize)?;
                 let half = self.ctx.stage.x_half.slice(0..n as usize * ssm_in.cols as usize);
@@ -143,6 +177,9 @@ impl Pass<'_> {
             let z_len = z_part.len();
             self.ctx.dense_q(gate, &q, z_part.range(r * w.value..z_len))?;
         }
+        if !projections_ready && !convolved {
+            self.add_mixer_inputs(l.ssm_in.as_ref(), true, r, n, self.lora_regime(n))?;
+        }
         if project_output {
             self.prefetch(
                 n,
@@ -150,13 +187,18 @@ impl Pass<'_> {
                 Some((&l.out, PREFETCH_OUTPUT_BYTES)),
             )?;
         }
+        // An adapted output projection keeps rows the update reads: F32, or
+        // contiguous F16 rows, never only tiled Q8 rows (Gufo #1538).
+        let lora = if project_output { self.lora_at(Slot::MixerOut) } else { None };
+        let regime = self.lora_regime(n);
         // One activation precision across prefill chunk boundaries.
         let tiled =
             self.ctx.matrix_rows(n) && l.out.format() == GgmlType::Q8_0 && n <= self.ctx.max_batch;
         let half_output = tiled && matches!((l.out.rows, l.out.cols), (2560, 6144) | (2048, 4096));
         // Wide prefill shifts successive F16 rows off the 12 KiB pitch; the
         // F32 scratch has room for the slightly padded rows.
-        let half_stride = if half_output && n >= 1024 { l.out.cols + 32 } else { 0 };
+        let half_stride =
+            if half_output && lora.is_none() && n >= 1024 { l.out.cols + 32 } else { 0 };
         let row_split = self.ctx.matrix_rows(n) && !speculative;
         let (kh, vh, kernel, eps) =
             (c.ssm_num_k_heads, c.ssm_num_v_heads, c.ssm_conv_kernel, c.rms_eps);
@@ -256,7 +298,7 @@ impl Pass<'_> {
             && l.out.cols as usize == w.value
             && l.out.cols.is_multiple_of(512);
         let mut rows_slot = None;
-        if tiled && !half_output {
+        if tiled && !half_output && lora.is_none() {
             // The tiled kernel below writes its output projection's rows over
             // `x_q8t`, with or without that projection.
             self.ctx.stage.q8t_src = None;
@@ -560,7 +602,7 @@ impl Pass<'_> {
                 capture_count,
                 z_join.event,
             )
-        } else if tiled {
+        } else if tiled && lora.is_none() {
             k::gated_delta_net_q8(
                 stream,
                 qkv,
@@ -708,7 +750,7 @@ impl Pass<'_> {
         if !project_output {
             return Ok(());
         }
-        let out = at_mut(&mut self.s.block_out, r * w.hidden);
+        let mut out = at_mut(&mut self.s.block_out, r * w.hidden);
         if half_stride != 0 {
             let half = self
                 .s
@@ -738,20 +780,27 @@ impl Pass<'_> {
                 .slice(self.s.gdn_out.at(r * w.value))
                 .cast::<F16>()
                 .ok_or("misaligned F16 view")?;
-            return launched(
+            launched(
                 k::dense_f16_gemm(
                     stream,
                     l.out.view(),
                     half.range(0..n as usize * w.value),
-                    out.range(0..n as usize * w.hidden),
+                    out.reborrow().range(0..n as usize * w.hidden),
                     n as usize,
                     l.out.rows as usize,
                     l.out.cols as usize,
                 ),
                 "SSM output F16 GEMM failed",
-            );
+            )?;
+            if let Some(site) = lora {
+                self.ctx
+                    .lora
+                    .add_fp16(stream, site, half, out, n, regime, None)
+                    .map_err(launch_error("SSM output adapter"))?;
+            }
+            return Ok(());
         }
-        if tiled {
+        if tiled && lora.is_none() {
             return launched(
                 k::w8a8_gemm(
                     stream,
@@ -765,15 +814,19 @@ impl Pass<'_> {
                 "W8A8 GEMM failed",
             );
         }
+        let gdn_out = self.s.phase.slice(self.s.gdn_out.at(r * w.value));
         if let Some(slot) = rows_slot {
-            let q = self.ctx.record_q8(
-                slot,
-                self.s.phase.slice(self.s.gdn_out.at(r * w.value)),
-                n,
-                l.out.cols,
-            );
-            return self.ctx.dense_q(&l.out, &q, out);
+            let q = self.ctx.record_q8(slot, gdn_out, n, l.out.cols);
+            self.ctx.dense_q(&l.out, &q, out.reborrow())?;
+        } else {
+            self.ctx.dense(&l.out, gdn_out, out.reborrow(), n)?;
         }
-        self.ctx.dense(&l.out, self.s.phase.slice(self.s.gdn_out.at(r * w.value)), out, n)
+        if let Some(site) = lora {
+            self.ctx
+                .lora
+                .add(stream, site, gdn_out, out, n, regime, None)
+                .map_err(launch_error("SSM output adapter"))?;
+        }
+        Ok(())
     }
 }

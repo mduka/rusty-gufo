@@ -34,6 +34,41 @@ gets the model's native context of 1,048,576 tokens; the state of the eight
 full-attention layer visits takes 32 KiB per token and is mapped only as a
 conversation grows.
 
+## Text adapters
+
+Load a GGUF LoRA with `gufo serve llm --model "$MODEL" --lora adapter.gguf`,
+or a llama.cpp control vector with `--steering-ablation PATH:SCALE` or
+`--steering-addition PATH:SCALE` (Gufo #1537, #1978); add
+`--lora-init-without-apply` to start with stock defaults,
+and a request then selects the first file with `"lora":[{"id":0,"scale":1}]`
+([server guide](../../SERVER.md#text-adapters)). Inkling accepts
+`token_embd.weight`, `blk.N.attn_output.weight` and
+`blk.N.ffn_down_exps.weight` for physical blocks 0 to 23, at ranks 1 to 512;
+files that target other tensors are refused. Core blocks use their factors
+on all three passes. The target applies embedding updates before
+normalization and substitutes projected image rows afterward. Ablation
+removes the scaled component along each block's unit direction from its
+attention and expert writes on every pass; addition adds the scaled vector
+to its attention write.
+
+Adapted requests run eagerly. A selection of steering vectors alone, one
+per block, keeps the captured decode step, with its terms fused into the
+post-convolutions that read each write (captured apart from stock), and
+fuses them the same way in prefill (Gufo #2070). Requests decode together
+only with the same selection. In prefill, attention output pairs above
+rank 4 and routed expert down pairs use F16 matrix products with float32
+accumulation when both factors are stored as F16, the experts' per expert
+run (Gufo #1964); decode and the embedding keep float32 arithmetic. A step
+whose adapted logits are not finite fails with "adapted target produced
+nonfinite logits": in a step of several requests only the affected ones
+fail, and their state starts again; a prompt pass fails its request.
+DFlash2 keeps its own weights and drafts from the adapted target's
+features, which verifies its proposals; each selection keeps its own draft
+statistics, for the four most recent selections. Without a registered
+adapter a server reserves nothing for them; the first file adds a 128 KiB
+rank scratch that every session shares (Gufo reserves it in every session)
+and 25 KiB of steering scales.
+
 ## Images
 
 `--mmproj` loads the vision projector; without it, requests with images are

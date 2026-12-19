@@ -15,6 +15,13 @@ namespace {
 constexpr std::uint32_t kRollbackCapacity =
     static_cast<std::uint32_t>(std::size(RollbackRows{}.rows));
 
+/// The steering term of a combine's block output write: a null direction
+/// leaves the row unsteered.
+::gufo::hip::SteeringTerm Steer(const float* v, float coefficient,
+                                bool ablate) {
+  return {v, coefficient, ablate};
+}
+
 /// The tier takes `int` shapes.
 bool FitsInt(std::uint32_t value) {
   return value <= static_cast<std::uint32_t>(INT_MAX);
@@ -233,26 +240,42 @@ bool HcMixEpilogueQ8_1(const float* xn, const float* gate,
   return true;
 }
 
+void HcCombineSteered(float* res, const float* block_out, const float* inject,
+                      std::uint32_t inject_parts, const float* gamma, float* xn,
+                      std::uint32_t n_tokens, std::uint32_t hidden,
+                      std::uint32_t streams, float eps, hipStream_t stream,
+                      bool decode, const float* steer_v,
+                      float steer_coefficient, bool steer_ablate) {
+  HcCombine(res, block_out, inject, inject_parts, gamma, xn, n_tokens, hidden,
+            streams, eps, stream, decode,
+            Steer(steer_v, steer_coefficient, steer_ablate));
+}
+
 bool HcCombineQ8_1Rows(float* res, const float* block_out, const float* inject,
                        std::uint32_t inject_parts, const float* gamma,
                        float* xn, void* xn_rows, std::uint32_t n_tokens,
                        std::uint32_t hidden, std::uint32_t streams, float eps,
-                       hipStream_t stream) {
+                       const float* steer_v, float steer_coefficient,
+                       bool steer_ablate, hipStream_t stream) {
   if (!UnpaddedQ8(hidden * streams)) {
     return false;
   }
   return HcCombineQ8_1(res, block_out, inject, inject_parts, gamma, xn, xn_rows,
-                       n_tokens, hidden, streams, eps, stream);
+                       n_tokens, hidden, streams, eps, stream,
+                       Steer(steer_v, steer_coefficient, steer_ablate));
 }
 
 void HcCombineF16Plain(float* res, const float* block_out, const float* inject,
                        std::uint32_t inject_parts, const float* gamma,
                        __half* xn, void* xn_q8, std::uint32_t n_tokens,
                        std::uint32_t hidden, std::uint32_t streams, float eps,
-                       hipStream_t stream) {
+                       const float* steer_v, float steer_coefficient,
+                       bool steer_ablate, hipStream_t stream) {
   // Without `defer_w` the result only reports that nothing was deferred.
   (void)HcCombineF16(res, block_out, inject, inject_parts, gamma, xn, xn_q8,
-                     n_tokens, hidden, streams, eps, stream);
+                     n_tokens, hidden, streams, eps, stream, nullptr, nullptr,
+                     nullptr, nullptr,
+                     Steer(steer_v, steer_coefficient, steer_ablate));
 }
 
 bool HcCombineMoeF16Plain(float* res, const __half* expert_out,
@@ -263,13 +286,15 @@ bool HcCombineMoeF16Plain(float* res, const __half* expert_out,
                           __half* xn, void* xn_q8, std::uint32_t n_tokens,
                           std::uint32_t hidden, std::uint32_t streams,
                           float eps, void* res16, bool res16_in,
-                          hipStream_t stream) {
+                          const float* steer_v, float steer_coefficient,
+                          bool steer_ablate, hipStream_t stream) {
   return HcCombineMoeF16(res, expert_out, weights, shared_out, gate,
                          gate_stride, used, inject, inject_parts, gamma, xn,
                          xn_q8, n_tokens, hidden, streams, eps, stream, nullptr,
                          nullptr, nullptr, nullptr,
                          static_cast<std::uint16_t*>(res16),
-                         res16 != nullptr && res16_in);
+                         res16 != nullptr && res16_in,
+                         Steer(steer_v, steer_coefficient, steer_ablate));
 }
 
 bool SiluScaleQ8_1Rows(float* x, float scale, void* rows, std::uint32_t n,
@@ -291,12 +316,14 @@ bool SigmoidMulQ8_1Rows(float* x, const float* g, void* rows, std::uint32_t n,
   return SigmoidMulQ8_1(x, g, static_cast<std::size_t>(n) * k, rows, stream);
 }
 
-bool HcCombineF16Deferred(float* res, const float* block_out, float* inject,
+bool HcCombineF16Deferred(float* res, float* block_out, float* inject,
                           std::uint32_t inject_parts, const float* gamma,
                           __half* xn, void* xn_q8, std::uint32_t n_tokens,
                           std::uint32_t hidden, std::uint32_t streams,
                           float eps, float* defer_w, const float* inject_w,
-                          const void* res16, hipStream_t stream) {
+                          const void* res16, const float* steer_v,
+                          float steer_coefficient, bool steer_ablate,
+                          hipStream_t stream) {
   // Launches nothing unless the four-stream kernel defers; the plain
   // combine is hc_combine_f16.
   if (streams != 4 || hidden % 128 != 0 || hidden > 2560 ||
@@ -306,7 +333,8 @@ bool HcCombineF16Deferred(float* res, const float* block_out, float* inject,
   return HcCombineF16(res, block_out, inject, inject_parts, gamma, xn, xn_q8,
                       n_tokens, hidden, streams, eps, stream, defer_w,
                       inject_w != nullptr ? inject : nullptr, inject_w,
-                      static_cast<const std::uint16_t*>(res16));
+                      static_cast<const std::uint16_t*>(res16),
+                      Steer(steer_v, steer_coefficient, steer_ablate));
 }
 
 void ExpandRes16Rows(const void* src, float* dst, std::size_t count,
@@ -323,12 +351,15 @@ bool HcCombineMoeF16Prior(float* res, const __half* expert_out,
                           std::uint32_t hidden, std::uint32_t streams,
                           float eps, const float* prior_out,
                           const float* prior_w, const float* inject_w,
-                          void* res16, bool res16_in, hipStream_t stream) {
+                          void* res16, bool res16_in, const float* steer_v,
+                          float steer_coefficient, bool steer_ablate,
+                          hipStream_t stream) {
   return HcCombineMoeF16(
       res, expert_out, weights, shared_out, gate, gate_stride, used, inject,
       inject_parts, gamma, xn, xn_q8, n_tokens, hidden, streams, eps, stream,
       prior_out, prior_w, inject_w != nullptr ? inject : nullptr, inject_w,
-      static_cast<std::uint16_t*>(res16), res16 != nullptr && res16_in);
+      static_cast<std::uint16_t*>(res16), res16 != nullptr && res16_in,
+      Steer(steer_v, steer_coefficient, steer_ablate));
 }
 
 bool DenseF16GemmStrided(const void* w, const __half* x, float* out,

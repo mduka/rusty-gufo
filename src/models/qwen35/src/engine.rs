@@ -14,10 +14,12 @@ use std::sync::Arc;
 
 use gufo_core::sampling::{SamplerState, SamplingConfig};
 use gufo_core::text::CancellationCheck;
+use gufo_core::text::lora::TextLoraSelection;
 use gufo_hip::{
     CodeObjectLoad, DeviceBuffer, DeviceSlice, DeviceSliceMut, DeviceTensor, Event, F16,
     GraphCache, LaunchError, PinnedBuffer, Stream,
 };
+use gufo_lora::device::{DeviceLoraModel, DeviceLoraPlan, LORA_SCRATCH_FLOATS};
 use gufo_qwen_kernels as k;
 
 pub use crate::arena::MAX_WIDE_VERIFY_ROWS;
@@ -29,6 +31,7 @@ use crate::batch::{Row, decode_rows};
 use crate::config::ModelConfig;
 use crate::decode::{decode_step, split_k_attention};
 use crate::kv_copy;
+use crate::lora::{self, Adapted};
 use crate::prefill::{ChunkPass, PrefillError, reborrow};
 use crate::verify::{Item, verify_batch};
 use crate::weights::{Mixer, Weights};
@@ -272,6 +275,14 @@ pub struct Model {
     /// Storage for the rows a stopped prompt pass parks
     /// ([`PromptPass`]), lent to the pass while it waits.
     park: Option<DeviceBuffer<f32>>,
+    /// The loaded model's identity for its adapter registrations
+    /// (`DeviceLoraModel`).
+    lora_model: DeviceLoraModel,
+    /// The rank vectors of small-row updates (`kLoraScratchFloats`), shared
+    /// by every session since their passes run on this stream in turn;
+    /// allocated with the first registered LoRA adapter. Gufo reserves it in
+    /// every slot's state whether an adapter is registered or not.
+    lora_scratch: Option<DeviceBuffer<f32>>,
 }
 
 /// `GpuSamplingWorkspace`: the adjusted and sorted logits, their token IDs,
@@ -298,6 +309,19 @@ enum LogitsRow {
     /// A row of the session's last verification, at this element offset.
     Verification(usize),
 }
+
+/// The token `CheckLoraLogits` writes for a row whose adapted logits are
+/// not finite.
+pub(crate) const NONFINITE_ROW: u32 = u32::MAX;
+
+/// The failure of a decode or verification row whose adapted logits are not
+/// finite (`ReportNonfiniteLora`, upstream's `sampling::NonfiniteLogits`): a
+/// batch fails only that row's item.
+pub const NONFINITE_LOGITS: &str = "adapted target produced nonfinite logits";
+
+/// The failure of an adapted prompt pass whose logits are not finite
+/// (`CheckedSampleToken` of the row `CheckLoraLogits` marked).
+pub const NO_FINITE_LOGITS: &str = "logit distribution contains no finite values";
 
 /// Bytes reserved for the logit sort; the launcher checks the actual need.
 const SAMPLING_SORT_BYTES: usize = 16 << 20;
@@ -330,6 +354,15 @@ pub struct Session {
     /// image), so all three form the key, with the recurrent buffers the
     /// step reads and writes.
     graphs: GraphCache<(Vec<u32>, bool, bool, u8)>,
+    /// The decode step of a steering-only selection, captured apart from
+    /// the stock step with the steering terms its kernels bake in
+    /// (`steered_graph_executor_`): the key of [`Session::graphs`] and the
+    /// plan's [`DeviceLoraPlan::steering_graph_identity`], whose change
+    /// clears it.
+    steered_graphs: GraphCache<(Vec<u32>, bool, bool, u8, u64)>,
+    steering_identity: u64,
+    /// The installed adapter selection (`lora_`); `None` runs stock.
+    lora: Option<DeviceLoraPlan>,
     /// The token after the retained sequence, left by the last generation.
     next_token: Option<u32>,
     /// Layers whose hidden rows the draft model reads (`SetPromptHiddenCapture`).
@@ -720,7 +753,69 @@ impl Model {
             prompt_hidden: None,
             prompt_hidden_len: 0,
             park: None,
+            lora_model: DeviceLoraModel::new(),
+            lora_scratch: None,
         })
+    }
+
+    /// The model's identity for adapter registrations.
+    pub fn lora_model(&self) -> &DeviceLoraModel {
+        &self.lora_model
+    }
+
+    /// Allocates the shared rank scratch of small-row updates, once: a LoRA
+    /// registration calls it, so a server without adapters reserves none.
+    pub fn ensure_lora_scratch(&mut self) -> Result<(), String> {
+        if self.lora_scratch.is_none() {
+            let scratch = self
+                .stream
+                .alloc_persistent::<f32>(LORA_SCRATCH_FLOATS)
+                .map_err(|e| format!("Qwen adapter scratch: {e}"))?;
+            self.lora_scratch = Some(scratch);
+        }
+        Ok(())
+    }
+
+    /// Installs `selection` on `st` (`InstallLora`); `None` selects stock.
+    /// Returns whether the plan changed, which invalidates a populated
+    /// continuation. A changed steering selection drops the steered decode
+    /// graphs.
+    pub fn install_lora(
+        &self,
+        st: &mut Session,
+        selection: Option<Arc<TextLoraSelection>>,
+    ) -> Result<bool, String> {
+        st.check(self)?;
+        if st.lora.is_none() && selection.is_none() {
+            return Ok(false);
+        }
+        let changed = DeviceLoraPlan::install(
+            &mut st.lora,
+            &self.lora_model,
+            lora::site_count(&self.weights.config),
+            selection,
+        )
+        .map_err(|e| e.message().to_string())?;
+        if changed {
+            let identity = st
+                .lora
+                .as_ref()
+                .filter(|plan| plan.steering_only())
+                .map_or(0, DeviceLoraPlan::steering_graph_identity);
+            if identity != st.steering_identity {
+                st.steered_graphs.clear();
+                st.steering_identity = identity;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The pass's updates of `plan` with the shared rank scratch.
+    fn adapted<'p>(
+        plan: &'p DeviceLoraPlan,
+        scratch: &'p mut Option<DeviceBuffer<f32>>,
+    ) -> Adapted<'p> {
+        Adapted { plan, scratch: scratch.as_mut().map(DeviceBuffer::as_mut_slice) }
     }
 
     /// `[token][tap][hidden]` of the last [`Model::forward_prompt`], if its
@@ -765,6 +860,9 @@ impl Model {
             ssm_layers: c.ssm_layer_count() as usize,
             buffers: SessionBuffers::new(&self.stream, c, self.max_context)?,
             graphs: GraphCache::new(),
+            steered_graphs: GraphCache::new(),
+            steering_identity: 0,
+            lora: None,
             next_token: None,
             taps: Vec::new(),
             capture_hidden: false,
@@ -851,8 +949,38 @@ impl Model {
         // the graph (as the C++ executor).
         let after_images = pos >= b.vision.layout().prefix_length();
         b.recurrent.begin_write();
-        if split_k_attention(&self.weights.config, pos) {
-            decode_step(f, s, x, b, compute_logits, Some(pos), taps, pos).map_err(launch)?;
+        // An adapted step runs eagerly (`ForwardTokenImpl<true>`); a
+        // steering-only plan runs the stock route with steering fused into
+        // its residual adds, captured in its own graphs.
+        let plan = st.lora.as_ref();
+        let adapted = plan.is_some_and(|plan| !plan.steering_only());
+        let split = split_k_attention(&self.weights.config, pos).then_some(pos);
+        if adapted {
+            let plan = plan.ok_or("Qwen lost its adapter plan")?;
+            let mut lora = Self::adapted(plan, &mut self.lora_scratch);
+            decode_step(f, s, x, b, compute_logits, split, taps, pos, Some(&mut lora))
+                .map_err(launch)?;
+        } else if let Some(plan) = plan {
+            let mut lora = Adapted { plan, scratch: None };
+            if split.is_none() && compute_logits && after_images {
+                let key = (
+                    taps.clone(),
+                    b.replay.is_some(),
+                    b.vision.rope().is_some(),
+                    b.recurrent.identity(),
+                    st.steering_identity,
+                );
+                st.steered_graphs
+                    .run(s, key, |s| {
+                        decode_step(f, s, x, b, true, None, taps, pos, Some(&mut lora))
+                    })
+                    .map_err(launch)?;
+            } else {
+                decode_step(f, s, x, b, compute_logits, split, taps, pos, Some(&mut lora))
+                    .map_err(launch)?;
+            }
+        } else if split.is_some() {
+            decode_step(f, s, x, b, compute_logits, split, taps, pos, None).map_err(launch)?;
         } else if compute_logits && after_images {
             let key = (
                 taps.clone(),
@@ -861,15 +989,16 @@ impl Model {
                 b.recurrent.identity(),
             );
             st.graphs
-                .run(s, key, |s| decode_step(f, s, x, b, true, None, taps, pos))
+                .run(s, key, |s| decode_step(f, s, x, b, true, None, taps, pos, None))
                 .map_err(launch)?;
         } else {
-            decode_step(f, s, x, b, compute_logits, None, taps, pos).map_err(launch)?;
+            decode_step(f, s, x, b, compute_logits, None, taps, pos, None).map_err(launch)?;
         }
         if !compute_logits {
             return Ok(None);
         }
-        self.sampled_tokens(1, "sampled").map(|t| Some(t[0]))
+        let nonfinite = st.lora.is_some().then_some(NONFINITE_LOGITS);
+        self.checked_sampled_tokens(1, "sampled", nonfinite).map(|t| Some(t[0]))
     }
 
     /// Runs `tokens` at positions `start_pos..` in chunks of at most
@@ -998,6 +1127,10 @@ impl Model {
         };
         let f =
             Forward { stream: &self.stream, weights: &self.weights, max_context: self.max_context };
+        // With a plan installed every chunk runs adapted
+        // (`ForwardPromptChunkImpl<true>`), a steering-only one too.
+        let adapted = st.lora.is_some();
+        let mut lora = st.lora.as_ref().map(|plan| Self::adapted(plan, &mut self.lora_scratch));
         while pass.chunk.is_some() || pass.next < pass.tokens.len() {
             if pass.chunk.is_none() {
                 if st.buffers.cancelled() {
@@ -1060,7 +1193,13 @@ impl Model {
                     return Ok(PromptProgress::Stopped);
                 }
                 chunk
-                    .run_layer(f, &mut self.scratch, &mut st.buffers, reborrow(&mut capture))
+                    .run_layer(
+                        f,
+                        &mut self.scratch,
+                        &mut st.buffers,
+                        reborrow(&mut capture),
+                        lora.as_mut(),
+                    )
                     .map_err(prefill_error)?;
             }
             let Some((first, chunk)) = pass.chunk.take() else {
@@ -1069,7 +1208,9 @@ impl Model {
             let rows = chunk.rows();
             let capture =
                 download.as_mut().map(|download| (st.taps.as_slice(), download, first * features));
-            chunk.finish(f, &mut self.scratch, &mut st.buffers, capture).map_err(prefill_error)?;
+            chunk
+                .finish(f, &mut self.scratch, &mut st.buffers, capture, adapted)
+                .map_err(prefill_error)?;
             if download.is_some() {
                 self.prompt_hidden_len = (first + rows) * features;
             }
@@ -1079,7 +1220,8 @@ impl Model {
         download.map(|download| download.finish()).transpose().map_err(error)?;
         // The last chunk computed the logits.
         Ok(PromptProgress::Done(if pass.compute_logits {
-            Some(self.sampled_tokens(1, "sampled")?[0])
+            let nonfinite = adapted.then_some(NO_FINITE_LOGITS);
+            Some(self.checked_sampled_tokens(1, "sampled", nonfinite)?[0])
         } else {
             None
         }))
@@ -1087,7 +1229,10 @@ impl Model {
 
     /// One decode step of two to eight sessions, each running its token at
     /// its position (`ForwardTokenBatch`); returns each session's greedy
-    /// next token and leaves its logits for [`Model::logits`].
+    /// next token and leaves its logits for [`Model::logits`]. Sessions with
+    /// an adapter selection must hold compatible ones, which the step
+    /// applies; a row whose adapted logits are not finite returns
+    /// [`NONFINITE_ROW`] (`ReportNonfiniteLora` of its item).
     pub fn forward_token_batch(
         &mut self,
         items: &mut [(&mut Session, u32, u32)],
@@ -1096,6 +1241,23 @@ impl Model {
         if !(2..=MAX_VERIFY_ROWS).contains(&n) {
             return Err("Qwen GPU decode batch requires two to eight sessions".into());
         }
+        let first = items[0].0.lora.as_ref();
+        if items.iter().any(|(st, _, _)| !DeviceLoraPlan::compatible(first, st.lora.as_ref())) {
+            return Err("Qwen batch has incompatible LoRA selections".into());
+        }
+        // The batch runs the first session's plan; it goes back after.
+        let plan = items[0].0.lora.take();
+        let result = self.forward_token_batch_with(items, plan.as_ref());
+        items[0].0.lora = plan;
+        result
+    }
+
+    fn forward_token_batch_with(
+        &mut self,
+        items: &mut [(&mut Session, u32, u32)],
+        plan: Option<&DeviceLoraPlan>,
+    ) -> Result<Vec<u32>, String> {
+        let n = items.len();
         let vocab = self.weights.config.vocab_size;
         let mut capture_replay = false;
         for (st, token, position) in items.iter_mut() {
@@ -1137,8 +1299,12 @@ impl Model {
             })
             .collect();
         let f = Forward { stream: s, weights: w, max_context: self.max_context };
-        decode_rows(f, s, x, &mut rows).map_err(launch)?;
+        let mut lora = plan.map(|plan| Self::adapted(plan, &mut self.lora_scratch));
+        decode_rows(f, s, x, &mut rows, lora.as_mut()).map_err(launch)?;
         drop(rows);
+        if plan.is_some() {
+            return self.sampled_or_nonfinite(n, "sampled");
+        }
         self.sampled_tokens(n, "sampled")
     }
 
@@ -1265,6 +1431,41 @@ impl Model {
         let deltanet_bytes = state.deltanet.as_mut_slice().cast::<u8>().ok_or(unaddressable)?;
         s.upload(deltanet, deltanet_bytes).map_err(error)?;
         b.vision.restore_layout(vision_layout, s).map_err(|e| e.message().to_string())
+    }
+
+    /// [`Model::sampled_tokens`], after a pass that ran a selection with the
+    /// failure `nonfinite` of a row whose logits were not finite
+    /// ([`NONFINITE_LOGITS`] or [`NO_FINITE_LOGITS`]), so the host
+    /// invalidates the state.
+    fn checked_sampled_tokens(
+        &self,
+        rows: usize,
+        what: &str,
+        nonfinite: Option<&str>,
+    ) -> Result<Vec<u32>, String> {
+        let Some(failure) = nonfinite else {
+            return self.sampled_tokens(rows, what);
+        };
+        let tokens = self.sampled_or_nonfinite(rows, what)?;
+        if tokens.contains(&NONFINITE_ROW) {
+            return Err(failure.into());
+        }
+        Ok(tokens)
+    }
+
+    /// The first `rows` tokens of an adapted pass's argmax, each checked
+    /// against the vocabulary or [`NONFINITE_ROW`] where the row's logits
+    /// were not finite (`CheckLoraLogits`).
+    fn sampled_or_nonfinite(&self, rows: usize, what: &str) -> Result<Vec<u32>, String> {
+        let mut next = vec![0u32; rows];
+        self.stream
+            .download(self.scratch.sampled.slice(0..rows), &mut next)
+            .map_err(|e| format!("Qwen {what} token: {e}"))?;
+        let vocab = self.weights.config.vocab_size;
+        if let Some(bad) = next.iter().find(|&&t| t >= vocab && t != NONFINITE_ROW) {
+            return Err(format!("{what} token {bad} is outside the vocabulary"));
+        }
+        Ok(next)
     }
 
     /// The first `rows` tokens the last argmax wrote, checked against the
@@ -1443,7 +1644,8 @@ impl Model {
     /// `start_pos..` with decode arithmetic and returns each row's greedy
     /// next token (`ForwardDecodeEquivalentVerificationChunk`). Writes their
     /// KV rows and advances the recurrent state over all of them; a chain
-    /// longer than the replay ring grows it first.
+    /// longer than the replay ring grows it first. Nonfinite adapted logits
+    /// fail it with [`NONFINITE_LOGITS`].
     pub fn verify(
         &mut self,
         st: &mut Session,
@@ -1452,19 +1654,38 @@ impl Model {
     ) -> Result<Vec<u32>, String> {
         let mut requests =
             [VerifyRequest { session: st, tokens, position: start_pos, capture_logits: false }];
-        let mut verified = self.verify_batch(&mut requests)?;
-        Ok(std::mem::take(&mut verified[0].tokens))
+        self.verify_batch(&mut requests)?.remove(0).map(|verified| verified.tokens)
     }
 
     /// Verifies the tokens of one to eight sessions in one pass
     /// (`ForwardVerificationBatch`); each session's rows run at its
     /// position. One session takes up to [`MAX_WIDE_VERIFY_ROWS`] rows,
     /// several up to [`MAX_VERIFY_ROWS`] each. The sessions must capture the
-    /// same target layers.
+    /// same target layers, and hold compatible adapter selections, which the
+    /// pass applies. One result per request: a request with a row whose
+    /// adapted logits are not finite fails alone with [`NONFINITE_LOGITS`]
+    /// (`ReportNonfiniteLora` of its item); its state is to be invalidated.
     pub fn verify_batch(
         &mut self,
         requests: &mut [VerifyRequest<'_>],
-    ) -> Result<Vec<Verification>, String> {
+    ) -> Result<Vec<Result<Verification, String>>, String> {
+        let first = requests.first().ok_or("Qwen verification requires one to eight sessions")?;
+        let plan = first.session.lora.as_ref();
+        if requests.iter().any(|r| !DeviceLoraPlan::compatible(plan, r.session.lora.as_ref())) {
+            return Err("Qwen batch has incompatible LoRA selections".into());
+        }
+        // The pass runs the first session's plan; it goes back after.
+        let plan = requests[0].session.lora.take();
+        let result = self.verify_batch_with(requests, plan.as_ref());
+        requests[0].session.lora = plan;
+        result
+    }
+
+    fn verify_batch_with(
+        &mut self,
+        requests: &mut [VerifyRequest<'_>],
+        plan: Option<&DeviceLoraPlan>,
+    ) -> Result<Vec<Result<Verification, String>>, String> {
         let first = requests.first().ok_or("Qwen verification requires one to eight sessions")?;
         let (capture, taps) = (first.session.capture_hidden, first.session.taps.clone());
         if requests.len() > MAX_VERIFY_ROWS {
@@ -1574,9 +1795,14 @@ impl Model {
             })
             .collect();
         let f = Forward { stream: s, weights: w, max_context: self.max_context };
-        verify_batch(f, x, &mut items, &taps, capture).map_err(launch)?;
+        let mut lora = plan.map(|plan| Self::adapted(plan, &mut self.lora_scratch));
+        verify_batch(f, x, &mut items, &taps, capture, lora.as_mut()).map_err(launch)?;
         drop(items);
-        let predictions = self.sampled_tokens(tokens.len(), "verified")?;
+        let predictions = if plan.is_some() {
+            self.sampled_or_nonfinite(tokens.len(), "verified")?
+        } else {
+            self.sampled_tokens(tokens.len(), "verified")?
+        };
         let mut offset = 0;
         Ok(requests
             .iter()
@@ -1584,7 +1810,11 @@ impl Model {
             .map(|(request, logits)| {
                 let rows = request.tokens.len();
                 offset += rows;
-                Verification { tokens: predictions[offset - rows..offset].to_vec(), logits }
+                let tokens = &predictions[offset - rows..offset];
+                if tokens.contains(&NONFINITE_ROW) {
+                    return Err(NONFINITE_LOGITS.to_owned());
+                }
+                Ok(Verification { tokens: tokens.to_vec(), logits })
             })
             .collect())
     }

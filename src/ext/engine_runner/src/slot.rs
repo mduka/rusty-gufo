@@ -263,6 +263,10 @@ pub struct EngineSlot<E: Engine> {
     /// The position where the current request's answer began.
     pub(crate) answer_start: u32,
     pub(crate) component: ComponentSlot<E>,
+    /// A changed adapter selection whose continuation reset is still owed
+    /// (`ContinuationFrontier::reset_selection`): a failed reset leaves it
+    /// for the next install.
+    pub(crate) reset_selection: bool,
 }
 
 impl<E: Engine> Drop for EngineSlot<E> {
@@ -289,6 +293,7 @@ impl<E: Engine> EngineSlot<E> {
             round_rate: RoundRate::default(),
             answer_start: 0,
             component: ComponentSlot::default(),
+            reset_selection: false,
         })
     }
 

@@ -115,6 +115,36 @@ cargo test -p gufo-qwen4exp --lib script_extension
 cargo test -p gufo-qwen --lib draft_vocab
 ```
 
+Text adapters (`text_lora.rs`, as Flash-Next's, Gufo #1681, #1964, #1978,
+#2039, #2040): two generated adapters over every declared site, the routed
+expert down stacks included, change the logits repeatably, also of a
+1,025-row prompt whose last layer runs a window past row 0; batched lanes
+match their own bits and tokens, with MTP and with DFlash2; a stock lane
+beside adapted ones is refused; snapshots restore only under their
+selection; an ablation vector, alone or with the adapters, changes the
+logits repeatably and again with another coefficient, and passes the same
+batch and draft checks; zero-B input updates, the fused steering's routes
+and the FP64 dense site oracle as Flash-Next's (Gufo #2070); and the host's
+runner resets a slot whose selection changes:
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test text_lora \
+  -- --test-threads 1
+```
+
+Its steering routes' logits come from the C++ engine as Flash-Next's do,
+in `cpp-steering` of `GUFO_QWEN4_FIXTURES`; here the eager route also keeps
+the residual in F32 where the fused one keeps it in BF16 between a prefill
+pass's combines:
+
+```sh
+cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test text_lora \
+  -- --ignored record_steering_vectors
+cd target/qwen4-35b-a3b
+../../src/models/qwen4_35b_a3b/tests/reference/build.sh $UPSTREAM cpp_steering_dump
+./cpp_steering_dump $M $MTP cpp-steering cpp-steering
+```
+
 The forward and session tests read the C++ dumps from `GUFO_QWEN4_FIXTURES`
 (default `target/qwen4-35b-a3b`; [local fixtures](../../TESTING.md#local-fixtures)):
 the prompts from `tests/prompt_fixtures.rs`, then

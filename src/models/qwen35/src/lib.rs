@@ -18,6 +18,7 @@ pub mod dflash;
 pub mod engine;
 mod kv_copy;
 pub mod llm_engine;
+pub mod lora;
 pub mod mtp;
 mod pack;
 pub mod persistent;

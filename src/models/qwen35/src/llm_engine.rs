@@ -26,13 +26,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 use gufo_core::qwen_tokenizer::StopTokens;
 use gufo_core::sampling::{SamplerState, SamplingConfig, TokenLogprobs, collect_logprobs};
+use gufo_core::text::lora::{TextAdapterKind, TextLoraRegistration, TextLoraSelection};
 use gufo_core::text::{
     self, CancellationCheck, Error, Result, TextPrefillProgress, TextPrefillStep, Token,
 };
 use gufo_ext_llm::{
-    Concurrency, DecodeLane, Engine, EngineInfo, EngineResources, EngineState, FrontierRow,
-    InPassCheckpoints, Inventory, NO_HEAD, PassInput, PassProgress, Piece, PieceMut, PromptFormat,
-    Round, RoundLane, Speculation, Tokenizer,
+    Concurrency, DecodeLane, Engine, EngineInfo, EngineLora, EngineResources, EngineState,
+    FrontierRow, InPassCheckpoints, Inventory, NO_HEAD, PassInput, PassProgress, Piece, PieceMut,
+    PromptFormat, Round, RoundLane, Speculation, Tokenizer,
 };
 use gufo_hip::{DeviceProbe, DeviceProbeStatus, DeviceSlice, DeviceSliceMut, Stream};
 use gufo_mem::StateAccount;
@@ -45,7 +46,8 @@ use crate::continuation::{
 };
 use crate::dflash::draft::{DraftContext, MAX_PENDING_ROWS};
 use crate::engine::{
-    MAX_WIDE_VERIFY_ROWS, Model, PromptError, PromptPass, PromptProgress, Session, yield_layers,
+    MAX_WIDE_VERIFY_ROWS, Model, NONFINITE_LOGITS, NONFINITE_ROW, PromptError, PromptPass,
+    PromptProgress, Session, yield_layers,
 };
 use crate::prefill_groups::{PREFILL_UNIT_TOKENS, PrefillPassTime, prefill_yield_layers};
 use crate::runner::{DFlash, Exec, spec_parts};
@@ -927,16 +929,17 @@ impl Core {
                 // The verifier admits a wide lookup copy; the draft keeps
                 // neural blocks and batched copies at `--draft-tokens`
                 // (`BindComponentState`).
-                let max_draft_tokens = if dflash.copy_rows > dflash.max_draft_tokens + 1 {
-                    dflash.copy_rows - 1
+                let copy_rows = dflash.copy_rows();
+                let max_draft_tokens = if copy_rows > dflash.max_draft_tokens + 1 {
+                    copy_rows - 1
                 } else {
                     dflash.max_draft_tokens
                 };
                 Some(
-                    Verifier::new(&ctx, dflash.config, dflash.min_draft_tokens, max_draft_tokens)
+                    Verifier::new(&ctx, dflash.config(), dflash.min_draft_tokens, max_draft_tokens)
                         .map_err(|e| {
-                        Error::runtime(format!("Failed to create DFlash session: {e}"))
-                    })?,
+                            Error::runtime(format!("Failed to create DFlash session: {e}"))
+                        })?,
                 )
             }
             None => None,
@@ -1644,8 +1647,10 @@ impl Core {
     }
 
     /// `AdvanceBatch` of two to eight autoregressive states: their tokens in
-    /// one forward.
-    fn advance_batch(&self, advances: &mut [(&mut QwenSequence, u32)]) -> Result<()> {
+    /// one forward, which fails whole, while an adapted row whose logits are
+    /// not finite fails and invalidates only its state (`ReportNonfiniteLora`
+    /// of its item).
+    fn advance_batch(&self, advances: &mut [(&mut QwenSequence, u32)]) -> Result<Vec<Result<()>>> {
         for (state, _) in advances.iter() {
             state.check_running()?;
         }
@@ -1673,12 +1678,20 @@ impl Core {
         if frontiers.len() != advances.len() {
             return Err(Error::runtime("Qwen batched decode returned an invalid frontier count"));
         }
-        for ((state, _), frontier) in advances.iter_mut().zip(frontiers) {
-            state.position += 1;
-            state.logits_valid = true;
-            state.set_frontier(frontier);
-        }
-        Ok(())
+        Ok(advances
+            .iter_mut()
+            .zip(frontiers)
+            .map(|((state, _), frontier)| {
+                if frontier == NONFINITE_ROW {
+                    state.invalidate();
+                    return Err(Error::runtime(NONFINITE_LOGITS));
+                }
+                state.position += 1;
+                state.logits_valid = true;
+                state.set_frontier(frontier);
+                Ok(())
+            })
+            .collect())
     }
 
     /// An autoregressive round (`DecodeStep`: `SelectNext`, then `Advance`):
@@ -1705,11 +1718,11 @@ impl Core {
             }
         }
         let advancing: Vec<usize> = (0..lanes.len()).filter(|&i| selected[i].is_some()).collect();
-        let result = match advancing.as_slice() {
-            [] => Ok(()),
+        let results: Result<Vec<Result<()>>> = match advancing.as_slice() {
+            [] => Ok(Vec::new()),
             &[i] => {
                 let token = selected[i].as_ref().map_or(0, |e| e.round.tokens[0]);
-                self.advance(lanes[i].state, token)
+                Ok(vec![self.advance(lanes[i].state, token)])
             }
             _ => {
                 let mut advances: Vec<(&mut QwenSequence, u32)> = lanes
@@ -1722,14 +1735,17 @@ impl Core {
                 self.advance_batch(&mut advances)
             }
         };
-        for i in advancing {
+        for (k, i) in advancing.into_iter().enumerate() {
             let emitted = selected[i].take();
-            rounds[i] = Some(match &result {
-                Ok(()) => emitted
-                    .map(Emitted::finish)
-                    .ok_or_else(|| Error::logic("Qwen lost a selection")),
+            let result = match &results {
+                Ok(lanes) => lanes.get(k).cloned().unwrap_or_else(|| {
+                    Err(Error::runtime("Qwen batched decode returned an invalid frontier count"))
+                }),
                 Err(error) => Err(error.clone()),
-            });
+            };
+            rounds[i] = Some(result.and_then(|()| {
+                emitted.map(Emitted::finish).ok_or_else(|| Error::logic("Qwen lost a selection"))
+            }));
         }
         rounds
             .into_iter()
@@ -1739,15 +1755,19 @@ impl Core {
 
     /// Verification steps of two to eight speculative states in shared
     /// passes (`DecodeBatch`); a failure fails every lane, as the batch's
-    /// outer error did.
+    /// outer error did, except nonfinite adapted logits, which fail and
+    /// invalidate only their own lane (`ReportNonfiniteLora` of its item).
     fn speculative_rounds(&self, lanes: &mut [RoundLane<'_, QwenSequence>]) -> Vec<Result<Round>> {
         match self.speculative_batch(lanes) {
-            Ok(rounds) => rounds.into_iter().map(Ok).collect(),
+            Ok(rounds) => rounds,
             Err(error) => lanes.iter().map(|_| Err(error.clone())).collect(),
         }
     }
 
-    fn speculative_batch(&self, lanes: &mut [RoundLane<'_, QwenSequence>]) -> Result<Vec<Round>> {
+    fn speculative_batch(
+        &self,
+        lanes: &mut [RoundLane<'_, QwenSequence>],
+    ) -> Result<Vec<Result<Round>>> {
         for lane in lanes.iter() {
             lane.state.check_running()?;
         }
@@ -1799,6 +1819,7 @@ impl Core {
             Verifier::verify_batch(&mut spec, &mut requests).map_err(engine)?
         };
         let mut verified = verified.into_iter();
+        let mut failures: Vec<Option<Error>> = lanes.iter().map(|_| None).collect();
         for (index, lane) in lanes.iter_mut().enumerate() {
             if !ready[index] {
                 continue;
@@ -1806,17 +1827,33 @@ impl Core {
             let verification = verified.next().ok_or_else(|| {
                 Error::runtime("target returned an incomplete verification batch")
             })?;
-            self.finish_speculative_decode(
-                lane.state,
-                verification,
-                &mut samplers[index],
-                &mut emitted[index],
-            )?;
+            match verification {
+                Ok(verification) => self.finish_speculative_decode(
+                    lane.state,
+                    verification,
+                    &mut samplers[index],
+                    &mut emitted[index],
+                )?,
+                Err(failure) => {
+                    lane.state.invalidate();
+                    failures[index] = Some(engine(failure));
+                }
+            }
         }
-        for (lane, sampler) in lanes.iter_mut().zip(&samplers) {
+        for ((lane, sampler), failure) in lanes.iter_mut().zip(&samplers).zip(&failures) {
+            if failure.is_some() {
+                continue;
+            }
             lane.sampler.set_rng_state(sampler.rng_state());
         }
-        Ok(emitted.into_iter().map(Emitted::finish).collect())
+        Ok(emitted
+            .into_iter()
+            .zip(failures)
+            .map(|(emitted, failure)| match failure {
+                Some(failure) => Err(failure),
+                None => Ok(emitted.finish()),
+            })
+            .collect())
     }
 }
 
@@ -1833,9 +1870,6 @@ pub struct QwenEngine {
     /// artifacts' compatibility identity with a disk cache, else this
     /// process's.
     component_identity: Vec<u8>,
-    /// The draft table and the wider replay ring of wide copies, per state
-    /// (`ResourceClaim`).
-    scratch_bytes: usize,
     /// Tells a lost GPU context from an ordinary failure.
     device_probe: DeviceProbe,
 }
@@ -1850,7 +1884,6 @@ impl QwenEngine {
         tokenizer: gufo_core::qwen_tokenizer::QwenTokenizer,
         state_abi: String,
         component_identity: Vec<u8>,
-        scratch_bytes: usize,
         max_draft_tokens: u32,
     ) -> Result<Self> {
         let inventory = continuation::inventory(
@@ -1928,7 +1961,6 @@ impl QwenEngine {
             info,
             inventory,
             component_identity,
-            scratch_bytes,
             core: Arc::new(core),
         })
     }
@@ -1966,10 +1998,11 @@ impl Engine for QwenEngine {
     /// tapped rows and the draft's rings, with the draft table and a wide
     /// copy's replay ring as scratch.
     fn resources(&self) -> EngineResources {
+        let config = &self.core.config;
         EngineResources {
             resident_bytes: 0,
             state_bytes: self.core.state_bytes,
-            scratch_bytes: Some(self.scratch_bytes),
+            scratch_bytes: Some(self.core.dflash.as_ref().map_or(0, |d| d.scratch_bytes(config))),
             demand_mapped_bytes: Some(self.core.demand_mapped_bytes),
             deferred_scratch_bytes: 0,
         }
@@ -2097,9 +2130,10 @@ impl Engine for QwenEngine {
         }
         let mut advances: Vec<(&mut QwenSequence, u32)> =
             lanes.iter_mut().map(|lane| (&mut *lane.state, lane.token)).collect();
-        // `AdvanceBatch` runs the lanes in one forward, which fails whole.
+        // `AdvanceBatch` runs the lanes in one forward, which fails whole;
+        // an adapted lane with nonfinite logits fails alone.
         match self.core.advance_batch(&mut advances) {
-            Ok(()) => advances.iter().map(|_| Ok(())).collect(),
+            Ok(results) => results,
             Err(error) => advances.iter().map(|_| Err(error.clone())).collect(),
         }
     }
@@ -2142,6 +2176,67 @@ impl Engine for QwenEngine {
             DeviceProbeStatus::Pending => text::DeviceStatus::Pending,
             DeviceProbeStatus::Lost => text::DeviceStatus::Lost,
         }
+    }
+
+    fn text_lora(&self) -> Option<&dyn EngineLora<QwenSequence>> {
+        Some(self)
+    }
+}
+
+/// LoRA adapters and control vectors on the target (`TextLoraCapability`
+/// of `QwenTextRunner`, Gufo #1536, #1978); the DFlash2 draft stays stock
+/// and the adapted target verifies its blocks. Registrations upload under
+/// the model's lock, so each upload's memory check sees the factors
+/// uploaded before it.
+impl EngineLora<QwenSequence> for QwenEngine {
+    fn register(&self, path: &str) -> Result<TextLoraRegistration> {
+        let mut exec = self.core.exec();
+        let model = &mut exec.model;
+        // The rank scratch of small-row updates exists once a LoRA does.
+        model.ensure_lora_scratch().map_err(engine)?;
+        crate::lora::register_lora(&model.weights().lora, model.lora_model(), model.stream(), path)
+    }
+
+    fn register_steering(&self, path: &str, kind: TextAdapterKind) -> Result<TextLoraRegistration> {
+        let exec = self.core.exec();
+        let model = &exec.model;
+        crate::lora::register_steering(
+            &model.weights().lora,
+            model.lora_model(),
+            model.stream(),
+            model.config(),
+            path,
+            kind,
+        )
+    }
+
+    fn install(
+        &self,
+        state: &mut QwenSequence,
+        selection: Option<Arc<TextLoraSelection>>,
+    ) -> Result<bool> {
+        let core = Arc::clone(&state.core);
+        let exec = core.exec();
+        exec.model.install_lora(&mut state.session, selection).map_err(engine)
+    }
+
+    fn reset_refusal(&self) -> String {
+        "Qwen cannot reset changed selection".into()
+    }
+
+    /// The factors took device memory: the copy width fits the sessions
+    /// again.
+    fn finalize_registration(&self, sessions: usize) -> Result<()> {
+        let core = &self.core;
+        if let Some(dflash) = core.dflash.as_ref() {
+            dflash.fit_copy_rows(
+                &core.config,
+                sessions,
+                core.state_bytes,
+                core.demand_mapped_bytes,
+            );
+        }
+        Ok(())
     }
 }
 

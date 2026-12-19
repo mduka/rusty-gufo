@@ -3,10 +3,12 @@
 //! QK-norm/RoPE/KV write, FP16 KV cache, FP32 recurrent state.
 
 use gufo_hip::{LaunchError, Stream};
+use gufo_lora::device::LowRankRegime;
 use gufo_qwen_kernels as k;
 
 use crate::arena::{Forward, Scratch, SessionBuffers, replay_capacity};
 use crate::config::{ModelConfig, NORM_EPS};
+use crate::lora::{Adapted, Slot, has_ffn_inputs, site, steer_residual, steer_residual_norm};
 use crate::weights::Mixer;
 
 /// From this sequence length decode attention splits the context
@@ -27,6 +29,9 @@ pub(crate) fn split_k_attention(c: &ModelConfig, pos: u32) -> bool {
 /// it the launches are the same at every position and can be replayed. The
 /// hidden row after each layer in `taps` lands in `st.target_features`, and
 /// with a replay ring the recurrence records its inputs there when enabled.
+/// `lora` applies a selection's updates beside the projections and its
+/// steering at the residual writes (`ExecuteAdaptedDecodeStep`); a
+/// steering-only plan launches no update (`ExecuteSteeredDecodeStep`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_step(
     f: Forward<'_>,
@@ -37,6 +42,7 @@ pub(crate) fn decode_step(
     split_k: Option<u32>,
     taps: &[u32],
     pos: u32,
+    mut lora: Option<&mut Adapted<'_>>,
 ) -> Result<(), LaunchError> {
     let (w, max_context) = (f.weights, f.max_context);
     let c = &w.config;
@@ -60,15 +66,21 @@ pub(crate) fn decode_step(
     )?;
     st.vision.inject(s, x.hidden.slice_mut(0..hidden), pos, 1, hidden as u32, 1)?;
 
+    // A steered write folds the norm that reads it into its residual add:
+    // the next layer's input norm (or the output norm) is then already in
+    // `normed`.
+    let mut normed_ready = false;
     for (l, layer) in (0u32..).zip(&w.layers) {
-        k::rms_norm(
-            s,
-            x.hidden.slice(0..hidden),
-            layer.attn_norm.view(),
-            x.normed.slice_mut(0..hidden),
-            hidden,
-            NORM_EPS,
-        )?;
+        if !std::mem::take(&mut normed_ready) {
+            k::rms_norm(
+                s,
+                x.hidden.slice(0..hidden),
+                layer.attn_norm.view(),
+                x.normed.slice_mut(0..hidden),
+                hidden,
+                NORM_EPS,
+            )?;
+        }
         match &layer.mixer {
             Mixer::Attention(at) => {
                 let attention_layer = l / c.full_attention_interval;
@@ -85,6 +97,21 @@ pub(crate) fn decode_step(
                     kv,
                     hidden,
                 )?;
+                if let Some(a) = lora.as_deref_mut() {
+                    let normed = x.normed.slice(0..hidden);
+                    let small = LowRankRegime::SmallRows;
+                    a.add(
+                        s,
+                        l,
+                        Slot::AttnQ,
+                        normed,
+                        x.ssm_qkv.slice_mut(0..2 * attention),
+                        1,
+                        small,
+                    )?;
+                    a.add(s, l, Slot::AttnK, normed, x.k.slice_mut(0..kv), 1, small)?;
+                    a.add(s, l, Slot::AttnV, normed, x.v.slice_mut(0..kv), 1, small)?;
+                }
                 k::unpack_qg(
                     s,
                     x.ssm_qkv.slice(0..2 * attention),
@@ -189,6 +216,15 @@ pub(crate) fn decode_step(
                     inner,
                     rank,
                 )?;
+                // The recurrence captures replay rows, so these add first.
+                if let Some(a) = lora.as_deref_mut() {
+                    let normed = x.normed.slice(0..hidden);
+                    let small = LowRankRegime::SmallRows;
+                    a.add(s, l, Slot::SsmQkv, normed, x.ssm_qkv.slice_mut(0..qkv), 1, small)?;
+                    a.add(s, l, Slot::SsmGate, normed, x.ssm_gate.slice_mut(0..inner), 1, small)?;
+                    a.add(s, l, Slot::SsmAlpha, normed, x.alpha.slice_mut(0..rank), 1, small)?;
+                    a.add(s, l, Slot::SsmBeta, normed, x.beta.slice_mut(0..rank), 1, small)?;
+                }
                 let io = st.recurrent.io();
                 k::ssm_conv_recurrence(
                     s,
@@ -229,24 +265,61 @@ pub(crate) fn decode_step(
                 )?;
             }
         }
-        k::residual_add(s, x.attn_out.slice(0..hidden), x.hidden.slice_mut(0..hidden), hidden)?;
-        k::rms_norm(
+        let mixer = site(l, Slot::MixerOut);
+        if let Some(a) = lora.as_deref_mut() {
+            let small = LowRankRegime::SmallRows;
+            let attn_out = x.attn_out.slice_mut(0..hidden);
+            // Both mixers read their output projection's input from `ssm_out`.
+            let width = if matches!(layer.mixer, Mixer::Attention(_)) { attention } else { inner };
+            a.add(s, l, Slot::MixerOut, x.ssm_out.slice(0..width), attn_out, 1, small)?;
+        }
+        let plan = lora.as_deref().map(|a| a.plan);
+        if !steer_residual_norm(
+            plan,
             s,
-            x.hidden.slice(0..hidden),
+            mixer,
+            x.hidden.slice_mut(0..hidden),
+            x.attn_out.slice_mut(0..hidden),
             layer.ffn_norm.view(),
             x.normed.slice_mut(0..hidden),
             hidden,
             NORM_EPS,
-        )?;
-        k::fused_swiglu_gemv(
-            s,
-            layer.ffn_gate.view(),
-            layer.ffn_up.view(),
-            x.normed.slice(0..hidden),
-            x.ffn_act.slice_mut(0..ffn),
-            ffn,
-            hidden,
-        )?;
+        )? {
+            k::residual_add(s, x.attn_out.slice(0..hidden), x.hidden.slice_mut(0..hidden), hidden)?;
+            k::rms_norm(
+                s,
+                x.hidden.slice(0..hidden),
+                layer.ffn_norm.view(),
+                x.normed.slice_mut(0..hidden),
+                hidden,
+                NORM_EPS,
+            )?;
+        }
+        if let Some(a) = lora.as_deref_mut().filter(|a| has_ffn_inputs(a.plan, l)) {
+            let normed = x.normed.slice(0..hidden);
+            k::gemv(s, layer.ffn_gate.view(), normed, x.ffn_gate.slice_mut(0..ffn), ffn, hidden)?;
+            k::gemv(s, layer.ffn_up.view(), normed, x.ffn_up.slice_mut(0..ffn), ffn, hidden)?;
+            let small = LowRankRegime::SmallRows;
+            a.add(s, l, Slot::FfnGate, normed, x.ffn_gate.slice_mut(0..ffn), 1, small)?;
+            a.add(s, l, Slot::FfnUp, normed, x.ffn_up.slice_mut(0..ffn), 1, small)?;
+            k::batched_swiglu(
+                s,
+                x.ffn_gate.slice(0..ffn),
+                x.ffn_up.slice(0..ffn),
+                x.ffn_act.slice_mut(0..ffn),
+                ffn,
+            )?;
+        } else {
+            k::fused_swiglu_gemv(
+                s,
+                layer.ffn_gate.view(),
+                layer.ffn_up.view(),
+                x.normed.slice(0..hidden),
+                x.ffn_act.slice_mut(0..ffn),
+                ffn,
+                hidden,
+            )?;
+        }
         k::gemv(
             s,
             layer.ffn_down.view(),
@@ -255,7 +328,42 @@ pub(crate) fn decode_step(
             hidden,
             ffn,
         )?;
-        k::residual_add(s, x.ffn_out.slice(0..hidden), x.hidden.slice_mut(0..hidden), hidden)?;
+        if let Some(a) = lora.as_deref_mut() {
+            let small = LowRankRegime::SmallRows;
+            let ffn_out = x.ffn_out.slice_mut(0..hidden);
+            a.add(s, l, Slot::FfnDown, x.ffn_act.slice(0..ffn), ffn_out, 1, small)?;
+        }
+        // The residual add, with the norm that reads it when steered.
+        let down = site(l, Slot::FfnDown);
+        let plan = lora.as_deref().map(|a| a.plan);
+        let steered = plan.is_some_and(|p| p.steers(down));
+        let next_norm = match w.layers.get(l as usize + 1) {
+            Some(next) => Some(next.attn_norm.view()),
+            None => compute_logits.then(|| w.output_norm.view()),
+        };
+        if let (true, Some(weight)) = (steered, next_norm) {
+            normed_ready = steer_residual_norm(
+                plan,
+                s,
+                down,
+                x.hidden.slice_mut(0..hidden),
+                x.ffn_out.slice_mut(0..hidden),
+                weight,
+                x.normed.slice_mut(0..hidden),
+                hidden,
+                NORM_EPS,
+            )?;
+        } else if !steer_residual(
+            plan,
+            s,
+            down,
+            x.hidden.slice_mut(0..hidden),
+            x.ffn_out.slice_mut(0..hidden),
+            1,
+            hidden,
+        )? {
+            k::residual_add(s, x.ffn_out.slice(0..hidden), x.hidden.slice_mut(0..hidden), hidden)?;
+        }
         if let Some(tap) = taps.iter().position(|&t| t == l) {
             // Part of the decode graph, as the C++ tap memcpy.
             s.graph_copy(
@@ -266,14 +374,16 @@ pub(crate) fn decode_step(
     }
 
     if compute_logits {
-        k::rms_norm(
-            s,
-            x.hidden.slice(0..hidden),
-            w.output_norm.view(),
-            x.normed.slice_mut(0..hidden),
-            hidden,
-            NORM_EPS,
-        )?;
+        if !normed_ready {
+            k::rms_norm(
+                s,
+                x.hidden.slice(0..hidden),
+                w.output_norm.view(),
+                x.normed.slice_mut(0..hidden),
+                hidden,
+                NORM_EPS,
+            )?;
+        }
         k::gemv(
             s,
             w.output.view(),
@@ -293,6 +403,15 @@ pub(crate) fn decode_step(
             x.ffn_out.slice_mut(0..hidden),
             hidden,
         )?;
+        if lora.is_some() {
+            gufo_lora::device::check_lora_logits(
+                s,
+                st.logits.as_slice(),
+                x.sampled.slice_mut(0..1),
+                1,
+                vocab,
+            )?;
+        }
     }
     Ok(())
 }

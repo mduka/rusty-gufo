@@ -10,6 +10,7 @@ use gufo_chat_request::{Api, Defaults, Failure, Host, HostField, Op, Outcome, Re
 use gufo_core::json::{self, Numbers, Value};
 use gufo_core::json_constraint::JsonConstraint;
 use gufo_core::sampling::SamplingConfig;
+use gufo_core::text::lora::TextLoraScale;
 use gufo_core::text::{
     ChatMessage, ChatRequest, ChatRole, ChatTool, ImageDetail, ImagePart, MessagePart,
     ReasoningEffort, ReasoningOptions, ToolArgument, ToolCall, ToolChoice,
@@ -22,11 +23,6 @@ use crate::logprobs::{parse_logprobs, parse_responses_logprobs};
 use crate::response_format::parse_response_format;
 use crate::sampling_request::parse_sampling_config;
 use crate::stop_sequences::{StopSequenceFormat, parse_stop_sequences};
-
-/// The text adapters a request's `lora` may name (`lora_count`): no runner of
-/// this build registers any, so a nonempty `lora` is refused as Gufo refuses
-/// it on a server without adapters (Gufo #1536).
-const LORA_COUNT: usize = 0;
 
 /// The request bodies the decoder reads (`ChatApi`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +52,9 @@ pub struct ChatDecodeEnvironment<'a> {
     /// Chat: the name a request without "model" selects when one is optional.
     pub model_id: String,
     pub accepts_images: bool,
+    /// The registered text adapters a request's `lora` may name
+    /// (`lora_count`, Gufo #1536).
+    pub lora_count: usize,
     /// Encoded bytes all images of the request may read.
     pub image_budget_bytes: usize,
     /// Chat merges these after parsing; Responses and Messages start from
@@ -115,6 +114,7 @@ pub fn chat_environment(backend: &Arc<dyn TextGenerationBackend>) -> ChatDecodeE
     ChatDecodeEnvironment {
         model_id: backend.model_id(),
         accepts_images: backend.supports_images(),
+        lora_count: backend.lora_count(),
         image_budget_bytes: MAX_ENCODED_IMAGE_BYTES,
         reasoning_defaults: backend.reasoning_defaults(),
         sampling_defaults: backend.sampling_defaults(),
@@ -131,6 +131,7 @@ fn fragment_environment() -> ChatDecodeEnvironment<'static> {
     ChatDecodeEnvironment {
         model_id: String::new(),
         accepts_images: true,
+        lora_count: 0,
         image_budget_bytes: MAX_ENCODED_IMAGE_BYTES,
         reasoning_defaults: ReasoningOptions::default(),
         sampling_defaults: SamplingDefaults::default(),
@@ -467,8 +468,10 @@ impl Host for Decoder<'_, '_> {
                 .message()?
                 .parts
                 .push(MessagePart { thought: index != 0, end: integer as usize }),
-            // No adapter is registered, so the decoder accepts no entry.
-            Op::Lora => return Err(Failure::Internal),
+            // The scale travels as its float32 bits.
+            Op::Lora => chat
+                .lora
+                .push(TextLoraScale { id: index as usize, scale: f32::from_bits(integer as u32) }),
         }
         Ok(())
     }
@@ -522,7 +525,7 @@ pub fn decode_chat_request(
         reasoning: reasoning_defaults(&environment.reasoning_defaults),
         tool_names: Vec::new(),
         tool_choice: gufo_chat_request::ToolChoice::Auto,
-        lora_count: LORA_COUNT,
+        lora_count: environment.lora_count,
     };
     if !decoder.run(api_of(api), body, &defaults).map_err(|_| DecodeFailed)? {
         return decoder.rejection.map(Decoded::Rejected).ok_or(DecodeFailed);
@@ -557,30 +560,37 @@ fn decode_fragment(
 
 /// `DecodeLora`: a `lora` array of adapter IDs and scales (the body of
 /// `POST /lora-adapters`, or a completion's `lora` member) checked against
-/// the registered adapters, of which there are none: the rejection, if any.
-pub fn decode_lora(body: &[u8]) -> Result<Option<HttpResponse>, DecodeFailed> {
+/// `count` registered adapters: the entries, or the rejection.
+pub fn decode_lora(
+    body: &[u8],
+    count: usize,
+) -> Result<Result<Vec<TextLoraScale>, HttpResponse>, DecodeFailed> {
     let environment = fragment_environment();
     let mut budget = ImageReadBudget::default();
     let mut decoder = Decoder::new(&environment, &mut budget);
     let defaults = Defaults {
         reasoning: reasoning_defaults(&ReasoningOptions::default()),
-        lora_count: LORA_COUNT,
+        lora_count: count,
         ..Defaults::default()
     };
     if !decoder.run(Api::Lora, body, &defaults).map_err(|_| DecodeFailed)? {
-        return decoder.rejection.map(Some).ok_or(DecodeFailed);
+        return decoder.rejection.map(Err).ok_or(DecodeFailed);
     }
-    Ok(None)
+    Ok(Ok(decoder.pending.chat.lora))
 }
 
 /// The `lora` member of a completion `body`, as [`decode_lora`] reads it;
-/// none when it is absent or null.
-pub fn decode_lora_member(body: &Value) -> Result<Option<HttpResponse>, DecodeFailed> {
+/// no entries when it is absent or null.
+pub fn decode_lora_member(
+    body: &Value,
+    count: usize,
+) -> Result<Result<Vec<TextLoraScale>, HttpResponse>, DecodeFailed> {
     match body.find("lora") {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => {
-            decode_lora(value.dump_with(Numbers::AsParsed).map_err(|_| DecodeFailed)?.as_bytes())
-        }
+        None | Some(Value::Null) => Ok(Ok(Vec::new())),
+        Some(value) => decode_lora(
+            value.dump_with(Numbers::AsParsed).map_err(|_| DecodeFailed)?.as_bytes(),
+            count,
+        ),
     }
 }
 

@@ -12,6 +12,7 @@
 
 mod adapter;
 pub mod gather;
+mod lora;
 mod runner;
 mod slot;
 #[cfg(feature = "testing")]

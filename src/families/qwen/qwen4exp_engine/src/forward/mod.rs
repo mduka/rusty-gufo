@@ -9,6 +9,7 @@ use gufo_hip::{
     DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, Fork,
     IndexSlice, QuantSlice, RowTable,
 };
+use gufo_lora::device::LowRankRegime;
 use gufo_qwen4exp_kernels as k;
 
 use crate::checkpoint::CheckpointStorage;
@@ -18,6 +19,7 @@ use crate::executor::{
     DRAFT_SKETCH_MARGIN, DflashCapture, MIX_NEXT_BYTES, PREFETCH_BLOCKS, PREFETCH_MIXER_BYTES,
     PREFETCH_OUTPUT_BYTES, PlePrefetch, Side,
 };
+use crate::lora::Slot;
 use crate::ngram::NgramTable;
 use crate::routes::{
     Ctx, Error, PendingCombine, Q8Input, Result, launch_error, launched, routed_tile_rows,
@@ -155,6 +157,10 @@ pub(crate) struct Pass<'e> {
     pub mix_next: Option<&'e Matrix>,
     /// The DFlash2 feature rows the pass captures, `None` without a drafter.
     pub dflash: Option<&'e mut DflashCapture>,
+    /// The trunk layer whose sites the layer functions apply the pass's
+    /// adapter plan at (`LoraAt`'s layer); `None` for the draft block, the
+    /// head and every pass that applies none.
+    pub lora_layer: Option<u32>,
 }
 
 /// Queues reads of weight bytes beside the main stream.
@@ -239,6 +245,134 @@ pub(crate) struct Checkpoint<'e> {
 impl Pass<'_> {
     fn c(&self) -> &Config {
         self.ctx.config()
+    }
+
+    /// The site of this trunk layer's `slot` projection when the pass's
+    /// plan updates it (`LoraAt`): never the draft block's.
+    pub(crate) fn lora_at(&self, slot: Slot) -> Option<usize> {
+        let site = crate::lora::site(self.lora_layer?, slot);
+        self.ctx.lora.updates(site).then_some(site)
+    }
+
+    /// The low-rank regime of a pass of `n` rows (`LoraRegime`).
+    pub(crate) fn lora_regime(&self, n: u32) -> LowRankRegime {
+        crate::lora::regime(self.ctx.matrix_rows(n))
+    }
+
+    /// Whether the pass's trunk writes land in `block_out` before their
+    /// combines (`KeepsOutputs`): an eager steering plan's terms apply to
+    /// them there, so no epilogue is left to a combine (Gufo #1978). A pass
+    /// that fuses its steering keeps the stock route (Gufo #2070).
+    pub(crate) fn keeps_outputs(&self) -> bool {
+        self.ctx.lora.steering() && !self.ctx.lora.fuse_steer
+    }
+
+    /// Steers this trunk layer's `n`-row write in `block_out` from the
+    /// pass row, its mixer's or its MoE's (`SteerOutput`); the draft block
+    /// takes none. A pass that fuses its steering instead records the
+    /// write's site for the combine that reads it (Gufo #2070).
+    pub(crate) fn steer_output(&mut self, n: u32, moe: bool) -> Result<()> {
+        if self.ctx.lora.fuse_steer {
+            self.ctx.route.steer = self.lora_layer.map(|layer| crate::lora::steer_site(layer, moe));
+            return Ok(());
+        }
+        let Some(layer) = self.lora_layer.filter(|_| self.ctx.lora.steering()) else {
+            return Ok(());
+        };
+        let (r, w) = (self.row, self.w);
+        let out = at_mut(&mut self.s.block_out, r * w.hidden);
+        self.ctx
+            .lora
+            .steer(self.ctx.stream, crate::lora::steer_site(layer, moe), out, n, w.hidden)
+            .map_err(launch_error("steering"))
+    }
+
+    /// The shared expert's gate and up sites the pass's plan updates
+    /// (`HasSharedInputLora`).
+    pub(crate) fn shared_inputs(&self) -> crate::lora::SharedInputs {
+        crate::lora::SharedInputs {
+            gate: self.lora_at(Slot::SharedGate),
+            up: self.lora_at(Slot::SharedUp),
+        }
+    }
+
+    /// Whether the pass's plan updates this layer's mixer inputs
+    /// (`HasMixerInputLora`): the Gated DeltaNet QKV or gate of a `linear`
+    /// layer, else attention Q, K or V. The fused routes that keep no F32
+    /// projection rows then give way.
+    pub(crate) fn has_mixer_input_lora(&self, linear: bool) -> bool {
+        let slots: &[Slot] = if linear {
+            &[Slot::SsmQkv, Slot::SsmGate]
+        } else {
+            &[Slot::AttnQ, Slot::AttnK, Slot::AttnV]
+        };
+        slots.iter().any(|&slot| self.lora_at(slot).is_some())
+    }
+
+    /// Adds the mixer input updates of `n` rows of `mixed` from row `r` to
+    /// the rows their projections wrote (`AddMixerInputs`, Gufo #2039):
+    /// each pair writes its own GGUF columns, at the pitch of the `stack`ed
+    /// projection when the layer has one. A matrix pass whose stacked
+    /// projection took the F16 route reads its F16 input rows.
+    pub(crate) fn add_mixer_inputs(
+        &mut self,
+        stack: Option<&Matrix>,
+        linear: bool,
+        r: usize,
+        n: u32,
+        regime: LowRankRegime,
+    ) -> Result<()> {
+        if self.lora_layer.is_none() || self.ctx.lora.plan.is_none() {
+            return Ok(());
+        }
+        let w = self.w;
+        let (q2, kv) = (2 * w.q, w.kv);
+        let targets = match (linear, stack.is_some()) {
+            (true, true) => vec![
+                (Slot::SsmQkv, self.s.qkvz.at(r * w.qkvz)),
+                (Slot::SsmGate, self.s.qkvz.at(r * w.qkvz + w.channels)),
+            ],
+            (true, false) => vec![
+                (Slot::SsmQkv, self.s.qkvz.at(r * w.channels)),
+                (Slot::SsmGate, self.s.qkvz.at(w.scratch_rows * w.channels + r * w.value)),
+            ],
+            (false, true) => vec![
+                (Slot::AttnQ, self.s.qg.at(r * w.qg)),
+                (Slot::AttnK, self.s.qg.at(r * w.qg + q2)),
+                (Slot::AttnV, self.s.qg.at(r * w.qg + q2 + kv)),
+            ],
+            (false, false) => vec![
+                (Slot::AttnQ, self.s.qg.at(self.qg_at.unwrap_or(r * w.qg))),
+                (Slot::AttnK, self.s.k.at(r * w.kv)),
+                (Slot::AttnV, self.s.v.at(r * w.kv)),
+            ],
+        };
+        let pitch = stack.map(|m| m.rows);
+        let half = stack.filter(|m| {
+            regime == LowRankRegime::Matrix
+                && n as usize <= w.scratch_rows
+                && self.ctx.dense_f16_route(m, n)
+        });
+        let x = at(&self.s.mixed, r * w.hidden);
+        if let Some(m) = half {
+            self.ctx.prepare_half(x, n, m.cols as usize)?;
+        }
+        let stream = self.ctx.stream;
+        for (slot, range) in targets {
+            let Some(site) = self.lora_at(slot) else {
+                continue;
+            };
+            let out = self.s.phase.slice_mut(range);
+            let added = match half {
+                Some(m) => {
+                    let half = self.ctx.stage.x_half.slice(0..n as usize * m.cols as usize);
+                    self.ctx.lora.add_fp16(stream, site, half, out, n, regime, pitch)
+                }
+                None => self.ctx.lora.add(stream, site, x, out, n, regime, pitch),
+            };
+            added.map_err(launch_error("mixer input adapter"))?;
+        }
+        Ok(())
     }
 
     /// Captures layer `il`'s features of this `n`-row pass (the residual's

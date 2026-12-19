@@ -648,10 +648,19 @@ namespace {
 bool MakeConvResid(const float* x, std::uint32_t parts, const float* w,
                    std::uint32_t conv_off, float scale, float* cur, float* blk,
                    float* capture, const kf::SlotEntry* slots,
-                   const std::int32_t* slot_rows, kf::ConvResidArgs* a) {
+                   const std::int32_t* slot_rows, const float* steer_v,
+                   const float* steer_scale, float steer_coefficient,
+                   bool steer_ablate, kf::ConvResidArgs* a) {
   if ((parts != 1 && parts != 8) || conv_off > 6656 - kEmbd ||
       (capture != nullptr && slot_rows == nullptr))
     return false;
+  // A steered verification reads its rows' pre-pass scales.
+  if (steer_v != nullptr && steer_scale == nullptr && capture != nullptr)
+    return false;
+  a->steer_v = steer_v;
+  a->steer_scale = steer_v != nullptr ? steer_scale : nullptr;
+  a->steer_coefficient = steer_coefficient;
+  a->steer_ablate = steer_ablate ? 1 : 0;
   a->x = x;
   a->w = w;
   a->slot = slots;
@@ -673,7 +682,9 @@ bool MixConvResid(const float* st0, const float* st1, const float* st2,
                   const float* w, std::uint32_t conv_off, float scale,
                   float* cur, float* blk, float* capture,
                   const kf::SlotEntry* slots, const std::int32_t* slot_rows,
-                  std::uint32_t ntok, float eps, hipStream_t stream) {
+                  std::uint32_t ntok, float eps, const float* steer_v,
+                  const float* steer_scale, float steer_coefficient,
+                  bool steer_ablate, hipStream_t stream) {
   const float* const given[6] = {st0, st1, st2, st3, st4, st5};
   kf::MixJob j{};
   bool gap = false;
@@ -692,7 +703,8 @@ bool MixConvResid(const float* st0, const float* st1, const float* st2,
   if (ntok == 0 || ntok > kMaxRows || !Fit({ostride}) || ostride < kEmbd)
     return false;
   if (!MakeConvResid(x, parts, w, conv_off, scale, cur, blk, capture, slots,
-                     slot_rows, &j.cr))
+                     slot_rows, steer_v, steer_scale, steer_coefficient,
+                     steer_ablate, &j.cr))
     return false;
   j.has_cr = 1;
   j.query = query;
@@ -709,13 +721,32 @@ bool ConvResid(const float* x, std::uint32_t parts, const float* w,
                std::uint32_t conv_off, float scale, float* cur, float* blk,
                float* capture, const kf::SlotEntry* slots,
                const std::int32_t* slot_rows, std::uint32_t rows,
+               const float* steer_v, const float* steer_scale,
+               float steer_coefficient, bool steer_ablate,
                hipStream_t stream) {
   kf::ConvResidArgs a{};
   if (rows == 0 || rows > kMaxRows ||
       !MakeConvResid(x, parts, w, conv_off, scale, cur, blk, capture, slots,
-                     slot_rows, &a))
+                     slot_rows, steer_v, steer_scale, steer_coefficient,
+                     steer_ablate, &a))
     return false;
   kf::ConvResid(stream, a, I(rows));
+  return true;
+}
+
+bool ConvResidSteerScales(const float* x, std::uint32_t parts,
+                          const float* steer_v, float steer_coefficient,
+                          bool steer_ablate, float* scales, std::uint32_t rows,
+                          hipStream_t stream) {
+  if (rows == 0 || rows > kMaxRows || (parts != 1 && parts != 8))
+    return false;
+  kf::ConvResidArgs a{};
+  a.x = x;
+  a.nsum = parts == 8 ? 8 : 0;
+  a.steer_v = steer_v;
+  a.steer_coefficient = steer_coefficient;
+  a.steer_ablate = steer_ablate ? 1 : 0;
+  kf::ConvResidSteerScales(stream, a, I(rows), scales);
   return true;
 }
 
@@ -1165,16 +1196,18 @@ bool MoeDownPrefill(const void* w, int type, const float* escale,
 }
 
 void MoeTail(const void* pairs, float* state, const float* w, float* cur,
-             int t, int c, float scale, const float* sw, hipStream_t stream) {
+             int t, int c, float scale, const float* sw, const float* sv,
+             const float* ss, hipStream_t stream) {
   kf::MoeTail(stream, static_cast<const float*>(pairs), state, w, cur, t, c,
-              scale, sw);
+              scale, sw, sv, ss);
 }
 
 void MoeTailStateCapture(const void* pairs, const float* old_state,
                          float* dst_state, int t, int c, const float* sw,
+                         const float* sv, const float* ss,
                          hipStream_t stream) {
   kf::MoeTailStateCapture(stream, static_cast<const float*>(pairs), old_state,
-                          dst_state, t, c, sw);
+                          dst_state, t, c, sw, sv, ss);
 }
 
 bool AttnPrefill(std::uint32_t n, std::uint32_t pos0, std::uint32_t cap,

@@ -1,5 +1,5 @@
 # Kernel contract for Inkling 2 Mini (docs/development/DESIGN.md): the
-# kernels of Gufo v0.40.0's src/models/inkling2/hip (kernels.hpp, fast.hpp),
+# kernels of Gufo v0.43.0's src/models/inkling2/hip (kernels.hpp, fast.hpp),
 # called directly or through the flat adapters of adapters.hpp. Extents are
 # element counts (bytes for `bytes`); a launcher without a `stream` parameter
 # takes `hipStream_t` last. Trusted base: a wrong extent compiles and lets a
@@ -207,12 +207,39 @@ params = [
   { name = "channels", kind = "scalar", type = "i32" },
   { name = "hd", kind = "scalar", type = "i32" },
   { name = "scale", kind = "scalar", type = "f32" },
+  { name = "sv", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ss", kind = "const", cpp_type = "const float*", value = "nullptr" },
 ]
 requires = ["t_count >= 1", "t_count <= 65535", "channels >= 1", "hd >= 1", "channels % hd == 0"]
 probes = [
   { t_count = 5, channels = 2304, hd = 128, scale = 0.5, with = ["taps"] },
   { t_count = 1, channels = 100, hd = 10, scale = 1.0 },
 ]
+
+# The steered forms (Gufo #2070): row t of x is read as x_t + ss[t] * sv,
+# the steering of the write as its consumers read it.
+
+[[launcher]]
+name = "conv_steered"
+cpp = "hip::Conv"
+returns = "void"
+doc = "`conv` of the steered rows `x_t + ss[t] * sv`."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t_count * channels" },
+  { name = "state", kind = "in", elem = "f32", len = "channels * 3" },
+  { name = "w", kind = "in", elem = "f32", len = "channels * 4" },
+  { name = "taps", kind = "in", elem = "f32", optional = true, len = "t_count * (channels / hd) * 4" },
+  { name = "out", kind = "out", elem = "f32", len = "t_count * channels" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "channels", kind = "scalar", type = "i32" },
+  { name = "hd", kind = "scalar", type = "i32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "sv", kind = "in", elem = "f32", len = "channels" },
+  { name = "ss", kind = "in", elem = "f32", len = "t_count" },
+]
+requires = ["t_count >= 1", "t_count <= 65535", "channels >= 1", "hd >= 1", "channels % hd == 0"]
+probes = [{ t_count = 5, channels = 2304, hd = 128, scale = 0.5 }]
 
 [[launcher]]
 name = "conv_state_update"
@@ -225,9 +252,28 @@ params = [
   { name = "state", kind = "inout", elem = "f32", len = "channels * 3" },
   { name = "t_count", kind = "scalar", type = "i32" },
   { name = "channels", kind = "scalar", type = "i32" },
+  { name = "sv", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ss", kind = "const", cpp_type = "const float*", value = "nullptr" },
 ]
 requires = ["t_count >= 1", "channels >= 1"]
 probes = [{ t_count = 2, channels = 1024 }, { t_count = 7, channels = 100 }]
+
+[[launcher]]
+name = "conv_state_update_steered"
+cpp = "hip::ConvStateUpdate"
+returns = "void"
+doc = "`conv_state_update` by the steered rows `x_t + ss[t] * sv`."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t_count * channels" },
+  { name = "state", kind = "inout", elem = "f32", len = "channels * 3" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "channels", kind = "scalar", type = "i32" },
+  { name = "sv", kind = "in", elem = "f32", len = "channels" },
+  { name = "ss", kind = "in", elem = "f32", len = "t_count" },
+]
+requires = ["t_count >= 1", "channels >= 1"]
+probes = [{ t_count = 2, channels = 2304 }, { t_count = 7, channels = 100 }]
 
 [[launcher]]
 name = "conv_state_capture"
@@ -241,6 +287,26 @@ params = [
   { name = "dst_state", kind = "out", elem = "f32", len = "channels * 3" },
   { name = "t_count", kind = "scalar", type = "i32" },
   { name = "channels", kind = "scalar", type = "i32" },
+  { name = "sv", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ss", kind = "const", cpp_type = "const float*", value = "nullptr" },
+]
+requires = ["t_count >= 1", "channels >= 1"]
+probes = [{ t_count = 1, channels = 2304 }, { t_count = 5, channels = 33 }]
+
+[[launcher]]
+name = "conv_state_capture_steered"
+cpp = "hip::ConvStateCapture"
+returns = "void"
+doc = "`conv_state_capture` of the steered rows `x_t + ss[t] * sv`."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t_count * channels" },
+  { name = "old_state", kind = "in", elem = "f32", len = "channels * 3" },
+  { name = "dst_state", kind = "out", elem = "f32", len = "channels * 3" },
+  { name = "t_count", kind = "scalar", type = "i32" },
+  { name = "channels", kind = "scalar", type = "i32" },
+  { name = "sv", kind = "in", elem = "f32", len = "channels" },
+  { name = "ss", kind = "in", elem = "f32", len = "t_count" },
 ]
 requires = ["t_count >= 1", "channels >= 1"]
 probes = [{ t_count = 1, channels = 2304 }, { t_count = 5, channels = 33 }]
@@ -908,11 +974,55 @@ params = [
   { name = "visit", kind = "scalar", type = "u32", contract_only = true },
   { name = "ntok", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
+  { name = "steer_v", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_scale", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_coefficient", kind = "const", cpp_type = "float", value = "0.0f" },
+  { name = "steer_ablate", kind = "const", cpp_type = "bool", value = "false" },
 ]
 requires = ["ntok >= 1", "ntok <= 64", "ostride >= 2304", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
 probes = [
   { ostride = 6912, parts = 1, conv_off = 2048, scale = 0.4, visit = 47, ntok = 4, eps = 1e-6, with = ["st0", "nw", "blk"] },
   { ostride = 2304, parts = 8, conv_off = 4352, scale = 0.4, visit = 0, ntok = 1, eps = 1e-6 },
+]
+
+[[launcher]]
+name = "mix_conv_resid_steered"
+cpp = "flat::MixConvResid"
+returns = "supported"
+doc = "`mix_conv_resid` with the operation's input steered (`ConvResidArgs::steer_v`): each row reduces its own steering scale (coefficient for addition, `-coefficient * (x . v)` for ablation) in one fixed order."
+params = [
+  { name = "st0", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st1", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st2", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st3", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st4", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st5", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "query", kind = "in", elem = "f32", len = "2304" },
+  { name = "out", kind = "out", elem = "f32", len = "(ntok - 1) * ostride + 2304" },
+  { name = "ostride", kind = "scalar", type = "u32" },
+  { name = "nw", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "x", kind = "in", elem = "f32", len = "ntok * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "ntok * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "capture", kind = "const", cpp_type = "float*", value = "nullptr" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "ntok", history_bytes = "(conv_off + 2304) * 12", sessions = "distinct" },
+  { name = "slot_rows", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "ntok", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "2304" },
+  { name = "steer_scale", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
+]
+requires = ["ntok >= 1", "ntok <= 64", "ostride >= 2304", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [
+  { ostride = 6912, parts = 1, conv_off = 2048, scale = 0.4, visit = 47, ntok = 4, eps = 1e-6, steer_coefficient = 0.5, steer_ablate = true, with = ["st0", "nw", "blk"] },
+  { ostride = 2304, parts = 8, conv_off = 4352, scale = 0.4, visit = 0, ntok = 1, eps = 1e-6, steer_coefficient = 0.5, steer_ablate = false },
 ]
 
 [[launcher]]
@@ -944,9 +1054,52 @@ params = [
   { name = "visit", kind = "scalar", type = "u32", contract_only = true },
   { name = "ntok", kind = "scalar", type = "u32" },
   { name = "eps", kind = "scalar", type = "f32" },
+  { name = "steer_v", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_scale", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_coefficient", kind = "const", cpp_type = "float", value = "0.0f" },
+  { name = "steer_ablate", kind = "const", cpp_type = "bool", value = "false" },
 ]
 requires = ["ntok >= 1", "ntok <= 64", "ostride >= 2304", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
 probes = [{ ostride = 2304, parts = 8, conv_off = 4352, scale = 0.4, visit = 5, ntok = 3, eps = 1e-6, with = ["st0", "st1", "nw", "blk"] }]
+
+[[launcher]]
+name = "mix_conv_resid_verify_steered"
+cpp = "flat::MixConvResid"
+returns = "supported"
+doc = "`mix_conv_resid_verify` with the operation's input steered by the rows' pre-pass scales (`conv_resid_steer_scales`), which the earlier rows of a session also read steered."
+params = [
+  { name = "st0", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st1", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st2", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st3", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st4", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "st5", kind = "in", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "query", kind = "in", elem = "f32", len = "2304" },
+  { name = "out", kind = "out", elem = "f32", len = "(ntok - 1) * ostride + 2304" },
+  { name = "ostride", kind = "scalar", type = "u32" },
+  { name = "nw", kind = "in", elem = "f32", optional = true, len = "2304" },
+  { name = "x", kind = "in", elem = "f32", len = "ntok * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "ntok * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "ntok * 2304" },
+  { name = "capture", kind = "out", elem = "f32", len = "ntok * 6656" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "ntok", history_bytes = "(conv_off + 2304) * 12" },
+  { name = "slot_rows", kind = "slot_rows", of = "slots" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "ntok", kind = "scalar", type = "u32" },
+  { name = "eps", kind = "scalar", type = "f32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "2304" },
+  { name = "steer_scale", kind = "in", elem = "f32", len = "ntok" },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
+]
+requires = ["ntok >= 1", "ntok <= 64", "ostride >= 2304", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [
+  { ostride = 2304, parts = 8, conv_off = 4352, scale = 0.4, visit = 5, ntok = 3, eps = 1e-6, steer_coefficient = 0.5, steer_ablate = true, with = ["st0", "st1", "nw", "blk"] },
+]
 
 [[launcher]]
 name = "conv_resid"
@@ -966,11 +1119,44 @@ params = [
   { name = "slot_rows", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
   { name = "visit", kind = "scalar", type = "u32", contract_only = true },
   { name = "rows", kind = "scalar", type = "u32" },
+  { name = "steer_v", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_scale", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_coefficient", kind = "const", cpp_type = "float", value = "0.0f" },
+  { name = "steer_ablate", kind = "const", cpp_type = "bool", value = "false" },
 ]
 requires = ["rows >= 1", "rows <= 64", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
 probes = [
   { parts = 8, conv_off = 4352, scale = 0.4, visit = 47, rows = 3, with = ["blk"] },
   { parts = 1, conv_off = 0, scale = 0.4, visit = 0, rows = 1 },
+]
+
+[[launcher]]
+name = "conv_resid_steered"
+cpp = "flat::ConvResid"
+returns = "supported"
+doc = "`conv_resid` with the operation's input steered: one block per row reduces its own steering scale, in the order the mix reduces it."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "rows * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "rows * 2304" },
+  { name = "capture", kind = "const", cpp_type = "float*", value = "nullptr" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "rows", history_bytes = "(conv_off + 2304) * 12", sessions = "distinct" },
+  { name = "slot_rows", kind = "const", cpp_type = "const std::int32_t*", value = "nullptr" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "2304" },
+  { name = "steer_scale", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
+]
+requires = ["rows >= 1", "rows <= 64", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [
+  { parts = 8, conv_off = 4352, scale = 0.4, visit = 47, rows = 3, steer_coefficient = 0.5, steer_ablate = true, with = ["blk"] },
+  { parts = 1, conv_off = 0, scale = 0.4, visit = 0, rows = 1, steer_coefficient = 0.5, steer_ablate = false },
 ]
 
 [[launcher]]
@@ -991,9 +1177,61 @@ params = [
   { name = "slot_rows", kind = "slot_rows", of = "slots" },
   { name = "visit", kind = "scalar", type = "u32", contract_only = true },
   { name = "rows", kind = "scalar", type = "u32" },
+  { name = "steer_v", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_scale", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "steer_coefficient", kind = "const", cpp_type = "float", value = "0.0f" },
+  { name = "steer_ablate", kind = "const", cpp_type = "bool", value = "false" },
 ]
 requires = ["rows >= 1", "rows <= 64", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
 probes = [{ parts = 1, conv_off = 2048, scale = 0.4, visit = 6, rows = 5 }]
+
+[[launcher]]
+name = "conv_resid_verify_steered"
+cpp = "flat::ConvResid"
+returns = "supported"
+doc = "`conv_resid_verify` with the operation's input steered by the rows' pre-pass scales (`conv_resid_steer_scales`)."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "w", kind = "in", elem = "f32", len = "2304 * 4" },
+  { name = "conv_off", kind = "scalar", type = "u32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "cur", kind = "inout", elem = "f32", len = "rows * 2304" },
+  { name = "blk", kind = "out", elem = "f32", optional = true, len = "rows * 2304" },
+  { name = "capture", kind = "out", elem = "f32", len = "rows * 6656" },
+  { name = "slots", kind = "slot_step", cpp_type = "const gufo::models::inkling2::fast::SlotEntry*", stride = "48", entry = "visit", rows = "rows", history_bytes = "(conv_off + 2304) * 12" },
+  { name = "slot_rows", kind = "slot_rows", of = "slots" },
+  { name = "visit", kind = "scalar", type = "u32", contract_only = true },
+  { name = "rows", kind = "scalar", type = "u32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "2304" },
+  { name = "steer_scale", kind = "in", elem = "f32", len = "rows" },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
+]
+requires = ["rows >= 1", "rows <= 64", "parts >= 1", "parts <= 8", "conv_off <= 4352"]
+probes = [
+  { parts = 1, conv_off = 2048, scale = 0.4, visit = 6, rows = 5, steer_coefficient = 0.5, steer_ablate = true },
+]
+
+[[launcher]]
+name = "conv_resid_steer_scales"
+cpp = "flat::ConvResidSteerScales"
+returns = "supported"
+doc = "fast::ConvResidSteerScales: the steering scale of each of `rows` rows of x (summed over `parts`, 1 or 8, rows per row) into `scales`, as the steered conv_resid and mix kernels reduce a row (`conv_resid_steer_scale`)."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * parts * 2304" },
+  { name = "parts", kind = "scalar", type = "u32" },
+  { name = "steer_v", kind = "in", elem = "f32", len = "2304" },
+  { name = "steer_coefficient", kind = "scalar", type = "f32" },
+  { name = "steer_ablate", kind = "scalar", type = "bool" },
+  { name = "scales", kind = "out", elem = "f32", len = "rows" },
+  { name = "rows", kind = "scalar", type = "u32" },
+]
+requires = ["rows >= 1", "rows <= 64", "parts >= 1", "parts <= 8"]
+probes = [
+  { parts = 8, steer_coefficient = 0.5, steer_ablate = true, rows = 64 },
+  { parts = 1, steer_coefficient = 0.5, steer_ablate = true, rows = 3 },
+]
 
 [[launcher]]
 name = "commit_verify_conv"
@@ -1579,9 +1817,31 @@ params = [
   { name = "c", kind = "scalar", type = "i32" },
   { name = "scale", kind = "scalar", type = "f32" },
   { name = "sw", kind = "in", elem = "f32", len = "t * 8" },
+  { name = "sv", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ss", kind = "const", cpp_type = "const float*", value = "nullptr" },
 ]
 requires = ["t >= 1", "t <= 1048560", "c >= 1"]
 probes = [{ t = 17, c = 2304, scale = 0.45 }, { t = 1, c = 10, scale = 1.0 }]
+
+[[launcher]]
+name = "moe_tail_steered"
+cpp = "flat::MoeTail"
+returns = "void"
+doc = "`moe_tail` with token t's slot sum steered: `sum + ss[t] * sv` (Gufo #2070)."
+params = [
+  { name = "pairs", kind = "in", elem = "f16", len = "t * 8 * c" },
+  { name = "state", kind = "inout", elem = "f32", len = "c * 3" },
+  { name = "w", kind = "in", elem = "f32", len = "c * 4" },
+  { name = "cur", kind = "inout", elem = "f32", len = "t * c" },
+  { name = "t", kind = "scalar", type = "i32" },
+  { name = "c", kind = "scalar", type = "i32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "sw", kind = "in", elem = "f32", len = "t * 8" },
+  { name = "sv", kind = "in", elem = "f32", len = "c" },
+  { name = "ss", kind = "in", elem = "f32", len = "t" },
+]
+requires = ["t >= 1", "t <= 1048560", "c >= 1"]
+probes = [{ t = 17, c = 2304, scale = 0.45 }]
 
 [[launcher]]
 name = "moe_tail_state_capture"
@@ -1595,6 +1855,26 @@ params = [
   { name = "t", kind = "scalar", type = "i32" },
   { name = "c", kind = "scalar", type = "i32" },
   { name = "sw", kind = "in", elem = "f32", len = "t * 8" },
+  { name = "sv", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ss", kind = "const", cpp_type = "const float*", value = "nullptr" },
+]
+requires = ["t >= 1", "c >= 1"]
+probes = [{ t = 2, c = 2304 }]
+
+[[launcher]]
+name = "moe_tail_state_capture_steered"
+cpp = "flat::MoeTailStateCapture"
+returns = "void"
+doc = "`moe_tail_state_capture` of the steered slot sums (`moe_tail_steered`)."
+params = [
+  { name = "pairs", kind = "in", elem = "f16", len = "t * 8 * c" },
+  { name = "old_state", kind = "in", elem = "f32", len = "c * 3" },
+  { name = "dst_state", kind = "out", elem = "f32", len = "c * 3" },
+  { name = "t", kind = "scalar", type = "i32" },
+  { name = "c", kind = "scalar", type = "i32" },
+  { name = "sw", kind = "in", elem = "f32", len = "t * 8" },
+  { name = "sv", kind = "in", elem = "f32", len = "c" },
+  { name = "ss", kind = "in", elem = "f32", len = "t" },
 ]
 requires = ["t >= 1", "c >= 1"]
 probes = [{ t = 2, c = 2304 }]
@@ -1613,6 +1893,28 @@ params = [
   { name = "t", kind = "scalar", type = "i32" },
   { name = "c", kind = "scalar", type = "i32" },
   { name = "scale", kind = "scalar", type = "f32" },
+  { name = "sv", kind = "const", cpp_type = "const float*", value = "nullptr" },
+  { name = "ss", kind = "const", cpp_type = "const float*", value = "nullptr" },
+]
+requires = ["t >= 1", "t <= 1048560", "c >= 1"]
+probes = [{ t = 33, c = 2304, scale = 0.45 }]
+
+[[launcher]]
+name = "conv_add_steered"
+cpp = "fast::ConvAdd"
+returns = "void"
+doc = "`conv_add` of the steered rows `x_t + ss[t] * sv` (Gufo #2070)."
+params = [
+  { name = "stream", kind = "stream" },
+  { name = "x", kind = "in", elem = "f32", len = "t * c" },
+  { name = "state", kind = "inout", elem = "f32", len = "c * 3" },
+  { name = "w", kind = "in", elem = "f32", len = "c * 4" },
+  { name = "cur", kind = "inout", elem = "f32", len = "t * c" },
+  { name = "t", kind = "scalar", type = "i32" },
+  { name = "c", kind = "scalar", type = "i32" },
+  { name = "scale", kind = "scalar", type = "f32" },
+  { name = "sv", kind = "in", elem = "f32", len = "c" },
+  { name = "ss", kind = "in", elem = "f32", len = "t" },
 ]
 requires = ["t >= 1", "t <= 1048560", "c >= 1"]
 probes = [{ t = 33, c = 2304, scale = 0.45 }]

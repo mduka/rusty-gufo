@@ -1,0 +1,21 @@
+[package]
+name = "gufo-lora-kernels"
+version = "0.1.0"
+description = "Low-rank update and steering kernels of request-scoped text adapters behind generated, checked Rust launchers"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p gufo-lora-kernels --features gpu
+gpu = []
+
+[dependencies]
+gufo-hip.workspace = true
+
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

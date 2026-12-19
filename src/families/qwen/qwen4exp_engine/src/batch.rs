@@ -6,12 +6,14 @@
 
 use gufo_formats::GgmlType;
 use gufo_hip::{DeviceCopy, DeviceSlice, DeviceSliceMut, DeviceTensor, Stream};
+use gufo_lora::device::{DeviceLoraPlan, LowRankRegime};
 use gufo_qwen4exp_kernels as k;
 
 use crate::config::Config;
 use crate::device::{Attention, Block, Linear, Matrix, Mixer, Moe};
 use crate::executor::{Core, Executor, download_logits, verification_logits};
 use crate::forward::{AttentionControl, Pass, at, at_mut};
+use crate::lora::Slot;
 use crate::mtp::{ARGMAX_PARTS, ArgmaxCandidate, MTP_CANDIDATES, MtpOutput};
 use crate::ngram::{NgramGatherOwner, hash_ngram_rows};
 use crate::routes::{Ctx, Result, launch_error, launched};
@@ -21,6 +23,8 @@ use crate::state::{Q8tKey, ROLLBACK_ROWS, Session};
 pub const BATCH_SESSIONS: usize = 8;
 /// Rows each session brings at most; also the vector kernels' width.
 const DECODE_ROWS: u32 = 8;
+/// The logit rows of the widest batched pass.
+pub(crate) const MAX_BATCH_ROWS: u32 = BATCH_SESSIONS as u32 * DECODE_ROWS;
 // A batched decode between a prefill pass's layer groups stays below the
 // rows the pass parks.
 const _: () = assert!(BATCH_SESSIONS * DECODE_ROWS as usize <= crate::executor::PARKED_ROWS);
@@ -496,6 +500,9 @@ impl Pass<'_> {
                     c.hidden_size,
                     c.hc_count,
                     c.rms_eps,
+                    None,
+                    0.0,
+                    false,
                 )
                 .map_err(launch_error("combine"))?;
                 if launch == gufo_hip::Launch::Launched {
@@ -518,6 +525,9 @@ impl Pass<'_> {
                     c.hidden_size,
                     c.hc_count,
                     c.rms_eps,
+                    None,
+                    0.0,
+                    false,
                 )
                 .map_err(launch_error("combine"))?;
                 if launch == gufo_hip::Launch::Launched {
@@ -540,6 +550,9 @@ impl Pass<'_> {
             c.hc_count,
             c.rms_eps,
             true,
+            None,
+            0.0,
+            false,
         )
         .map_err(launch_error("combine"))
     }
@@ -547,7 +560,11 @@ impl Pass<'_> {
     /// The shared expert's gated projection over all rows into `shexp_up`
     /// (`GatedDenseBatch`).
     fn gated_dense_batch(&mut self, up: &Matrix, gate: &Matrix, rows: u32) -> Result<()> {
-        let q8 = up.format() == GgmlType::Q8_0
+        // A gate or up update takes `gated_dense`'s separate projections, as
+        // decode does (Gufo #2040).
+        let inputs = self.shared_inputs();
+        let q8 = !inputs.any()
+            && up.format() == GgmlType::Q8_0
             && gate.format() == GgmlType::Q8_0
             && up.rows == gate.rows
             && up.cols == gate.cols;
@@ -557,7 +574,7 @@ impl Pass<'_> {
         let mut first = 0;
         while first < rows {
             let n = fit.min(rows - first);
-            self.gated_dense_rows(up, gate, q8, first, n)?;
+            self.gated_dense_rows(up, gate, q8, first, n, inputs)?;
             first += fit;
         }
         Ok(())
@@ -571,6 +588,7 @@ impl Pass<'_> {
         q8: bool,
         first: u32,
         rows: u32,
+        inputs: crate::lora::SharedInputs,
     ) -> Result<()> {
         let w = self.w;
         let cols = up.cols as usize;
@@ -613,6 +631,7 @@ impl Pass<'_> {
                     None,
                     n,
                     None,
+                    inputs,
                 )?;
                 self.ctx.stage.q8t_src = None;
                 self.ctx.stage.half_src = None;
@@ -622,11 +641,18 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// Router, shared and routed experts over all rows (`MoeBatch`).
+    /// Router, shared and routed experts over all rows (`MoeBatch`),
+    /// steered when the pass's plan steers.
     pub fn moe_batch(&mut self, m: &Moe, rows: u32) -> Result<()> {
         if rows <= DECODE_ROWS {
             return self.moe(m, rows, false);
         }
+        self.moe_batch_rows(m, rows)?;
+        self.steer_output(rows, true)
+    }
+
+    /// [`Pass::moe_batch`] past one chunk, without the steering.
+    fn moe_batch_rows(&mut self, m: &Moe, rows: u32) -> Result<()> {
         let c = self.ctx.config().clone();
         let stream = self.ctx.stream;
         let used = c.num_experts_used;
@@ -703,6 +729,9 @@ impl Pass<'_> {
             && rows <= k::ROUTE_ROWS
             && k::q8_1_bytes(rows.div_ceil(DECODE_ROWS) as usize * 8, m.shexp_down.cols as usize)
                 <= self.ctx.stage.moe_side_q8.len();
+        let shared_lora = [Slot::SharedGate, Slot::SharedUp, Slot::SharedDown]
+            .into_iter()
+            .any(|slot| self.lora_at(slot).is_some());
         let fork = if overlap {
             let side = self.ctx.side;
             let fork = stream
@@ -725,6 +754,9 @@ impl Pass<'_> {
                         own,
                     ]
                     .into_iter()
+                    // The shared expert's adapter updates take the rank
+                    // scratch on the side.
+                    .chain(shared_lora.then(|| self.ctx.lora.scratch_allocation()).flatten())
                     .try_for_each(|memory| fork.hand_over(memory))
                 })
                 .map_err(|e| format!("side stream fork: {e}"))?;
@@ -804,6 +836,7 @@ impl Pass<'_> {
                 };
                 launched(result, "batched routed vector projection failed")?;
             }
+            let routed_lora = self.lora_at(Slot::RoutedDown);
             let ([gate_e], [down_e]) =
                 self.s.phase.views([self.s.gate_e.at(0)], [self.s.down_e.at(0)]);
             let (gate_e, mut down_e) =
@@ -833,7 +866,7 @@ impl Pass<'_> {
                         m.down_exps.view(),
                         gate_e,
                         self.s.ids.slice(0..slots),
-                        down_e,
+                        down_e.reborrow(),
                         hidden,
                         ff,
                         slots as u32,
@@ -845,8 +878,21 @@ impl Pass<'_> {
                     "batched routed vector projection failed",
                 )?;
             }
-            // LoRA seam (Gufo #1681, #1964): the request LoRA's routed-down
-            // term goes here, over `gate_e` into `down_e` by `ids`.
+            // The request adapter's routed-down term, over `gate_e` into
+            // `down_e` by `ids` (Gufo #1681, #2018).
+            if let Some(site) = routed_lora {
+                self.ctx
+                    .lora
+                    .add_indexed(
+                        stream,
+                        site,
+                        gate_e,
+                        down_e,
+                        slots as u32,
+                        self.s.ids.slice(0..slots),
+                    )
+                    .map_err(launch_error("routed expert down adapter"))?;
+            }
             if let Some(fork) = fork {
                 fork.join().map_err(|e| format!("side stream join: {e}"))?;
             }
@@ -879,10 +925,10 @@ impl Pass<'_> {
             && up.cols == gate.cols
             && up.experts == gate.experts
             && used <= 32;
-        // Their down rows too (one run grouping over both chunks' slots).
-        // LoRA seam (Gufo #1681, #1964): a request LoRA's routed-down term
-        // adapts them per chunk, which keeps this off.
-        let q8_down = q8_pairs && down.cols == gate.rows;
+        // Their down rows too (one run grouping over both chunks' slots),
+        // unless a request adapter updates them per chunk (Gufo #1681).
+        let q8_down =
+            q8_pairs && down.cols == gate.rows && self.lora_at(Slot::RoutedDown).is_none();
         let scratch_bytes = self.ctx.stage.mmq.len();
         let w = self.w;
         let mut ready_next = false;
@@ -993,10 +1039,25 @@ impl Pass<'_> {
             std::mem::swap(&mut stage.x_q8t, &mut stage.moe_side_q8);
             stage.q8t_src = Some(mixed_key);
         }
-        // LoRA seam (Gufo #2018): the request LoRA's shared-down term runs
-        // here, on the shared expert's stream; it reads and writes only the
-        // shared expert's rows.
-        down
+        down?;
+        // The request adapter's shared-down term runs on the shared expert's
+        // stream: it reads and writes only the shared expert's rows (Gufo
+        // #2018).
+        if let Some(site) = self.lora_at(Slot::SharedDown) {
+            self.ctx
+                .lora
+                .add(
+                    self.ctx.stream,
+                    site,
+                    at(&self.s.shexp_up, 0),
+                    at_mut(&mut self.s.shexp_out, 0),
+                    rows,
+                    LowRankRegime::SmallRows,
+                    None,
+                )
+                .map_err(launch_error("shared expert down adapter"))?;
+        }
+        Ok(())
     }
 }
 
@@ -1434,6 +1495,13 @@ impl Executor {
         if items.is_empty() || items.len() > BATCH_SESSIONS {
             return Err("decode batch must contain 1..8 sessions".into());
         }
+        self.core.lora.failed_rows.clear();
+        // One pass applies one adapter plan (Gufo #1538). Refuse a mix
+        // before any pending recurrent rows are materialized.
+        let first = items[0].session.lora.as_ref();
+        if items.iter().any(|item| !DeviceLoraPlan::compatible(first, item.session.lora.as_ref())) {
+            return Err("decode batch mixes adapter selections".into());
+        }
         // Batched GatedDeltaNet launches chain each request's recurrent state
         // as the single-request decode route does (Gufo #1550's
         // `GdnBatchItem::ring`): they take the history a chained rollback
@@ -1587,11 +1655,34 @@ impl Executor {
             self.core.ple_pending = true;
         }
         let body = BatchBody { offsets, sparse, complete, rows, chains };
+        // The pass applies the first session's plan (`PassLora`), which the
+        // others share; it goes back after.
+        self.core.lora.lend(items[0].session.lora.take(), false);
         let result = self.core.forward_batch_body(&self.stream, items, &body);
         let drained = self.stream.synchronize();
         self.core.reset_route();
+        // Each row whose adapted logits are not finite fails its own lane
+        // (`ReadLoraStatus`, `SelectBatchLogits`).
+        let status = match (&result, &drained, self.core.lora.plan.is_some()) {
+            (Ok(()), Ok(()), true) => {
+                let vocab = c.vocab_size;
+                let Core { lora, batch_logits, .. } = &mut self.core;
+                match batch_logits.as_ref() {
+                    Some(logits) => {
+                        let logits = logits.slice(0..(rows * vocab) as usize);
+                        lora.nonfinite_rows(&self.stream, logits, rows, vocab).map(Some)
+                    }
+                    None => Err("batch logits missing".into()),
+                }
+            }
+            _ => Ok(None),
+        };
+        items[0].session.lora = self.core.lora.take();
         result.map_err(|e| e.to_string())?;
         drained.map_err(|e| format!("batched forward: {e}"))?;
+        if let Some(failed) = status? {
+            self.core.lora.failed_rows = failed;
+        }
         for (i, item) in items.iter_mut().enumerate() {
             let s = &mut *item.session;
             if s.cancelled() {
@@ -1626,6 +1717,11 @@ impl Executor {
             || rows > batch_rows - offset
         {
             return Err("logit rows outside the completed decode batch".into());
+        }
+        // A failed lane's rows still occupy their place in the batch.
+        let failed = &self.core.lora.failed_rows;
+        if !failed.is_empty() && failed[offset as usize..(offset + rows) as usize].contains(&true) {
+            return Err(crate::lora::NONFINITE_LOGITS.into());
         }
         self.core.selected = Some(offset);
         if let Some(logits) = logits {
@@ -2267,6 +2363,7 @@ impl Core {
             }
             self.use_scratch();
             let mut pass = self.pass(stream, 0);
+            pass.lora_layer = Some(il as u32);
             // The previous layer's MoE epilogue and combine may wait for
             // this mixer's fused launch (below), which warms the next
             // projection's rows as a single session's does (Gufo #2035).
@@ -2334,6 +2431,14 @@ impl Core {
                     }
                 },
             }
+            // The packed rows take their input updates once, before the
+            // batched recurrence or any session's consumer reads them (Gufo
+            // #2039).
+            let (linear, stack) = match &layer.block {
+                Block::Linear(l) => (true, l.ssm_in.as_ref()),
+                Block::Attention(a) => (false, a.qkv.as_ref()),
+            };
+            pass.add_mixer_inputs(stack, linear, 0, rows, LowRankRegime::SmallRows)?;
             // The batched GatedDeltaNet's epilogue wrote the output
             // projection's Q8_1 rows (`gdn_q8`).
             let mut gdn_q8 = false;
@@ -2441,20 +2546,35 @@ impl Core {
                 self.stage.q8t_src = Some(Q8tKey::q8_1(out.address(), rows, w.value));
             }
             let mut pass = self.pass(stream, 0);
-            match &layer.block {
-                Block::Linear(l) => pass.ctx.dense_batch(
-                    &l.out,
-                    pass.s.phase.slice(pass.s.gdn_out.at(0)),
-                    at_mut(&mut pass.s.block_out, 0),
-                    rows,
-                )?,
-                Block::Attention(a) => pass.ctx.dense_batch(
-                    &a.out,
-                    pass.s.phase.slice(pass.s.ctx.at(0)),
-                    at_mut(&mut pass.s.block_out, 0),
-                    rows,
-                )?,
+            // The layer's sites take the pass's adapter plan.
+            pass.lora_layer = Some(il as u32);
+            let (out, x) = match &layer.block {
+                Block::Linear(l) => (&l.out, pass.s.gdn_out),
+                Block::Attention(a) => (&a.out, pass.s.ctx),
+            };
+            pass.ctx.dense_batch(
+                out,
+                pass.s.phase.slice(x.at(0)),
+                at_mut(&mut pass.s.block_out, 0),
+                rows,
+            )?;
+            // Every lane's F32 mixer rows, a cancelled lane's zeros included
+            // (Gufo #1538).
+            if let Some(site) = pass.lora_at(Slot::MixerOut) {
+                pass.ctx
+                    .lora
+                    .add(
+                        stream,
+                        site,
+                        pass.s.phase.slice(x.at(0)),
+                        at_mut(&mut pass.s.block_out, 0),
+                        rows,
+                        LowRankRegime::SmallRows,
+                        None,
+                    )
+                    .map_err(launch_error("mixer output adapter"))?;
             }
+            pass.steer_output(rows, false)?;
             // This combine/mix pair has no residual reader in between:
             // decode-sized rows take the session route's single launch;
             // wider rows and deferred or other-format states keep the

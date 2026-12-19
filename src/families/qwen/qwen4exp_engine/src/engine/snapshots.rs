@@ -12,7 +12,7 @@ impl Snapshotter {
         session_host_bytes(
             s.tokens.len() as u32,
             self.vocab,
-            s.image_identity(s.tokens.len()).len(),
+            s.lora_identity().len() + s.image_identity(s.tokens.len()).len(),
         ) + self.saver.bytes(&s.native, s.kept_hidden_rows())
     }
 
@@ -48,7 +48,7 @@ impl Snapshotter {
         if !s.native.vision.layout().images.is_empty() {
             return 0;
         }
-        session_host_bytes(position, self.vocab, 0)
+        session_host_bytes(position, self.vocab, s.lora_identity().len())
             + self.saver.checkpoint_bytes(&s.native, position)
     }
 
@@ -162,7 +162,8 @@ impl Snapshotter {
         hidden_rows: u32,
         executor_bytes: u64,
     ) -> Vec<u8> {
-        let host_bytes = session_host_bytes(tokens.len() as u32, self.vocab, identity.len());
+        let identities = s.lora_identity().len() + identity.len();
+        let host_bytes = session_host_bytes(tokens.len() as u32, self.vocab, identities);
         let mut out = vec![0u8; host_bytes as usize];
         self.write_head(&mut out, s, tokens, logits, identity, hidden_rows, executor_bytes);
         out
@@ -182,7 +183,8 @@ impl Snapshotter {
         executor: impl FnOnce(&mut [u8]) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
         let token_count = tokens.len() as u32;
-        let host_bytes = session_host_bytes(token_count, self.vocab, identity.len());
+        let identities = s.lora_identity().len() + identity.len();
+        let host_bytes = session_host_bytes(token_count, self.vocab, identities);
         // Huge pages, as in the C++ `SessionSnapshot`: a 4 KiB fault per page
         // of a fresh buffer made captures several times slower while other
         // sessions decode.
@@ -205,8 +207,9 @@ impl Snapshotter {
         executor_bytes: u64,
     ) {
         let token_count = tokens.len() as u32;
+        let lora = s.lora_identity();
         let h = &mut out[..SESSION_HEADER_BYTES];
-        h[..8].copy_from_slice(&SESSION_MAGIC);
+        h[..8].copy_from_slice(if lora.is_empty() { &SESSION_MAGIC } else { &LORA_SESSION_MAGIC });
         h[8..12].copy_from_slice(&SNAPSHOT_PAYLOAD_VERSION.to_le_bytes());
         h[12..16].copy_from_slice(&self.vocab.to_le_bytes());
         h[16..20].copy_from_slice(&token_count.to_le_bytes());
@@ -220,6 +223,8 @@ impl Snapshotter {
         h[116..120].copy_from_slice(&s.native.yarn_factor.to_le_bytes());
         s.lookup.save().write(&mut h[120..120 + LookupState::BYTES]);
         let mut at = SESSION_HEADER_BYTES;
+        out[at..at + lora.len()].copy_from_slice(lora);
+        at += lora.len();
         out[at..at + identity.len()].copy_from_slice(identity);
         at += identity.len();
         for &t in tokens {
@@ -322,9 +327,11 @@ impl SessionSnapshot {
     }
 }
 
-pub(super) fn session_host_bytes(token_count: u32, vocab: u32, image_bytes: usize) -> u64 {
+/// The session part's bytes: header, the adapter and image identities
+/// (`identity_bytes` together), tokens and logits.
+pub(super) fn session_host_bytes(token_count: u32, vocab: u32, identity_bytes: usize) -> u64 {
     SESSION_HEADER_BYTES as u64
-        + image_bytes as u64
+        + identity_bytes as u64
         + 4 * u64::from(token_count)
         + 4 * u64::from(vocab)
 }
@@ -483,7 +490,9 @@ impl Model {
         }
         let word =
             |at: usize| u32::from_le_bytes(payload[at..at + 4].try_into().unwrap_or_default());
-        if payload[..8] != SESSION_MAGIC || word(8) != SNAPSHOT_PAYLOAD_VERSION {
+        let lora = s.lora_identity().to_vec();
+        let magic = if lora.is_empty() { SESSION_MAGIC } else { LORA_SESSION_MAGIC };
+        if payload[..8] != magic || word(8) != SNAPSHOT_PAYLOAD_VERSION {
             return Err("session snapshot format is not supported".into());
         }
         let (vocab, token_count, hidden_rows) = (word(12), word(16), word(20));
@@ -496,18 +505,16 @@ impl Model {
         if !lookup.valid(token_count as usize) {
             return Err("session snapshot prompt-lookup state is invalid".into());
         }
+        let host_bytes =
+            session_host_bytes(token_count, vocab, lora.len() + identity_bytes as usize);
         if vocab != self.vocab_size()
             || token_count == 0
             || concurrency != self.decode_concurrency()
             || token_count > s.context_size()
             || (identity_bytes != 0 && identity_bytes != 32)
-            || total as u64
-                != session_host_bytes(token_count, vocab, identity_bytes as usize)
-                    .saturating_add(executor_bytes)
-            || payload.len()
-                < session_host_bytes(token_count, vocab, identity_bytes as usize) as usize
-            || (at != 0
-                && at as u64 != session_host_bytes(token_count, vocab, identity_bytes as usize))
+            || total as u64 != host_bytes.saturating_add(executor_bytes)
+            || payload.len() < host_bytes as usize
+            || (at != 0 && at as u64 != host_bytes)
         {
             return Err("session snapshot does not fit this session".into());
         }
@@ -516,6 +523,10 @@ impl Model {
             return Err("session snapshot draft policy is invalid".into());
         }
         let mut at = SESSION_HEADER_BYTES;
+        if payload[at..at + lora.len()] != lora[..] {
+            return Err("snapshot requires its matching LoRA selection".into());
+        }
+        at += lora.len();
         let identity = payload[at..at + identity_bytes as usize].to_vec();
         if !identity.is_empty() && identity != s.image_identity(token_count as usize) {
             return Err("image snapshot requires its matching prompt attachment".into());

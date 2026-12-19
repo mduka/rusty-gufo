@@ -5,20 +5,27 @@
 //! slot entries and index in its session from the step's slot batch. With a
 //! drafter the graph also copies each row's features into `d_feat`, and a
 //! decode step or a commit injects the kept rows into the sessions' drafter
-//! contexts.
+//! contexts. An adapted step (`DLayer<true>`) runs eagerly with its plan's
+//! updates and checks its rows' logits; a plan that only steers, one term
+//! per site, runs the stock step with its terms fused into the
+//! post-convolutions, captured apart from stock (Gufo #2070).
 
 use std::cell::RefCell;
 
 use gufo_hip::{Bf16, DeviceBuffer, DeviceSlice, Event, Fork, LaunchError, SlotStep, Stream};
 use gufo_inkling2_kernels as k;
+use gufo_lora::device::{DeviceLoraPlan, LowRankRegime, SteeringRows, check_lora_logits};
 
+use super::lora::{
+    EMBEDDING_SITE, LoraScratch, NONFINITE_ROW, attention_site, expert_site, fuses_steering,
+};
 use super::model::{Layer, Model, MoeFormat, Tensor, tap};
 use super::scratch::Decode;
 use super::{
     CHUNK, CONV_CHANNELS, CONV_OFF_ATTN, CONV_OFF_FFN, EMBD, Engine, Error, FEATURE_FLOATS,
-    GROUPED_BATCH_VERIFY_ROWS, GROUPED_VERIFY_ROWS, GraphKey, LinearSample, MAX_SPLIT,
+    GROUPED_BATCH_VERIFY_ROWS, GROUPED_VERIFY_ROWS, GraphKey, LinearSample, MAX_B, MAX_SPLIT,
     MMA_HEAD_ROWS, MMA_ROWS, PREFETCH_BLOCKS, Q, Result, S_CTL, S_IN, S_PROJ, Session,
-    draft_target, feature_index, from, from_mut, launched,
+    draft_target, feature_index, from, from_mut, launched, report_lanes,
 };
 use crate::drafter;
 
@@ -70,6 +77,50 @@ struct Body<'a, 's> {
     pf_start: &'a Event,
     pf_done: &'a Event,
     plan: Plan,
+    /// An adapted step's updates.
+    lora: Option<Adapter<'a>>,
+    /// A steering-only plan fused into the stock step.
+    fused: Option<Fused<'a>>,
+}
+
+/// The selection of an adapted step and the rank scratch of its small-row
+/// updates (`DLayer<true>`'s `plan`, `lora_scratch_`).
+struct Adapter<'a> {
+    plan: &'a DeviceLoraPlan,
+    rank: &'a mut DeviceBuffer<f32>,
+}
+
+/// A steering-only plan fused into the stock step's post-convolutions
+/// (`steer_`) and the pre-pass scales of a verification's attention and
+/// expert writes (`d_steer_scale`, `[2][B]`).
+struct Fused<'a> {
+    plan: &'a DeviceLoraPlan,
+    scales: &'a mut DeviceBuffer<f32>,
+}
+
+/// The selection of a step whose first session holds `plan` (the sessions
+/// of a step share it): an adapted step's updates, or a steering-only plan
+/// fused into the stock step (`FusesSteering`).
+fn step_selection<'a>(
+    plan: Option<&'a DeviceLoraPlan>,
+    scratch: &'a mut Option<LoraScratch>,
+) -> Result<(Option<Adapter<'a>>, Option<Fused<'a>>)> {
+    let Some(plan) = plan else {
+        return Ok((None, None));
+    };
+    let Some(scratch) = scratch.as_mut() else {
+        return Err(Error::Failed("inkling2: an adapted step without the adapter scratch".into()));
+    };
+    Ok(if fuses_steering(plan) {
+        (None, Some(Fused { plan, scales: &mut scratch.steer_decode }))
+    } else {
+        (Some(Adapter { plan, rank: &mut scratch.rank }), None)
+    })
+}
+
+/// `rows` rows of the hidden width (`SteerRows`).
+fn steer_rows(rows: usize) -> SteeringRows {
+    SteeringRows { count: rows as u32, stride: EMBD }
 }
 
 /// The source of a deferred post-convolution and residual.
@@ -94,6 +145,8 @@ struct Pending {
     visit: u32,
     /// The finished block this operation starts (`ca.blk`).
     blk: Option<usize>,
+    /// The site whose fused steering term the post-convolution applies.
+    steer: Option<usize>,
 }
 
 /// One body's bookkeeping (`d_visits`, `d_visit`, `nblk_alloc`, `d_states`,
@@ -167,7 +220,75 @@ enum MixTo {
     Mixf,
 }
 
+/// A deferred operation's input rows and how many partials each row sums;
+/// a macro, so the borrow covers only the input's field of the decode.
+macro_rules! pend_x {
+    ($d:expr, $x:expr) => {
+        match $x {
+            PendX::Ao => ($d.ao.as_slice(), 1),
+            PendX::MoePart => ($d.moe_part.as_slice(), 8),
+            PendX::Moe => ($d.moe.as_slice(), 1),
+        }
+    };
+}
+
+/// The direction of the fused steering term at `site`, for a prefetch list
+/// (`TouchSteer`).
+fn touch_steer<'r>(
+    fused: Option<&'r Fused<'_>>,
+    ranges: &mut Vec<DeviceSlice<'r, u8>>,
+    site: usize,
+) {
+    if let Some(v) = fused.and_then(|f| f.plan.sole_steer(site)).and_then(|t| t.v.cast()) {
+        ranges.push(v);
+    }
+}
+
+/// The steering scales of a write's rows in `[2][B]`: the attention's,
+/// then the expert's.
+fn scale_rows(ffn: bool, nb: usize) -> std::ops::Range<usize> {
+    let off = if ffn { MAX_B } else { 0 };
+    off..off + nb
+}
+
 impl Body<'_, '_> {
+    /// The fused steering of the write of `x` at `site` (`FuseSteer`): the
+    /// site when the plan steers it. A decode row's kernel reduces its own
+    /// scale; a verification row reads the steered inputs of the rows
+    /// before it, so a pre-pass writes the rows' scales first.
+    fn fuse_steer(
+        &mut self,
+        s: &Stream,
+        site: usize,
+        x: PendX,
+        ffn: bool,
+    ) -> LResult<Option<usize>> {
+        let (nb, verify) = (self.nb(), self.plan.verify);
+        let Some(f) = self.fused.as_mut() else {
+            return Ok(None);
+        };
+        let Some(term) = f.plan.sole_steer(site) else {
+            return Ok(None);
+        };
+        if verify {
+            let (x, parts) = pend_x!(self.d, x);
+            launched(
+                k::conv_resid_steer_scales(
+                    s,
+                    x,
+                    parts,
+                    term.v,
+                    term.coefficient,
+                    term.ablate,
+                    f.scales.slice_mut(scale_rows(ffn, nb)),
+                    nb as u32,
+                ),
+                "conv_resid_steer_scales",
+            )?;
+        }
+        Ok(Some(site))
+    }
+
     fn eps(&self) -> f32 {
         self.m.config.rms_eps
     }
@@ -191,18 +312,19 @@ impl Body<'_, '_> {
         };
         let scale = 1.0 / 5f32.sqrt();
         let d = &mut *self.d;
-        let (x, parts) = match p.x {
-            PendX::Ao => (d.ao.as_slice(), 1),
-            PendX::MoePart => (d.moe_part.as_slice(), 8),
-            PendX::Moe => (d.moe.as_slice(), 1),
-        };
+        let (x, parts) = pend_x!(d, p.x);
         let blk = match p.blk {
             Some(i) => Some(d.blk[i].as_mut_slice()),
             None => None,
         };
-        let r = if self.plan.verify {
-            let cap = from_mut(&mut d.vcap, p.visit as usize * CONV_CHANNELS * VERIFY_ROWS);
-            k::conv_resid_verify(
+        let steer = match (p.steer, &self.fused) {
+            (Some(site), Some(f)) => f.plan.sole_steer(site).map(|t| (t, &*f.scales)),
+            _ => None,
+        };
+        // A steered decode row without pre-pass scales takes one block per
+        // row, which reduces the row's scale itself.
+        let r = match (self.plan.verify, steer) {
+            (true, None) => k::conv_resid_verify(
                 s,
                 x,
                 parts,
@@ -211,13 +333,30 @@ impl Body<'_, '_> {
                 scale,
                 d.cur.as_mut_slice(),
                 blk,
-                cap,
+                from_mut(&mut d.vcap, p.visit as usize * CONV_CHANNELS * VERIFY_ROWS),
                 self.step,
                 p.visit,
                 nb,
-            )
-        } else {
-            k::conv_resid(
+            ),
+            (true, Some((t, scales))) => k::conv_resid_verify_steered(
+                s,
+                x,
+                parts,
+                w,
+                off as u32,
+                scale,
+                d.cur.as_mut_slice(),
+                blk,
+                from_mut(&mut d.vcap, p.visit as usize * CONV_CHANNELS * VERIFY_ROWS),
+                self.step,
+                p.visit,
+                nb,
+                t.v,
+                scales.slice(scale_rows(p.ffn, nb as usize)),
+                t.coefficient,
+                t.ablate,
+            ),
+            (false, None) => k::conv_resid(
                 s,
                 x,
                 parts,
@@ -229,7 +368,23 @@ impl Body<'_, '_> {
                 self.step,
                 p.visit,
                 nb,
-            )
+            ),
+            (false, Some((t, _))) => k::conv_resid_steered(
+                s,
+                x,
+                parts,
+                w,
+                off as u32,
+                scale,
+                d.cur.as_mut_slice(),
+                blk,
+                self.step,
+                p.visit,
+                nb,
+                t.v,
+                t.coefficient,
+                t.ablate,
+            ),
         };
         launched(r, "conv_resid")
     }
@@ -286,11 +441,7 @@ impl Body<'_, '_> {
                 *slot = Some(lo[i].as_slice());
             }
             let blk = p.blk.map(|_| hi[0].as_mut_slice());
-            let (x, parts) = match p.x {
-                PendX::Ao => (d.ao.as_slice(), 1),
-                PendX::MoePart => (d.moe_part.as_slice(), 8),
-                PendX::Moe => (d.moe.as_slice(), 1),
-            };
+            let (x, parts) = pend_x!(d, p.x);
             let out = match to {
                 MixTo::Inp => d.inp.as_mut_slice(),
                 MixTo::Mixed => d.mixed.as_mut_slice(),
@@ -298,9 +449,19 @@ impl Body<'_, '_> {
                 MixTo::Mixf => d.mixf.as_mut_slice(),
             };
             let [nw0, _, _] = nw;
-            let r = if self.plan.verify {
-                let cap = from_mut(&mut d.vcap, p.visit as usize * CONV_CHANNELS * VERIFY_ROWS);
-                k::mix_conv_resid_verify(
+            let steer = match (p.steer, &self.fused) {
+                (Some(site), Some(f)) => f.plan.sole_steer(site).map(|t| (t, &*f.scales)),
+                _ => None,
+            };
+            let cur = d.cur.as_mut_slice();
+            let cap = from_mut(&mut d.vcap, p.visit as usize * CONV_CHANNELS * VERIFY_ROWS);
+            let (step, visit, off) = (self.step, p.visit, off as u32);
+            let r = match (self.plan.verify, steer) {
+                (true, None) => k::mix_conv_resid_verify(
+                    s, st[0], st[1], st[2], st[3], st[4], st[5], query, out, ostride, nw0, x,
+                    parts, w, off, scale, cur, blk, cap, step, visit, nb, eps,
+                ),
+                (true, Some((t, scales))) => k::mix_conv_resid_verify_steered(
                     s,
                     st[0],
                     st[1],
@@ -315,18 +476,25 @@ impl Body<'_, '_> {
                     x,
                     parts,
                     w,
-                    off as u32,
+                    off,
                     scale,
-                    d.cur.as_mut_slice(),
+                    cur,
                     blk,
                     cap,
-                    self.step,
-                    p.visit,
+                    step,
+                    visit,
                     nb,
                     eps,
-                )
-            } else {
-                k::mix_conv_resid(
+                    t.v,
+                    scales.slice(scale_rows(p.ffn, nb as usize)),
+                    t.coefficient,
+                    t.ablate,
+                ),
+                (false, None) => k::mix_conv_resid(
+                    s, st[0], st[1], st[2], st[3], st[4], st[5], query, out, ostride, nw0, x,
+                    parts, w, off, scale, cur, blk, step, visit, nb, eps,
+                ),
+                (false, Some((t, _))) => k::mix_conv_resid_steered(
                     s,
                     st[0],
                     st[1],
@@ -341,15 +509,18 @@ impl Body<'_, '_> {
                     x,
                     parts,
                     w,
-                    off as u32,
+                    off,
                     scale,
-                    d.cur.as_mut_slice(),
+                    cur,
                     blk,
-                    self.step,
-                    p.visit,
+                    step,
+                    visit,
                     nb,
                     eps,
-                )
+                    t.v,
+                    t.coefficient,
+                    t.ablate,
+                ),
             };
             return launched(r, "mix_conv_resid");
         }
@@ -820,6 +991,9 @@ impl Body<'_, '_> {
             if half {
                 ranges.push(half_bytes(&l.ffn_gate_inp16).ok_or_else(|| missing("router"))?);
             }
+            // The steering direction of the attention write, which the next
+            // mix reads on the critical path.
+            touch_steer(self.fused.as_ref(), &mut ranges, attention_site(ip));
             pf.touch(&ranges)?;
         }
 
@@ -1045,6 +1219,19 @@ impl Body<'_, '_> {
             } else {
                 Self::generic(s, &l.attn_output, d.ob.as_slice(), d.ao.as_mut_slice())?;
             }
+            if let Some(a) = self.lora.as_mut() {
+                a.plan.add(
+                    s,
+                    attention_site(ip),
+                    d.ob.as_slice(),
+                    d.ao.as_mut_slice(),
+                    nb,
+                    LowRankRegime::SmallRows,
+                    Some(a.rank.as_mut_slice()),
+                    None,
+                )?;
+                a.plan.steer(s, attention_site(ip), d.ao.as_mut_slice(), steer_rows(nb))?;
+            }
         }
         {
             let blk = if ip.is_multiple_of(c.attn_res_block as usize) {
@@ -1061,7 +1248,8 @@ impl Body<'_, '_> {
             } else {
                 None
             };
-            b.pend = Some(Pending { x: PendX::Ao, layer: ip, ffn: false, visit, blk });
+            let steer = self.fuse_steer(s, attention_site(ip), PendX::Ao, false)?;
+            b.pend = Some(Pending { x: PendX::Ao, layer: ip, ffn: false, visit, blk, steer });
         }
 
         // The next visit's q projection and attention-input controllers,
@@ -1071,6 +1259,9 @@ impl Body<'_, '_> {
         {
             let n = &m.layers[next];
             let mut ranges = vec![bytes_of(&n.attn_q)];
+            // This visit's expert write direction, read by the next visit's
+            // mix.
+            touch_steer(self.fused.as_ref(), &mut ranges, expert_site(ip));
             if half && next_msg {
                 for ctl in &n.controllers()?[..3] {
                     ranges.push(half_bytes(&ctl.down16).ok_or_else(|| missing("down"))?);
@@ -1417,6 +1608,17 @@ impl Body<'_, '_> {
                     EMBD as i32,
                     8,
                 )?;
+                if let Some(a) = &self.lora {
+                    a.plan.add_indexed(
+                        s,
+                        expert_site(ip),
+                        d.g_act.as_slice(),
+                        d.g_ye.as_mut_slice(),
+                        8,
+                        d.ids8.slice(0..8),
+                        None,
+                    )?;
+                }
                 k::moe_combine(
                     s,
                     d.g_ye.as_slice(),
@@ -1426,9 +1628,35 @@ impl Body<'_, '_> {
                     1,
                     8,
                 )?;
+                if let Some(a) = &self.lora {
+                    a.plan.steer(s, expert_site(ip), d.moe.as_mut_slice(), steer_rows(1))?;
+                }
             }
         }
-        b.pend = Some(Pending { x, layer: ip, ffn: true, visit, blk: None });
+        if let Some(a) = &self.lora
+            && l.moe.is_some()
+        {
+            // weighted pair rows, as the down projection wrote them
+            a.plan.add_indexed(
+                s,
+                expert_site(ip),
+                d.act8.as_slice(),
+                d.moe_part.as_mut_slice(),
+                pairs,
+                d.ids8.slice(0..pairs),
+                Some(d.wts8.as_slice()),
+            )?;
+            // Weighted partials: ablation commutes with the slot sum.
+            a.plan.steer_routed(
+                s,
+                expert_site(ip),
+                d.moe_part.as_mut_slice(),
+                steer_rows(pairs),
+                d.ids8.slice(0..pairs),
+            )?;
+        }
+        let steer = self.fuse_steer(s, expert_site(ip), x, true)?;
+        b.pend = Some(Pending { x, layer: ip, ffn: true, visit, blk: None, steer });
         Ok(())
     }
 
@@ -1492,6 +1720,15 @@ impl Body<'_, '_> {
                 EMBD as i32,
                 d.tokens.bound() as usize,
             )?;
+            if let Some(a) = &self.lora {
+                a.plan.add_embedding(
+                    s,
+                    EMBEDDING_SITE,
+                    d.tokens.slice(0..nb),
+                    d.cur.as_mut_slice(),
+                    nb,
+                )?;
+            }
             k::rms_norm_in_place(
                 s,
                 EMBD as i32,
@@ -1684,13 +1921,37 @@ fn upload_step(e: &mut Engine, tokens: &[i32], positions: &[usize]) -> Result<()
     Ok(())
 }
 
+/// The graphs a step runs through: the stock ones, or with a fused
+/// steering plan the steered ones (`kSteerGraphBit`), which are dropped when
+/// the plan steers otherwise than they bake (`SteerGraphs`).
+fn graphs_of<'g>(
+    graphs: &'g mut gufo_hip::GraphCache<GraphKey>,
+    steered: &'g mut gufo_hip::GraphCache<GraphKey>,
+    identity: &mut u64,
+    fused: Option<&Fused<'_>>,
+) -> &'g mut gufo_hip::GraphCache<GraphKey> {
+    let Some(f) = fused else {
+        return graphs;
+    };
+    let steering = f.plan.steering_graph_identity();
+    if *identity != steering {
+        steered.clear();
+        *identity = steering;
+    }
+    steered
+}
+
 /// Runs the body of `plan` for the filled `step` through the engine's
-/// graphs.
+/// graphs; an adapted step runs eagerly (`BuildDecode<true>`).
 fn run_step(
     graphs: &mut gufo_hip::GraphCache<GraphKey>,
     stream: &Stream,
     mut body: Body<'_, '_>,
 ) -> Result<()> {
+    if body.lora.is_some() {
+        body.build(stream)?;
+        return Ok(());
+    }
     let key = GraphKey {
         ctx: body.plan.ctx,
         rows: body.plan.nb as u32,
@@ -1700,6 +1961,29 @@ fn run_step(
     };
     graphs.run(stream, key, |s| body.build(s))?;
     Ok(())
+}
+
+/// Marks the step's first `rows` rows whose logits are not finite
+/// (`CheckAdaptedRows`) and copies the marks to the host, which reads them
+/// after the step's synchronization ([`failed_rows`]).
+fn check_rows(e: &mut Engine, rows: usize) -> Result<()> {
+    let v = e.model.config.n_vocab_text as usize;
+    let Some(scratch) = e.lora.as_mut() else {
+        return Err(Error::Failed("inkling2: an adapted step without the adapter scratch".into()));
+    };
+    let s = &e.stream;
+    s.fill_bytes(scratch.status.slice_mut(0..rows), 0)?;
+    check_lora_logits(s, e.logits.slice(0..rows * v), scratch.status.slice_mut(0..rows), rows, v)?;
+    s.download_async_front(scratch.status.slice(0..rows), &mut scratch.status_host)?;
+    Ok(())
+}
+
+/// The rows [`check_rows`] marked, once the step synchronized.
+fn failed_rows(e: &Engine, rows: usize) -> Result<&[u32]> {
+    let Some(scratch) = e.lora.as_ref() else {
+        return Err(Error::Failed("inkling2: an adapted step without the adapter scratch".into()));
+    };
+    Ok(&scratch.status_host.host()?[..rows])
 }
 
 /// Fills the step outputs after the graph: argmax and linear samples of
@@ -1826,8 +2110,29 @@ fn inject_rows(
     d.inject_rows(stream, &target, &mut list)
 }
 
+/// Sessions of one step.
+const MAX_LANES: usize = super::MAX_B;
+
+/// The step's sessions' slot tables with their rows, and the first
+/// session's selection, which the step's sessions share.
+fn tables_and_plan<'s>(
+    sessions: &'s mut [&mut Session],
+    counts: impl Iterator<Item = usize> + 's,
+) -> Result<(impl Iterator<Item = (&'s mut Table, usize)>, Option<&'s DeviceLoraPlan>)> {
+    let Some((first, rest)) = sessions.split_first_mut() else {
+        return Err(Error::Failed("inkling2: a step without sessions".into()));
+    };
+    let Session { table, lora, .. } = &mut **first;
+    let tables = std::iter::once(table).chain(rest.iter_mut().map(|s| &mut s.table)).zip(counts);
+    Ok((tables, lora.as_ref()))
+}
+
+type Table = gufo_hip::SlotTable<gufo_hip::F16, f32>;
+
 /// One decode step of `n` distinct sessions, one token each, as one graph
-/// launch: the weights are read once for all of them (`DecodeN`).
+/// launch: the weights are read once for all of them (`DecodeN`). A lane
+/// whose adapted logits are not finite does not advance (`failures`: see
+/// [`Engine::decode_batch`]).
 pub(crate) fn decode_n(
     e: &mut Engine,
     sessions: &mut [&mut Session],
@@ -1835,11 +2140,13 @@ pub(crate) fn decode_n(
     output: Output<'_>,
     argmax: Option<&mut [i32]>,
     linear: Option<(&[LinearSample], &mut [i32])>,
+    failures: Option<&mut [Option<Error>]>,
 ) -> Result<()> {
     let n = sessions.len();
     let positions: Vec<usize> = sessions.iter().map(|s| s.pos).collect();
     let maxpos = positions.iter().copied().max().unwrap_or(0);
     let ctx = bucket_ctx(maxpos);
+    let checked = sessions.first().is_some_and(|s| s.lora.is_some());
     upload_step(e, tokens, &positions)?;
     {
         let Engine {
@@ -1852,11 +2159,17 @@ pub(crate) fn decode_n(
             logits,
             slots,
             graphs,
+            steered_graphs,
+            steer_identity,
             decode_prefetch,
             drafter,
+            lora,
             ..
         } = e;
-        let step = slots.fill(stream, sessions.iter_mut().map(|s| (&mut s.table, 1)))?;
+        let (tables, plan) = tables_and_plan(sessions, std::iter::repeat(1))?;
+        let step = slots.fill(stream, tables)?;
+        let (lora, fused) = step_selection(plan, lora)?;
+        let graphs = graphs_of(graphs, steered_graphs, steer_identity, fused.as_ref());
         let plan = Plan {
             nb: n,
             ctx,
@@ -1865,8 +2178,22 @@ pub(crate) fn decode_n(
             prefetch: *decode_prefetch,
             features: drafter.is_some(),
         };
-        let body = Body { m: model, d: decode, logits, step: &step, side, pf_start, pf_done, plan };
+        let body = Body {
+            m: model,
+            d: decode,
+            logits,
+            step: &step,
+            side,
+            pf_start,
+            pf_done,
+            plan,
+            lora,
+            fused,
+        };
         run_step(graphs, stream, body)?;
+    }
+    if checked {
+        check_rows(e, n)?;
     }
     let v = e.model.config.n_vocab_text as usize;
     match output {
@@ -1899,16 +2226,30 @@ pub(crate) fn decode_n(
     let rows: Vec<(usize, usize)> = (0..n).map(|b| (b, 1)).collect();
     inject_rows(e, sessions, &rows)?;
     finish_samples(e, n, argmax, linear_out)?;
-    for s in sessions.iter_mut() {
-        s.pos += 1;
+    if !checked {
+        for s in sessions.iter_mut() {
+            s.pos += 1;
+        }
+        return Ok(());
     }
-    Ok(())
+    // Every finite lane advances before a failure returns, so the outcome
+    // does not depend on lane order.
+    let status = failed_rows(e, n)?;
+    for (s, &row) in sessions.iter_mut().zip(status) {
+        if row != NONFINITE_ROW {
+            s.pos += 1;
+        }
+    }
+    report_lanes(status.iter().map(|&row| row == NONFINITE_ROW), failures)
 }
 
 /// One verification step: for each of the distinct sessions, `counts[g]`
 /// tokens at its next positions (rows of a session consecutive), every row
 /// with the arithmetic of a one-token decode at its position; no session
-/// advances (`VerifyN`).
+/// advances (`VerifyN`). A lane with an adapted row whose logits are not
+/// finite keeps no rows to commit (`failures`: see
+/// [`Engine::decode_batch`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_n(
     e: &mut Engine,
     sessions: &mut [&mut Session],
@@ -1917,6 +2258,7 @@ pub(crate) fn verify_n(
     host_logits: bool,
     argmax: Option<&mut [i32]>,
     linear: Option<(&[LinearSample], &mut [i32])>,
+    failures: Option<&mut [Option<Error>]>,
 ) -> Result<()> {
     let mut positions = Vec::with_capacity(tokens.len());
     let mut maxpos = 0;
@@ -1929,6 +2271,7 @@ pub(crate) fn verify_n(
     }
     let n = positions.len();
     let ctx = bucket_ctx(maxpos);
+    let checked = sessions.first().is_some_and(|s| s.lora.is_some());
     upload_step(e, tokens, &positions)?;
     {
         let Engine {
@@ -1941,13 +2284,18 @@ pub(crate) fn verify_n(
             logits,
             slots,
             graphs,
+            steered_graphs,
+            steer_identity,
             decode_prefetch,
             drafter,
+            lora,
             ..
         } = e;
         let one = sessions.len() == 1;
-        let step =
-            slots.fill(stream, sessions.iter_mut().zip(counts).map(|(s, &c)| (&mut s.table, c)))?;
+        let (tables, plan) = tables_and_plan(sessions, counts.iter().copied())?;
+        let step = slots.fill(stream, tables)?;
+        let (lora, fused) = step_selection(plan, lora)?;
+        let graphs = graphs_of(graphs, steered_graphs, steer_identity, fused.as_ref());
         let plan = Plan {
             nb: n,
             ctx,
@@ -1956,14 +2304,44 @@ pub(crate) fn verify_n(
             prefetch: *decode_prefetch,
             features: drafter.is_some(),
         };
-        let body = Body { m: model, d: decode, logits, step: &step, side, pf_start, pf_done, plan };
+        let body = Body {
+            m: model,
+            d: decode,
+            logits,
+            step: &step,
+            side,
+            pf_start,
+            pf_done,
+            plan,
+            lora,
+            fused,
+        };
         run_step(graphs, stream, body)?;
+    }
+    if checked {
+        check_rows(e, n)?;
     }
     if host_logits {
         let v = e.model.config.n_vocab_text as usize;
         e.stream.download_async_front(e.logits.slice(0..n * v), &mut e.decode.rows_host)?;
     }
-    sample_rows(e, n, argmax, linear)
+    sample_rows(e, n, argmax, linear)?;
+    if !checked {
+        return Ok(());
+    }
+    // Every failed lane's rows are dropped before a failure returns, so none
+    // of them can commit.
+    let status = failed_rows(e, n)?;
+    let mut failed = [false; MAX_LANES];
+    let mut row = 0;
+    for ((s, &count), failed) in sessions.iter_mut().zip(counts).zip(&mut failed) {
+        *failed = status[row..row + count].contains(&NONFINITE_ROW);
+        if *failed {
+            s.verify_rows = 0;
+        }
+        row += count;
+    }
+    report_lanes(failed[..sessions.len()].iter().copied(), failures)
 }
 
 /// Keeps the first `keeps[g]` rows of each session's verification: the
