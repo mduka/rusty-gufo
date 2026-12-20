@@ -813,8 +813,7 @@ pub(crate) fn dense_qwen_runner(
             model_path: options.draft_model_path.into(),
             max_draft_tokens: options.max_draft_tokens,
             min_draft_tokens: options.min_draft_tokens,
-            // Each model sets its draft policy: the 27B adapts its blocks.
-            policy: DraftPolicy::Adaptive,
+            policy: DENSE_QWEN_DRAFT_POLICY,
         }),
         serve_cli::SpeculativeBackend::DSpark => {
             return Err(Error::invalid("DSpark HTTP decoding requires a DeepSeek model"));
@@ -1319,6 +1318,19 @@ pub(crate) fn inkling2_options(
     })
 }
 
+/// The dense Qwen provider's draft policy (`qwen27-q4`'s speculative
+/// defaults): the 27B adapts its DFlash2 blocks.
+const DENSE_QWEN_DRAFT_POLICY: DraftPolicy = DraftPolicy::Adaptive;
+
+/// The draft policy the loaded backend reports on its load line, as Gufo's
+/// provider defaults give one (`ResolveSpeculativeSettings`): only the dense
+/// Qwen runner's DFlash2 declares one.
+fn draft_policy(options: &LlmOptions) -> Option<&'static str> {
+    (options.speculative == serve_cli::SpeculativeBackend::DFlash
+        && gufo_qwen35::runner::supports(Path::new(&options.model)))
+    .then_some(DENSE_QWEN_DRAFT_POLICY.name())
+}
+
 /// The draft limit the loaded backend uses: Gemma 4 defaults to its own.
 fn draft_limit(options: &LlmOptions) -> u32 {
     if !options.draft_tokens_supplied && gufo_gemma4::runner::supports(Path::new(&options.model)) {
@@ -1521,11 +1533,14 @@ fn load_text_stages(
     load_log.complete(
         &format!(
             "model={} sessions={session_count} context_tokens={} speculative={} \
-             draft_limit={} disk_cache={}{served_names}",
+             draft_limit={}{} disk_cache={}{served_names}",
             backend.model_id(),
             if loom { backend.max_context() } else { options.max_context },
             options.speculative.name(),
             draft_limit(options),
+            draft_policy(options)
+                .map(|policy| format!(" draft_policy={policy}"))
+                .unwrap_or_default(),
             if options.cache_disk_directory.as_os_str().is_empty() { "off" } else { "enabled" }
         ),
         !loom,

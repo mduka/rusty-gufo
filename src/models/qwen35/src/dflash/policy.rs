@@ -22,6 +22,14 @@ impl DraftPolicy {
             _ => Err("DFlash2 draft policy must be fixed or adaptive".into()),
         }
     }
+
+    /// The policy's name in Gufo's load line (`draft_policy=`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Adaptive => "adaptive",
+        }
+    }
 }
 
 /// Relative draft-plus-verification cost of 1..=7 drafts for one Q4 request.

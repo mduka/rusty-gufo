@@ -33,6 +33,9 @@ Notable user-facing changes are recorded here. Versions follow
   left unset from the sampling the model recommends for these commands, as
   without adapters (none on Inkling 2 Mini, which stays greedy unless
   `--temperature` is given).
+* The load line of a 27B or dense Qwen3.5 server decoding with DFlash2
+  names its draft policy (`draft_policy=adaptive`) between `draft_limit`
+  and `disk_cache`, as Gufo's does from its provider's speculative defaults.
 * **Breaking:** transcriptions carry Gufo 0.43.0's timed result (#1869):
   `verbose_json`, the streamed `transcript.text.done` event and `gufo
   transcribe --format json`, whose schema is now `gufo.transcription.v1`
