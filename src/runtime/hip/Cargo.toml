@@ -38,7 +38,7 @@ required-features = ["gpu", "cache-testing"]
 
 [[test]]
 name = "cache_lending"
-required-features = ["gpu", "cache"]
+required-features = ["gpu", "cache-testing"]
 
 [[test]]
 name = "remap_probes"

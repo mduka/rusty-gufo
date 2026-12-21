@@ -543,6 +543,29 @@ impl<E: Engine> InventoryAdapter<E> {
         self.submit_with(&slot.component.tracking, false, || copy().map_err(hip))
     }
 
+    /// Has a valid state with no transfer pending complete its deferred
+    /// work (`complete`: a capture's preparation or a commit's
+    /// materialization); work queued on the engine's streams is fenced anew,
+    /// for the capture's settlement.
+    fn complete_deferred(
+        &self,
+        slot: &mut EngineSlot<E>,
+        complete: impl FnOnce(&mut E::State) -> gufo_core::text::Result<bool>,
+    ) -> CacheResult<()> {
+        if !self.is_valid(slot) || slot.component.pending() {
+            return Ok(());
+        }
+        let queued = complete(&mut slot.engine)
+            .map_err(|error| CacheError::Runtime(error.message().to_string()))?;
+        if queued && !self.engine.info().calls_end_settled {
+            let fence = &mut slot.component.fence;
+            if self.engine.with_streams(|stream, sides| fence.record(stream, sides)).is_err() {
+                fence.clear();
+            }
+        }
+        Ok(())
+    }
+
     /// Waits until the slot's work finished, for copies that order
     /// themselves after no stream.
     fn settle_slot(&self, slot: &EngineSlot<E>) -> CacheResult<()> {
@@ -1082,18 +1105,7 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
     /// order themselves behind the fence.
     fn begin_capture(&self, slot: &mut EngineSlot<E>) -> CacheResult<CaptureScope> {
         let settled_calls = self.engine.info().calls_end_settled;
-        if self.is_valid(slot) && !slot.component.pending() {
-            let queued = slot
-                .engine
-                .prepare_capture()
-                .map_err(|error| CacheError::Runtime(error.message().to_string()))?;
-            if queued && !settled_calls {
-                let fence = &mut slot.component.fence;
-                if self.engine.with_streams(|stream, sides| fence.record(stream, sides)).is_err() {
-                    fence.clear();
-                }
-            }
-        }
+        self.complete_deferred(slot, EngineState::prepare_capture)?;
         if !self.inventory().lends_append_rows() && (settled_calls || self.gathered.is_some()) {
             return Ok(CaptureScope::default());
         }
@@ -1105,6 +1117,13 @@ impl<E: Engine> Adapter for InventoryAdapter<E> {
         let capture = Arc::clone(&slot.component.capture);
         *capture.lock().unwrap_or_else(PoisonError::into_inner) = Some(settled);
         Ok(CaptureScope::new(CaptureEnd(capture)))
+    }
+
+    /// The state's deferred work, at the commit of a frontier the cache
+    /// captures beside the next admission; that capture's
+    /// [`begin_capture`](Self::begin_capture) then waits only for the fence.
+    fn materialize_frontier(&self, slot: &mut EngineSlot<E>) -> CacheResult<()> {
+        self.complete_deferred(slot, EngineState::materialize_frontier)
     }
 
     fn capture_private(

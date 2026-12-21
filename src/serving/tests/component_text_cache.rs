@@ -1292,6 +1292,31 @@ fn optional_frontiers_leave_the_next_prompt_a_complete_capture() {
 }
 
 #[test]
+fn commit_completes_deferred_work_for_the_frontier_task_only() {
+    let runner = Arc::new(FakeRunner::default());
+    let cache = cache(&runner, 2);
+    let prompt = [1, 2, 3, 4];
+    // A frontier past the prompt with no peer: the task captures it beside
+    // the next admission, so the commit completes its deferred work.
+    let mut first = acquire(&cache, &prompt, true);
+    commit_with_output(&runner, &mut first, &prompt, &[5, 6, 7, 8]);
+    assert_eq!(runner.adapter().frontier_materializations(), 1);
+    // No frontier capture at the prompt's end.
+    let other = [90, 91, 92, 93];
+    let mut second = acquire(&cache, &other, true);
+    append(&runner, &mut second, &other);
+    second.commit(Vec::new(), None, other.to_vec()).expect("commit");
+    assert_eq!(runner.adapter().frontier_materializations(), 1);
+    // A busy peer: the commit captures the frontier itself, whose capture
+    // scope completes the work.
+    let mut peer = acquire(&cache, &[70, 71], true);
+    let mut busy = acquire(&cache, &[80, 81], true);
+    commit_with_output(&runner, &mut busy, &[80, 81], &[82, 83]);
+    assert_eq!(runner.adapter().frontier_materializations(), 1);
+    peer.invalidate();
+}
+
+#[test]
 fn prompt_capture_reclaims_unused_generated_state_first() {
     let runner = Arc::new(FakeRunner { private_blocks: 2, ..FakeRunner::default() });
     let cache = cache(&runner, 1);

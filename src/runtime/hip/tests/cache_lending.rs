@@ -2,15 +2,16 @@
 //! `tests/mem/cache_lending_test.cpp` and `cache_surrender_test.cpp`):
 //! segments take state pages or pinned host pages, the state pages are one
 //! pointer for the CPU and the GPU (host writes, transfers both ways,
-//! unaligned copies), only state pages are lent to sessions, a lent page's
+//! unaligned copies, the snapshot kernel at the pages' own address for whole
+//! pages), only state pages are lent to sessions, a lent page's
 //! blocks stay reserved until it comes back, the cache's checkpoints are
 //! evicted (shed) to free whole pages, a backing that may not lend gives
 //! sessions none, and a host-pressure surrender gives back free state pages
 //! and pinned segments, the state pages committed again later at their
 //! addresses behind the remap barrier.
 //!
-//! cargo test --profile gpu-test -p gufo-hip --features gpu,cache --test
-//! cache_lending
+//! cargo test --profile gpu-test -p gufo-hip --features gpu,cache-testing
+//! --test cache_lending
 
 #![allow(clippy::unwrap_used)]
 
@@ -200,9 +201,34 @@ fn sessions_borrow_state_pages_of_the_cache() {
     let mut transfer = transfers.try_acquire().unwrap();
     let mut down = transfer.download(device.as_slice(), &home, &inner).unwrap();
     assert_eq!(down.wait(), TransferResult::Succeeded);
-    drop(down);
-    drop(transfer);
+    // Unaligned ends take `hipMemcpyAsync`, HIP telling the pages by their
+    // pointer.
+    let copies = transfer.kernel_copies();
+    drop((down, transfer));
+    assert_eq!(copies, 0);
     assert_eq!(inner.to_vec().unwrap(), source);
+    // A whole page takes the snapshot kernel both ways, at the pages' own
+    // address as their device alias (Gufo's `CopySnapshot`).
+    let pattern: Vec<u8> = (0..first.len()).map(|i| (i * 7 % 253) as u8).collect();
+    let mut whole = home.alloc::<u8>(first.len()).unwrap();
+    home.upload(&pattern, whole.as_mut_slice()).unwrap();
+    let mut transfer = transfers.try_acquire().unwrap();
+    let mut down = transfer.download(whole.as_slice(), &home, &first).unwrap();
+    assert_eq!(down.wait(), TransferResult::Succeeded);
+    let copies = transfer.kernel_copies();
+    drop((down, transfer));
+    assert_eq!(copies, 1);
+    assert_eq!(first.to_vec().unwrap(), pattern);
+    let mut back = home.alloc::<u8>(first.len()).unwrap();
+    let mut transfer = transfers.try_acquire().unwrap();
+    let mut up = transfer.upload(&first, back.as_mut_slice(), &home).unwrap();
+    assert_eq!(up.wait(), TransferResult::Succeeded);
+    let copies = transfer.kernel_copies();
+    drop((up, transfer));
+    assert_eq!(copies, 1);
+    let mut restored = vec![0; first.len()];
+    home.download(back.as_slice(), &mut restored).unwrap();
+    assert_eq!(restored, pattern);
     first.write(&mut |bytes| bytes.fill(0x5a)).unwrap();
     drop(first);
 

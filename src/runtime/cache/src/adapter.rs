@@ -201,6 +201,17 @@ pub trait Adapter: Send + Sync + 'static {
         Ok(CaptureScope::default())
     }
 
+    /// Called at the commit of a live frontier that a capture beside the
+    /// next request's admission reads: completes the work its execution
+    /// deferred, which [`begin_capture`](Self::begin_capture) would
+    /// otherwise complete there, leaving the state equal in content. Gufo's
+    /// `Lease::Commit` reads the frontier's positions through the adapter's
+    /// `CaptureState`, which applies Flash-Next's chained recurrent state
+    /// (`MaterializeGdnBeside`). The default does nothing.
+    fn materialize_frontier(&self, _slot: &mut Self::Slot) -> Result<()> {
+        Ok(())
+    }
+
     /// Transfers touch exactly the supplied range/buffer. Private state is
     /// copied whole; append rows use component-specific positions, never
     /// prompt length. Errors before submission return `Err`; once queued,

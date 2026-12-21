@@ -91,11 +91,27 @@ fn inventory(layout: &StateLayout, context: u32) -> Inventory {
     inventory
 }
 
-/// Bytes `[offset, offset + out.len())` of `values` as little-endian F32.
+/// Bytes `[offset, offset + out.len())` of `values` as little-endian F32:
+/// whole values in one pass, as Gufo's `memcpy`, a
+/// partial value at either end byte by byte.
 fn f32_bytes(values: &[f32], offset: usize, out: &mut [u8]) {
-    for (i, byte) in out.iter_mut().enumerate() {
-        let at = offset + i;
-        *byte = values[at / 4].to_le_bytes()[at % 4];
+    let mut at = offset;
+    let mut out = out;
+    let within = at % 4;
+    if within != 0 && !out.is_empty() {
+        let take = (4 - within).min(out.len());
+        out[..take].copy_from_slice(&values[at / 4].to_le_bytes()[within..within + take]);
+        at += take;
+        out = &mut out[take..];
+    }
+    let (words, tail) = out.as_chunks_mut::<4>();
+    let first = at / 4;
+    let last = first + words.len();
+    for (word, value) in words.iter_mut().zip(&values[first..last]) {
+        *word = value.to_le_bytes();
+    }
+    if !tail.is_empty() {
+        tail.copy_from_slice(&values[last].to_le_bytes()[..tail.len()]);
     }
 }
 

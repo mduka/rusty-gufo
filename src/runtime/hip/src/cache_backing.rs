@@ -1323,10 +1323,11 @@ pub struct TransferStream {
 
 /// Host pages of a transfer: their address, and the device alias of the same
 /// byte while they are registered. State pages ([`StatePageMemory`]) are
-/// device memory the CPU maps at the same address: `device`, without an
-/// alias, so their copies take `hipMemcpyAsync` and let HIP tell device
-/// from host by the pointers, as Gufo's snapshot copy does for pages
-/// `hipHostGetDevicePointer` does not know.
+/// device memory the CPU maps at the same address: `device`, and their own
+/// address as the alias, which `hipHostGetDevicePointer` returns for them in
+/// Gufo's snapshot copy, so they take the snapshot kernel by the same rule;
+/// a copy too short or unaligned for it lets HIP tell device from host by
+/// the pointers.
 struct HostSide {
     host: *mut u8,
     alias: Option<usize>,
@@ -1382,7 +1383,7 @@ fn host_side(region: &Region, write: bool) -> Result<(HostSide, Keep), HipError>
                 .access(resolved.offset(), resolved.len(), write)
                 .map_err(|_| HipError::refused("cache memory is lent or in use"))?;
             return Ok((
-                HostSide { host: address as *mut u8, alias: None, device: true },
+                HostSide { host: address as *mut u8, alias: Some(address), device: true },
                 Box::new((access, region.clone())),
             ));
         }
@@ -1555,10 +1556,11 @@ impl TransferStream {
     /// Gufo's `CopySnapshotToHost` (`download`) and `CopySnapshotToDevice`:
     /// between `device` (memory of a stream, kept by this transfer) and
     /// `host` pages, through the snapshot kernel on the pages' device alias
-    /// when they are registered, all three addresses are 16-byte aligned and
-    /// at least 4 KiB move; `hipMemcpyAsync` otherwise (pageable pages,
-    /// unaligned or short ranges). A region never spans two registrations,
-    /// so the alias is contiguous over the copy (Gufo #1117).
+    /// when they have one (registered pages, and state pages at their own
+    /// address), all three addresses are 16-byte aligned and at least 4 KiB
+    /// move; `hipMemcpyAsync` otherwise (pageable pages, unaligned or short
+    /// ranges). A region never spans two registrations or state ranges, so
+    /// the alias is contiguous over the copy (Gufo #1117).
     fn copy_snapshot(
         &mut self,
         device: usize,
@@ -1577,7 +1579,8 @@ impl TransferStream {
                 && aligned16(alias)
         });
         let Some(alias) = alias else {
-            // State pages are device memory: HIP tells by the pointers.
+            // A state-page copy too short or unaligned for the kernel: device
+            // memory, HIP tells by the pointers.
             return if download {
                 self.copy(
                     host.host,

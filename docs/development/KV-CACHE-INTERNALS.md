@@ -170,13 +170,15 @@ through its stream; prefill starts and idle periods sweep the park's
 released addresses (`resources.settle`), and host-pressure relief gives the
 state pool's free pages back before pinned segments.
 
-Copies between device memory and registered pages use Gufo's snapshot copy
-(`CopySnapshotToHost`/`ToDevice`): its kernel, verbatim, reads or writes the
-pages through their device alias when the device address, the pages and the
-alias are 16-byte aligned and at least 4 KiB move; pageable pages, shorter or
-unaligned ranges, rows another slot lends and observed rows keep
-`hipMemcpyAsync`. A region never spans two registrations, so the alias is
-contiguous over a copy (Gufo splits at registration boundaries, #1117).
+Copies between device memory and registered pages or state pages use
+Gufo's snapshot copy (`CopySnapshotToHost`/`ToDevice`): its kernel,
+verbatim, reads or writes the pages through their device alias (a state
+page's is its own address, which the CPU and the GPU share) when the device
+address, the pages and the alias are 16-byte aligned and at least 4 KiB
+move; pageable pages, shorter or unaligned ranges, rows another slot lends
+and observed rows keep `hipMemcpyAsync`. A region never spans two
+registrations or state ranges, so the alias is contiguous over a copy (Gufo
+splits at registration boundaries, #1117).
 Gemma 4 copies plainly (`TransferStream::plain_copies`), as its extension
 does.
 
@@ -340,7 +342,7 @@ next prefill. A segment is admitted only while
 the host keeps its reserve available (4 GiB, or `--cache-ram-reserve-bytes`)
 and, on hosts that charge registered pages to
 the device heap, while the heap keeps its dispatch reserve (Gufo #903). The
-io_uring long-term pin and the alias copy kernel are not ported.
+io_uring long-term pin is not ported.
 
 ## Generated frontiers and retention
 

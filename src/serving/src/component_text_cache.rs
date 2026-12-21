@@ -7021,6 +7021,17 @@ impl<R: TextModelRunner> ComponentLease<R> {
             }
         }
         let mut slot = self.slot.take().ok_or(Error::logic("inactive component lease"))?;
+        // Gufo reads the positions through the adapter's `CaptureState`,
+        // which applies a chained recurrent state (`MaterializeGdnBeside`)
+        // and throws if that fails: the frontier task then finds no work
+        // left to wait for beside the next admission.
+        if async_frontier
+            && let Err(error) = shared.adapter().materialize_frontier(slot.capture_slot()?)
+        {
+            self.slot = None;
+            self.invalidate();
+            return Err(error.into());
+        }
         let positions = shared.adapter().positions(slot.slot()?);
         let location = slot.location()?;
         if let Err(error) = slot.commit() {

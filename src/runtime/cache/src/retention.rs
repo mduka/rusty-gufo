@@ -646,10 +646,12 @@ impl RetentionPolicy {
     fn related(&self, root: usize, peer: usize) -> bool {
         let a = self.checkpoint(root);
         let b = self.checkpoint(peer);
+        // The boundaries first: of a pair's two directions, at most one
+        // compares identities.
         root != peer
+            && a.boundary() < b.boundary()
             && a.compatibility() == b.compatibility()
             && a.input() == b.input()
-            && a.boundary() < b.boundary()
             && prefix(a.tokens(), b.tokens())
     }
 
@@ -1393,9 +1395,18 @@ impl RetentionPolicy {
         if r.new_payload_bytes > limits.total_bytes || r.new_payload_bytes > limits.ram_bytes {
             return self.refuse(r, purpose, RetentionReason::ByteCapacity);
         }
+        // Nothing changes the records between the record guards and the
+        // first full-table eviction below unless a reclaim intervenes, so
+        // one selection serves them all: on a full table it is the O(n²)
+        // part of an admission.
+        let mut record_victim = None;
         // The optional-role record guard precedes the exact-match search.
-        if self.size == limit && !continuation(r.purpose) && self.victim(r, true) == limit {
-            return self.refuse(r, purpose, RetentionReason::RecordCapacity);
+        if self.size == limit && !continuation(r.purpose) {
+            let victim = self.victim(r, true);
+            if victim == limit {
+                return self.refuse(r, purpose, RetentionReason::RecordCapacity);
+            }
+            record_victim = Some(victim);
         }
         // Exact replacement keeps explicit and inferred branch status even
         // if capture later needs space.
@@ -1415,8 +1426,12 @@ impl RetentionPolicy {
                 break;
             }
         }
-        if exact == limit && self.size == limit && self.victim(r, true) == limit {
-            return self.refuse(r, purpose, RetentionReason::RecordCapacity);
+        if exact == limit && self.size == limit {
+            let victim = record_victim.unwrap_or_else(|| self.victim(r, true));
+            if victim == limit {
+                return self.refuse(r, purpose, RetentionReason::RecordCapacity);
+            }
+            record_victim = Some(victim);
         }
         // An exact replacement keeps its conversation's reuse.
         let mut reused_at = None;
@@ -1434,6 +1449,7 @@ impl RetentionPolicy {
             let checkpoint = match capture() {
                 Ok(checkpoint) => checkpoint,
                 Err(error) if error.is_exhausted() => {
+                    record_victim = None;
                     if self.reclaim_for(r, exact).is_none() {
                         return self.refuse(r, purpose, RetentionReason::ByteCapacity);
                     }
@@ -1467,6 +1483,7 @@ impl RetentionPolicy {
                 Ok(entry) => entry,
                 Err(error) if error.is_exhausted() => {
                     drop(checkpoint);
+                    record_victim = None;
                     if self.reclaim_for(r, exact).is_none() {
                         return self.refuse(r, purpose, RetentionReason::ByteCapacity);
                     }
@@ -1484,7 +1501,7 @@ impl RetentionPolicy {
                 let rank = self.priority(exact, Some(r));
                 self.erase(exact, RetentionReason::ExactReplacement, rank);
             } else if self.size == limit {
-                let victim = self.victim(r, true);
+                let victim = record_victim.take().unwrap_or_else(|| self.victim(r, true));
                 if victim == limit {
                     self.index.erase(entry);
                     drop(checkpoint);

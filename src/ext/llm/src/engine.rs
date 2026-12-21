@@ -289,6 +289,14 @@ pub trait EngineState: Send + 'static {
     fn prepare_capture(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// At the commit of a live frontier the cache captures next: the part
+    /// of [`prepare_capture`](Self::prepare_capture) that completes
+    /// deferred work, such as a chained recurrent state (Gufo's `Commit`
+    /// reads the positions through `CaptureState`). True when it queued
+    /// work on the engine's streams.
+    fn materialize_frontier(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     /// The engine's metadata component
     /// ([`Storage::Metadata`](crate::Storage::Metadata)).
     fn metadata(&self) -> Result<Vec<u8>> {

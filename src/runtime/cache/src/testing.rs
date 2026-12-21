@@ -486,6 +486,9 @@ pub struct FakeAdapter {
     fail_allocation: AtomicBool,
     fail_transfer: AtomicBool,
     invalidations: AtomicUsize,
+    /// Calls of [`Adapter::materialize_frontier`]
+    /// ([`FakeAdapter::frontier_materializations`]).
+    frontier_materializations: AtomicUsize,
     prefill_pass_rows: AtomicU64,
     /// Optional captures stay this many rows before the prompt's end (0:
     /// any; [`FakeAdapter::set_capture_margin`]).
@@ -529,6 +532,7 @@ impl FakeAdapter {
             fail_allocation: AtomicBool::new(false),
             fail_transfer: AtomicBool::new(false),
             invalidations: AtomicUsize::new(0),
+            frontier_materializations: AtomicUsize::new(0),
             prefill_pass_rows: AtomicU64::new(2048),
             capture_margin: AtomicU64::new(0),
             grid_on_pass_ends: AtomicBool::new(false),
@@ -724,6 +728,12 @@ impl FakeAdapter {
 
     pub fn invalidations(&self) -> usize {
         self.invalidations.load(Ordering::Relaxed)
+    }
+
+    /// The commits that completed a frontier's deferred work for the
+    /// capture beside the next admission ([`Adapter::materialize_frontier`]).
+    pub fn frontier_materializations(&self) -> usize {
+        self.frontier_materializations.load(Ordering::Relaxed)
     }
 
     fn submit(
@@ -1401,6 +1411,11 @@ impl Adapter for FakeAdapter {
             data.restoring = false;
         }
         Ok(complete)
+    }
+
+    fn materialize_frontier(&self, _slot: &mut FakeSlot) -> Result<()> {
+        self.frontier_materializations.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     fn invalidate(&self, slot: &mut FakeSlot) -> bool {

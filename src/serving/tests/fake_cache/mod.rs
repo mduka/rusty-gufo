@@ -429,6 +429,10 @@ impl<F: SlotFields> Adapter for ObservedAdapter<F> {
         self.inner.positions(&slot.slot)
     }
 
+    fn materialize_frontier(&self, slot: &mut Self::Slot) -> gufo_cache::Result<()> {
+        self.inner.materialize_frontier(&mut slot.slot)
+    }
+
     fn plan_prefill(&self, slot: &Self::Slot, first: Rows, end: Rows) -> Vec<Rows> {
         self.inner.plan_prefill(&slot.slot, first, end)
     }
