@@ -579,9 +579,10 @@ inline constexpr std::size_t kGdnPendingTableWords =
 /// #2018, #2035, the executor's BatchAttention): the batch's tables
 /// (AttentionBatchTable: `rows` rows, then the `count` sessions' caches)
 /// written into `table_slot`, then PrepareAttentionBatch, the indexer key
-/// projection and StoreRowsBatch, and with `sparse` the indexer query,
-/// RopeBatch, PoolIndexerBlocksBatch and SelectBlocksBatch, then
-/// AttentionBatch (a dense sweep without `sparse`) and the output gate.
+/// projection and StoreRowsBatch, without `sparse` PoolIndexerBlocksBatch,
+/// with it the indexer query, RopeBatch, PoolIndexerBlocksBatch and
+/// SelectBlocksBatch, then AttentionBatch (a dense sweep without `sparse`)
+/// and the output gate.
 /// False, launching nothing, unless every session's rows add up to `rows`
 /// (1-64, up to 8 sessions) and the geometry is the batched kernels'
 /// (256-wide heads, four indexer heads of 128, ratio 4, unquantized
@@ -604,6 +605,32 @@ inline constexpr std::size_t kGdnPendingTableWords =
     std::uint32_t capacity, std::uint32_t pool_grid, std::uint32_t max_blocks,
     std::uint32_t budget, std::uint32_t top_k, std::uint32_t mask_words,
     bool sparse, hipStream_t stream);
+
+// --- Gufo #2250: prompt selection at depth ---------------------------------
+
+/// SelectBlocksDeep with its scratch as `scratch_words` words, laid out by
+/// SelectDeepLayout for n_tokens rows. False, launching nothing, when they
+/// hold fewer than SelectDeepScratchBytes(n_tokens) bytes.
+[[nodiscard]] bool SelectBlocksDeepScratch(
+    const float* q, const __half* blocks, std::uint32_t* mask,
+    std::uint32_t* scratch, std::size_t scratch_words, std::uint32_t n_tokens,
+    const std::uint32_t* start_pos, std::uint32_t first_token,
+    std::uint32_t ratio, std::uint32_t budget, std::uint32_t mask_words,
+    std::uint32_t max_blocks, std::uint32_t live_blocks, hipStream_t stream);
+
+/// SelectBlocks of n_tokens queries that a SelectBlocksDeep launch over
+/// `deep_tokens` rows took as its rows deep_row onward, with that launch's
+/// row states and key magnitudes from its scratch `deep` (`deep_words`
+/// words). False, launching nothing, when the rows lie past deep_tokens or
+/// the scratch holds fewer than SelectDeepScratchBytes(deep_tokens) bytes.
+[[nodiscard]] bool SelectBlocksDeepRows(
+    const float* q, const __half* blocks, std::uint32_t* mask, float* scores,
+    std::uint32_t n_tokens, const std::uint32_t* start_pos,
+    std::uint32_t first_token, std::uint32_t heads, std::uint32_t dim,
+    std::uint32_t ratio, std::uint32_t budget, std::uint32_t mask_words,
+    std::uint32_t max_blocks, std::uint32_t live_blocks,
+    const std::uint32_t* deep, std::size_t deep_words,
+    std::uint32_t deep_tokens, std::uint32_t deep_row, hipStream_t stream);
 
 }  // namespace gufo::models::qwen4exp::rocm
 

@@ -573,6 +573,7 @@ impl Model {
         s.tokens = tokens;
         s.draft_vocab_stale = true;
         s.lookup.restore(lookup);
+        s.line_view.clear();
         s.think_close = ThinkClose::default();
         s.logits = logits;
         s.anchor_hint = None;

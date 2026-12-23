@@ -44,7 +44,7 @@ impl Model {
         &self.lora_model
     }
 
-    /// Registers the GGUF LoRA at `path` against the trunk sites the model's
+    /// Registers the GGUF LoRA at `path` against the sites the model's
     /// traits enable (`RegisterLora`). The first registration allocates the
     /// adapter scratch every session's passes share, and with routed expert
     /// down sites the routed IDs of a row window past row 0.

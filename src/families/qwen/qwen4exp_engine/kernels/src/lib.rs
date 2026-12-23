@@ -68,6 +68,29 @@ pub const fn moe_gated_down_vec_scratch(n_used: usize, m: usize) -> usize {
 /// rows (Gufo #1928).
 pub const SELECT_SCORE_EXTRA_FLOATS: usize = 128;
 
+/// Complete blocks below which `select_blocks_deep` hands a row back
+/// (`kSelectDeepMinBlocks`, Gufo #2250).
+pub const SELECT_DEEP_MIN_BLOCKS: u32 = 16384;
+
+/// Blocks `select_blocks_deep` keeps per row for its exact ranking, and the
+/// key blocks it samples per launch (`kSelectDeepCandidates`,
+/// `kSelectDeepSamples`).
+pub const SELECT_DEEP_CANDIDATES: usize = 4096;
+pub const SELECT_DEEP_SAMPLES: usize = 4096;
+
+/// `u32` words of `select_blocks_deep`'s scratch for `n_tokens` rows
+/// (`SelectDeepScratchBytes(n_tokens) / 4`): the 16-byte row states, each
+/// row's candidates, the 128 key magnitudes, the sampled blocks, their F16
+/// keys and each row's sample scores.
+pub const fn select_deep_scratch_words(n_tokens: usize) -> usize {
+    n_tokens * 4
+        + n_tokens * SELECT_DEEP_CANDIDATES
+        + 128
+        + SELECT_DEEP_SAMPLES
+        + SELECT_DEEP_SAMPLES * 128 / 2
+        + n_tokens * SELECT_DEEP_SAMPLES
+}
+
 /// `u32` words of `router_fused`'s counters (`RouterFusedStateBytes() / 4`).
 pub const ROUTER_FUSED_STATE_WORDS: usize = 2;
 
@@ -396,6 +419,10 @@ mod tests {
         // Flash-Next's MTP verification down projection (8 rows of 10 slots
         // of 512): 80 Q8_1 rows and 241 route ints.
         assert_eq!(moe_vec_scratch(80, 512), 47_104);
+        // SelectDeepScratchBytes(kSelectDeepRows), the C++ executor's prompt
+        // allocation, and the launch contract's n_tokens * 8196 + 266368.
+        assert_eq!(select_deep_scratch_words(1024) * 4, 34_636_288);
+        assert_eq!(select_deep_scratch_words(3), 3 * 8196 + 266_368);
     }
 
     #[test]

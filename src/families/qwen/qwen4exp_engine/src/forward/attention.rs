@@ -17,6 +17,14 @@ pub(crate) struct AttentionControl<'a> {
     pub rope: Option<&'a RowTable<i32, 3>>,
 }
 
+/// The geometry of a pass's block selection: queries per launch, the
+/// score row stride and the mask words per row.
+struct Select {
+    chunk: u32,
+    max_blocks: u32,
+    mask_words: u32,
+}
+
 impl Pass<'_> {
     /// Gated attention with the sparse indexer over `mixed` into
     /// `block_out` (`Attention`). With the output projection and dense
@@ -357,9 +365,10 @@ impl Pass<'_> {
                 .map_err(launch_error("fused indexer"))?
                     == gufo_hip::Launch::Launched
             };
-        // Raw indexer keys live until pooling, in a ring holding the backlog
-        // before the budget is reached and one batch. Batched projections
-        // keep each row's decode arithmetic for these keys as well.
+        // Raw indexer keys live until pooling: every pass pools the blocks
+        // it completes, so between passes the ring holds at most one
+        // incomplete block (Gufo #2151). Batched projections keep each row's
+        // decode arithmetic for these keys as well.
         if !indexed {
             let (x, ik) =
                 (at(&self.s.mixed, r * w.hidden), self.s.phase.slice_mut(self.s.ik.at(r * w.ik)));
@@ -379,6 +388,12 @@ impl Pass<'_> {
                 max_context,
             )
             .map_err(launch_error("indexer key store"))?;
+            // Before the budget nothing reads the pooled keys yet; pooling
+            // them now gives the arithmetic of the deferred pool (same rows,
+            // same kernel).
+            if !control.sparse {
+                self.pool_indexer_blocks(a, cache, control, n)?;
+            }
         }
         let mask_words = self.mask_words;
         if control.sparse && !indexed {
@@ -417,30 +432,7 @@ impl Pass<'_> {
                 max_context,
             )
             .map_err(launch_error("indexer rotary embedding"))?;
-            k::pool_indexer_blocks(
-                stream,
-                cache.index_k.as_slice(),
-                a.indexer_k_norm.view(),
-                cache.block_k.as_mut_slice(),
-                control.first_block,
-                pos,
-                n,
-                control.pool_grid,
-                ratio,
-                idim,
-                rotary,
-                theta,
-                eps,
-                control.index_capacity,
-                control.rope,
-                self.ctx.yarn.enabled,
-                self.ctx.yarn.low,
-                self.ctx.yarn.high,
-                self.ctx.yarn.inv_factor,
-                self.ctx.yarn.mscale,
-                max_context,
-            )
-            .map_err(launch_error("indexer pooling"))?;
+            self.pool_indexer_blocks(a, cache, control, n)?;
         }
         if control.sparse {
             let (iheads, idim) = (c.indexer_heads, c.indexer_head_dim);
@@ -461,37 +453,60 @@ impl Pass<'_> {
             // even where the dense/sparse boundary shifts the four-query
             // sparse groups.
             let first_query = if last_only && n > 16 { n - 16 } else { 0 };
-            let mut t0 = first_query;
-            while t0 < n {
-                let nn = chunk.min(n - t0);
-                // Batches wider than VEC_BATCH are never captured, so the host
-                // position bounds the scored range; a replayed graph must
-                // cover max_blocks.
-                let live = if n > VEC_BATCH { (control.start_pos + t0 + nn) / ratio } else { 0 };
-                let ([iq], [mask]) = self.s.phase.views(
-                    [self.s.iq.at((r + t0 as usize) * w.iq)],
-                    [self.s.mask.at((r + t0 as usize) * w.mask)],
-                );
-                k::select_blocks(
-                    stream,
-                    iq,
-                    cache.block_k.as_slice(),
-                    words_mut(mask)?,
-                    self.s.scores.as_mut_slice(),
-                    nn,
-                    pos,
-                    t0,
-                    iheads,
-                    idim,
-                    ratio,
-                    c.indexer_top_k / ratio,
-                    mask_words,
-                    max_blocks,
-                    live,
-                    max_context,
-                )
-                .map_err(launch_error("block selection"))?;
-                t0 += chunk;
+            let select = Select { chunk, max_blocks, mask_words };
+            // Deep prompt rows select without the score matrix, a sweep over
+            // the keys per SELECT_DEEP_ROWS rows instead of per score-scratch
+            // chunk; the rows it hands back finish on the ordinary path
+            // (Gufo #2250).
+            let deep = self.s.select_deep.is_some()
+                && n > VEC_BATCH
+                && (control.start_pos + n) / ratio >= k::SELECT_DEEP_MIN_BLOCKS
+                && iheads == 4
+                && idim == 128;
+            if deep {
+                let mut d0 = first_query;
+                while d0 < n {
+                    let rows = SELECT_DEEP_ROWS.min(n - d0);
+                    let ([iq], [mask]) = self.s.phase.views(
+                        [self.s.iq.at((r + d0 as usize) * w.iq)],
+                        [self.s.mask.at((r + d0 as usize) * w.mask)],
+                    );
+                    let scratch =
+                        self.s.select_deep.as_mut().ok_or("deep selection scratch missing")?;
+                    let words = scratch.len();
+                    launched(
+                        k::select_blocks_deep(
+                            stream,
+                            iq,
+                            cache.block_k.as_slice(),
+                            words_mut(mask)?,
+                            scratch.as_mut_slice(),
+                            words,
+                            rows,
+                            pos,
+                            d0,
+                            ratio,
+                            c.indexer_top_k / ratio,
+                            mask_words,
+                            max_blocks,
+                            (control.start_pos + d0 + rows) / ratio,
+                            max_context,
+                        ),
+                        "deep block selection failed",
+                    )?;
+                    self.select_blocks(cache, control, n, d0, rows, &select, true)?;
+                    d0 += SELECT_DEEP_ROWS;
+                }
+            } else {
+                self.select_blocks(
+                    cache,
+                    control,
+                    n,
+                    first_query,
+                    n - first_query,
+                    &select,
+                    false,
+                )?;
             }
         }
         let ctx_len = n as usize * w.q;
@@ -640,6 +655,127 @@ impl Pass<'_> {
             at_mut(&mut self.s.block_out, r * w.hidden),
             n,
         )
+    }
+
+    /// The ordinary selection of `rows` queries from `first`, in chunks
+    /// that fit the score scratch (`select` in `Attention`). With `deep`
+    /// these are the rows of the deep selection launch from `first`, and
+    /// only the rows it handed back are selected (`select_blocks_deep_rows`).
+    #[allow(clippy::too_many_arguments)]
+    fn select_blocks(
+        &mut self,
+        cache: &AttentionState,
+        control: &AttentionControl<'_>,
+        n: u32,
+        first: u32,
+        rows: u32,
+        select: &Select,
+        deep: bool,
+    ) -> Result<()> {
+        let c = self.c();
+        let (r, w, stream) = (self.row, self.w, self.ctx.stream);
+        let (ratio, iheads, idim) = (c.compress_ratio, c.indexer_heads, c.indexer_head_dim);
+        let budget = c.indexer_top_k / ratio;
+        let mut t0 = first;
+        while t0 < first + rows {
+            let nn = select.chunk.min(first + rows - t0);
+            // Batches wider than VEC_BATCH are never captured, so the host
+            // position bounds the scored range; a replayed graph must cover
+            // max_blocks.
+            let live = if n > VEC_BATCH { (control.start_pos + t0 + nn) / ratio } else { 0 };
+            let ([iq], [mask]) = self.s.phase.views(
+                [self.s.iq.at((r + t0 as usize) * w.iq)],
+                [self.s.mask.at((r + t0 as usize) * w.mask)],
+            );
+            if deep {
+                let scratch =
+                    self.s.select_deep.as_ref().ok_or("deep selection scratch missing")?;
+                launched(
+                    k::select_blocks_deep_rows(
+                        stream,
+                        iq,
+                        cache.block_k.as_slice(),
+                        words_mut(mask)?,
+                        self.s.scores.as_mut_slice(),
+                        nn,
+                        control.position,
+                        t0,
+                        iheads,
+                        idim,
+                        ratio,
+                        budget,
+                        select.mask_words,
+                        select.max_blocks,
+                        live,
+                        scratch.as_slice(),
+                        scratch.len(),
+                        rows,
+                        t0 - first,
+                        control.max_context,
+                    ),
+                    "block selection of the rows the deep selection handed back failed",
+                )?;
+            } else {
+                k::select_blocks(
+                    stream,
+                    iq,
+                    cache.block_k.as_slice(),
+                    words_mut(mask)?,
+                    self.s.scores.as_mut_slice(),
+                    nn,
+                    control.position,
+                    t0,
+                    iheads,
+                    idim,
+                    ratio,
+                    budget,
+                    select.mask_words,
+                    select.max_blocks,
+                    live,
+                    control.max_context,
+                )
+                .map_err(launch_error("block selection"))?;
+            }
+            t0 += select.chunk;
+        }
+        Ok(())
+    }
+
+    /// Pools the raw indexer rows of the blocks this pass completes into
+    /// the layer's block keys (`PoolIndexerBlocks`).
+    fn pool_indexer_blocks(
+        &self,
+        a: &Attention,
+        cache: &mut AttentionState,
+        control: &AttentionControl<'_>,
+        n: u32,
+    ) -> Result<()> {
+        let c = self.c();
+        k::pool_indexer_blocks(
+            self.ctx.stream,
+            cache.index_k.as_slice(),
+            a.indexer_k_norm.view(),
+            cache.block_k.as_mut_slice(),
+            control.first_block,
+            control.position,
+            n,
+            control.pool_grid,
+            c.compress_ratio,
+            c.indexer_head_dim,
+            c.rotary_dim,
+            c.rope_theta,
+            c.rms_eps,
+            control.index_capacity,
+            control.rope,
+            self.ctx.yarn.enabled,
+            self.ctx.yarn.low,
+            self.ctx.yarn.high,
+            self.ctx.yarn.inv_factor,
+            self.ctx.yarn.mscale,
+            control.max_context,
+        )
+        .map_err(launch_error("indexer pooling"))?;
+        Ok(())
     }
 
     /// The fused WMMA attention of `rows` queries from `first`, gate

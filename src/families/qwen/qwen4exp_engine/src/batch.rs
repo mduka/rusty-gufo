@@ -28,6 +28,12 @@ pub(crate) const MAX_BATCH_ROWS: u32 = BATCH_SESSIONS as u32 * DECODE_ROWS;
 // A batched decode between a prefill pass's layer groups stays below the
 // rows the pass parks.
 const _: () = assert!(BATCH_SESSIONS * DECODE_ROWS as usize <= crate::executor::PARKED_ROWS);
+// The output head's adapter update stages rows * rank floats of every packed
+// head row in the adapter scratch (`TargetHead` in the SmallRows regime).
+const _: () = assert!(
+    BATCH_SESSIONS * DECODE_ROWS as usize * gufo_core::text::lora::TEXT_LORA_MAX_RANK as usize
+        <= gufo_lora::device::LORA_SCRATCH_FLOATS
+);
 
 /// Whether the Q8_1 rows of `cols` values carry no padding blocks
 /// (`UnpaddedQ8`): the producer kernels write them only then.
@@ -1326,9 +1332,7 @@ impl Core {
             {
                 return Ok(None);
             }
-            if sparse && b.complete[i] > s.blocks {
-                plan.pools[i] = b.complete[i] - s.blocks;
-            }
+            plan.pools[i] = b.complete[i].saturating_sub(s.blocks);
             plan.pool_grid = plan.pool_grid.max(plan.pools[i]);
         }
         self.ensure_attention_batch(stream)?;
@@ -1576,7 +1580,7 @@ impl Executor {
                 end,
                 s.position,
                 s.blocks,
-                if end > c.indexer_top_k { end / c.compress_ratio } else { s.blocks },
+                end / c.compress_ratio,
                 s.blocks,
             )?;
         }
@@ -1689,9 +1693,7 @@ impl Executor {
                 continue;
             }
             s.position += item.tokens.len() as u32;
-            if sparse[i] {
-                s.blocks = complete[i];
-            }
+            s.blocks = complete[i];
             if let Some(words) = chains[i] {
                 let n = item.tokens.len() as u32;
                 s.chain.begin(n);
@@ -1901,15 +1903,7 @@ impl Executor {
             }
             let (position, blocks) = s.mtp.as_ref().map_or((0, 0), |m| (m.position, m.blocks));
             let end = position + item.tokens.len() as u32;
-            s.unshare_kv(
-                true,
-                position,
-                end,
-                position,
-                blocks,
-                if end > c.indexer_top_k { end / c.compress_ratio } else { blocks },
-                blocks,
-            )?;
+            s.unshare_kv(true, position, end, position, blocks, end / c.compress_ratio, blocks)?;
         }
         {
             let host = self.core.host.tokens.host_mut().map_err(|e| e.to_string())?;
@@ -1932,9 +1926,7 @@ impl Executor {
             let mtp = s.mtp.as_mut().ok_or("no MTP block loaded")?;
             mtp.position += item.tokens.len() as u32;
             mtp.residual_valid = !item.kv_only;
-            if mtp.position > c.indexer_top_k {
-                mtp.blocks = mtp.position / c.compress_ratio;
-            }
+            mtp.blocks = mtp.position / c.compress_ratio;
         }
         Ok(())
     }
@@ -2509,11 +2501,7 @@ impl Core {
                             )?;
                             continue;
                         }
-                        let pool = if b.sparse[i] && b.complete[i] > s.blocks {
-                            b.complete[i] - s.blocks
-                        } else {
-                            0
-                        };
+                        let pool = b.complete[i].saturating_sub(s.blocks);
                         self.use_yarn(s);
                         let (max_context, index_capacity, start_pos) =
                             (s.max_context, s.index_capacity, s.position);
@@ -2660,11 +2648,11 @@ impl Core {
         let mut logits = self.batch_logits.take().ok_or("batch logits missing")?;
         let mut pass = self.pass(stream, 0);
         let result = pass.hc_mix_batch(&model.hc_head, false, false, rows).and_then(|()| {
-            pass.ctx.dense_batch(
-                &model.output,
+            pass.ctx.target_head(
                 at(&pass.s.mixed, 0),
                 logits.slice_mut(0..rows as usize * vocab),
                 rows,
+                true,
             )
         });
         self.batch_logits = Some(logits);
@@ -3109,33 +3097,31 @@ impl Core {
                     max_context,
                 )
                 .map_err(launch_error("indexer key store"))?;
-                if mtp.position + n > c.indexer_top_k {
-                    let pool = (mtp.position + n) / c.compress_ratio - mtp.blocks;
-                    k::pool_indexer_blocks(
-                        stream,
-                        mtp.attention.index_k.as_slice(),
-                        a.indexer_k_norm.view(),
-                        mtp.attention.block_k.as_mut_slice(),
-                        control.mtp_blocks().view(),
-                        position.view(),
-                        n,
-                        pool,
-                        c.compress_ratio,
-                        c.indexer_head_dim,
-                        c.rotary_dim,
-                        c.rope_theta,
-                        eps,
-                        index_capacity,
-                        vision.rope(),
-                        self.yarn.enabled,
-                        self.yarn.low,
-                        self.yarn.high,
-                        self.yarn.inv_factor,
-                        self.yarn.mscale,
-                        max_context,
-                    )
-                    .map_err(launch_error("indexer pooling"))?;
-                }
+                let pool = (mtp.position + n) / c.compress_ratio - mtp.blocks;
+                k::pool_indexer_blocks(
+                    stream,
+                    mtp.attention.index_k.as_slice(),
+                    a.indexer_k_norm.view(),
+                    mtp.attention.block_k.as_mut_slice(),
+                    control.mtp_blocks().view(),
+                    position.view(),
+                    n,
+                    pool,
+                    c.compress_ratio,
+                    c.indexer_head_dim,
+                    c.rotary_dim,
+                    c.rope_theta,
+                    eps,
+                    index_capacity,
+                    vision.rope(),
+                    self.yarn.enabled,
+                    self.yarn.low,
+                    self.yarn.high,
+                    self.yarn.inv_factor,
+                    self.yarn.mscale,
+                    max_context,
+                )
+                .map_err(launch_error("indexer pooling"))?;
             }
             return Ok(());
         }
@@ -3158,7 +3144,7 @@ impl Core {
             mtp.residual_valid = false;
             let sparse = mtp.position + n > c.indexer_top_k;
             let complete = (mtp.position + n) / c.compress_ratio;
-            let pool = if sparse { complete.saturating_sub(mtp.blocks) } else { 0 };
+            let pool = complete.saturating_sub(mtp.blocks);
             let position = control.mtp_position(n).ok_or("draft position not uploaded")?;
             let attention_control = AttentionControl {
                 position: position.view(),

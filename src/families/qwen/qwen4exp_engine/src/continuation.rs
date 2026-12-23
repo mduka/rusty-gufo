@@ -121,7 +121,9 @@ impl Layout {
             return Err("invalid Flash-Next continuation geometry".into());
         }
         let ratio = c.compress_ratio;
-        let raw_capacity = context.min(c.indexer_top_k.max(ratio - 1));
+        // Every pass pools the indexer blocks it completes, so a frontier
+        // keeps at most one incomplete block of raw keys (Gufo #2151).
+        let raw_capacity = context.min((ratio - 1).max(1));
         let mut components = Vec::new();
         let mut add = |part: Part, row: usize, state: usize, layer: u32| {
             let id = components.len() as u32 + 1;
@@ -502,9 +504,9 @@ mod tests {
             (tokens.kind, tokens.row_bytes, tokens.rows_per_chunk),
             (ComponentKind::AppendRows, 4, 256)
         );
-        assert_eq!(layout.components()[12].descriptor.state_bytes, 2048 * 128 * 4);
+        assert_eq!(layout.components()[12].descriptor.state_bytes, 3 * 128 * 4);
         assert_eq!(layout.components()[19].descriptor.state_bytes, 7 * 4 * 2560 * 4);
-        assert_eq!(layout.raw_capacity(), 2048);
+        assert_eq!(layout.raw_capacity(), 3);
         let positions = layout.positions(40, 39, 10, 9).unwrap();
         let rows: Vec<Rows> = positions.iter().map(|p| p.valid_rows).collect();
         assert_eq!(
@@ -513,6 +515,7 @@ mod tests {
         );
         // Raw rows past the last complete block exceed the ring tail.
         assert!(layout.positions(3000, 2999, 0, 0).is_err());
+        assert!(layout.positions(44, 43, 10, 10).is_err());
         assert!(layout.positions(40, 41, 10, 9).is_err());
         assert!(layout.positions(40, 39, 11, 9).is_err());
         let text = Layout::new(&c, false, 4096, 0, 0).unwrap();
@@ -538,8 +541,11 @@ mod tests {
         let c = flash_next();
         let layout = Layout::new(&c, mtp, 100_000, 8, 0).unwrap();
         assert_eq!(layout.components().len(), if mtp { 130 } else { 124 });
-        assert_eq!(layout.private_bytes(), if mtp { 133_032_096 } else { 131_614_880 });
-        assert_eq!(layout.raw_capacity(), 2048);
+        // Raw indexer keys: at most one incomplete four-token block per
+        // attention layer (3 x 128 f32), since every pass pools the blocks
+        // it completes.
+        assert_eq!(layout.private_bytes(), if mtp { 119_420_576 } else { 119_050_400 });
+        assert_eq!(layout.raw_capacity(), 3);
         for target in [32768u32, 100_000] {
             let draft = if mtp { target - 1 } else { 0 };
             let positions = layout.positions(target, draft, target / 4, draft / 4).unwrap();
@@ -563,10 +569,14 @@ mod tests {
                 }
             }
         }
-        // Before sparse attention every raw row is private; afterwards a
-        // checkpoint holds an unfinished pool and a lagging predictor.
-        layout.positions(2048, if mtp { 2047 } else { 0 }, 0, 0).unwrap();
+        // Pools are complete before the budget too: an unpooled backlog is
+        // not a valid frontier. A checkpoint can hold an unfinished pool and
+        // a lagging predictor together.
+        layout.positions(2048, if mtp { 2047 } else { 0 }, 512, if mtp { 511 } else { 0 }).unwrap();
+        layout.positions(1027, if mtp { 1026 } else { 0 }, 256, if mtp { 256 } else { 0 }).unwrap();
         layout.positions(2051, if mtp { 2049 } else { 0 }, 512, if mtp { 512 } else { 0 }).unwrap();
+        assert!(layout.positions(2048, if mtp { 2047 } else { 0 }, 0, 0).is_err());
+        assert!(layout.positions(8, 0, 1, 0).is_err());
         assert!(layout.positions(2049, 0, 0, 0).is_err());
         assert!(layout.positions(100_001, 0, 25000, 0).is_err());
         assert!(layout.positions(10, 11, 2, 2).is_err());
@@ -575,7 +585,8 @@ mod tests {
         if !mtp {
             assert!(layout.positions(10, 1, 2, 0).is_err());
         }
-        assert_eq!(Layout::new(&c, mtp, 1000, 8, 0).unwrap().raw_capacity(), 1000);
+        assert_eq!(Layout::new(&c, mtp, 1000, 8, 0).unwrap().raw_capacity(), 3);
+        assert_eq!(Layout::new(&c, mtp, 2, 8, 0).unwrap().raw_capacity(), 2);
         let mut no_ple = c.clone();
         no_ple.ple_layer = None;
         let no_ple = Layout::new(&no_ple, mtp, 100_000, 8, 0).unwrap();
@@ -592,7 +603,7 @@ mod tests {
             let layout = Layout::new(&scaled, mtp, context, 8, 0).unwrap();
             assert_eq!(scaled.context_length, 262_144);
             assert_eq!(layout.components().len(), if mtp { 130 } else { 124 });
-            assert_eq!(layout.raw_capacity(), 2048);
+            assert_eq!(layout.raw_capacity(), 3);
             for target in [262_145u32, context] {
                 let draft = if mtp { target - 1 } else { 0 };
                 // Twelve layers of 2048 KV bytes per token and 256 pooled

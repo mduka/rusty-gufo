@@ -14,6 +14,7 @@ pub mod gguf_identity;
 pub mod image;
 pub mod json;
 pub mod json_constraint;
+pub mod numbered_lines;
 pub mod prompt_lookup;
 pub mod qwen_tokenizer;
 pub mod sampling;

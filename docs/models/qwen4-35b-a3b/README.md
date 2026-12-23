@@ -109,9 +109,13 @@ interleaved by head), `attn_k`, `attn_v` and `attn_output` for full
 attention, `attn_qkv_gate` and `ssm_out` for GDN, `ffn_gate_shexp`,
 `ffn_up_shexp` and `ffn_down_shexp` for the shared expert, and
 `ffn_down_exps` for the routed experts. The fused GDN pair spans the whole
-12,288-column row in file order. Separate `attn_qkv` and `attn_gate` pairs,
-alpha and beta, routed expert gate and up pairs and MTP targets fail the
-registration, and so do Prism (Hadamard-folded) bases.
+12,288-column row in file order. A separate `output.weight` takes a dense
+pair from hidden width to vocabulary size (Gufo #2213): the target adds the
+update to its FP32 logits before sampling or saving a checkpoint, and packed
+verification uses the arithmetic of single-token decode. Separate
+`attn_qkv` and `attn_gate` pairs, alpha and beta, routed expert gate and up
+pairs, a tied head and MTP targets fail the registration, and so do Prism
+(Hadamard-folded) bases.
 
 Control vectors register with `--steering-ablation PATH:SCALE` or
 `--steering-addition PATH:SCALE` (Gufo #1978): ablation removes each trunk

@@ -1,12 +1,13 @@
 //! Text adapters on the `qwen4exp` engine (Gufo #1538, #1681, #1978, #2039,
-//! #2040; `engine_lora.cpp` and the executor's `LoraSlot`, `LoraAt`,
+//! #2040, #2213; `engine_lora.cpp` and the executor's `LoraSlot`, `LoraAt`,
 //! `PassLora` and `SteerOutput`): the sites a GGUF LoRA or a control vector
-//! may adapt in each trunk layer, their registration, the state a target
-//! pass applies them with, and the per-selection draft feedback.
+//! may adapt in each trunk layer and at a separate output head, their
+//! registration, the state a target pass applies them with, and the
+//! per-selection draft feedback.
 //!
 //! The draft block (MTP) and the DFlash2 drafter keep their original
-//! weights: a pass applies its plan only at trunk layers, and the adapted
-//! target verifies every draft.
+//! weights: a pass applies its plan only at trunk layers and the target's
+//! own output head, and the adapted target verifies every draft.
 
 use std::sync::Arc;
 
@@ -61,9 +62,16 @@ pub const fn steer_site(layer: u32, moe: bool) -> usize {
     (2 * layer + moe as u32) as usize
 }
 
-/// The sites of every trunk layer, a plan's size.
+/// The output head's site, after every trunk layer's (`OutputLoraSite`,
+/// Gufo #2213).
+pub const fn output_site(layers: u32) -> usize {
+    (layers * SLOTS) as usize
+}
+
+/// The sites of every trunk layer and the output head's, a plan's size
+/// (`LoraSiteCount`).
 pub fn site_count(c: &Config) -> usize {
-    (SLOTS * c.num_layers) as usize
+    output_site(c.num_layers) + 1
 }
 
 /// The metadata of a Hadamard-folded (Prism) base, whose rotated residual
@@ -71,6 +79,21 @@ pub fn site_count(c: &Config) -> usize {
 /// with the 27B).
 pub const HADAMARD_METADATA_KEYS: [&str; 2] =
     ["prism.hadamard.version", "prism.hadamard.gdn_v_grouped"];
+
+/// The output head's site after `layers` trunk layers, when `enabled` names
+/// it and the model binds a separate `output.weight` (`RegisterLora`, Gufo
+/// #2213): a tied head binds `token_embd.weight`, and neither name is a site
+/// then.
+fn output_head_site(enabled: LoraSites, head: &TensorRef, layers: u32) -> Option<TextSite> {
+    (enabled.output && head.name == "output.weight").then(|| TextSite {
+        name: head.name.clone(),
+        id: output_site(layers) as u32,
+        layout: TextLayout::Dense,
+        inputs: head.cols,
+        outputs: head.rows,
+        experts: head.experts,
+    })
+}
 
 /// The architecture an adapter for this engine names.
 const ARCHITECTURE: &str = "qwen4exp";
@@ -89,10 +112,10 @@ pub struct LoraBase {
 
 impl LoraBase {
     /// The sites `enabled` declares in every trunk layer of `tensors`, as
-    /// bound (`hadamard_folded` from the first shard's metadata). A fused
-    /// GGUF qkv+gate projection takes one update over its stacked rows,
-    /// which needs the stacked device projection; without it the layer
-    /// declares no mixer input.
+    /// bound, and at the output head (`hadamard_folded` from the first
+    /// shard's metadata). A fused GGUF qkv+gate projection takes one update
+    /// over its stacked rows, which needs the stacked device projection;
+    /// without it the layer declares no mixer input.
     pub fn new(
         name: &'static str,
         enabled: LoraSites,
@@ -152,6 +175,7 @@ impl LoraBase {
                 declare(Slot::RoutedDown, &refs.moe.down_exps, refs.moe.down_exps.rows);
             }
         }
+        sites.extend(output_head_site(enabled, &tensors.output, tensors.layers.len() as u32));
         Self { name, enabled, hadamard, sites }
     }
 
@@ -608,6 +632,34 @@ mod tests {
         assert_eq!(site(3, Slot::AttnQ), 33);
         assert_eq!(steer_site(5, false), 10);
         assert_eq!(steer_site(5, true), 11);
+    }
+
+    /// A separate `output.weight` is one dense site after every trunk
+    /// layer's, from hidden width to vocabulary; a tied head (bound to
+    /// `token_embd.weight`) or traits without it declare none, so an
+    /// adapter naming either tensor has no declared site (Gufo #2213).
+    #[test]
+    fn only_a_separate_output_head_is_a_site() {
+        let head = |name: &str| TensorRef {
+            name: name.into(),
+            ty: gufo_formats::GgmlType::Q8_0,
+            cols: 2048,
+            rows: 151_936,
+            experts: 1,
+            shard: 0,
+            offset: 0,
+            bytes: 0,
+        };
+        let enabled = LoraSites { output: true, ..LoraSites::default() };
+        assert!(enabled.any());
+        let declared = output_head_site(enabled, &head("output.weight"), 40).unwrap();
+        assert_eq!(declared.name, "output.weight");
+        assert_eq!((declared.id, declared.layout), (400, TextLayout::Dense));
+        assert_eq!((declared.inputs, declared.outputs, declared.experts), (2048, 151_936, 1));
+        assert_eq!(output_site(40), site(39, Slot::SharedUp) + 1);
+        assert!(output_head_site(enabled, &head("token_embd.weight"), 40).is_none());
+        let trunk = LoraSites { mixer_in: true, ..LoraSites::default() };
+        assert!(output_head_site(trunk, &head("output.weight"), 40).is_none());
     }
 
     #[test]

@@ -197,9 +197,9 @@ fn logits_match_the_cpp_executor() {
     executor.set_decode_overlap(calibrated.0);
     executor.set_decode_prefetch(calibrated.1);
     run(executor, "prefill50", "prompt50.bin", "prefill", 2048, false);
-    // Two chunks: the fused and wide routes, then sparse attention with a
-    // pooling backlog, then sparse decode graphs; once more with the second
-    // chunk's n-gram rows read during the first.
+    // Two chunks: the fused and wide routes, pooling every block they
+    // complete, then sparse attention, then sparse decode graphs; once more
+    // with the second chunk's n-gram rows read during the first.
     run(executor, "prefill2600", "prompt2600.bin", "prefill", 2048, false);
     run(executor, "prefill2600", "prompt2600.bin", "prefill", 2048, true);
     // One pass: dense tiles below the budget, sparse ones past it.

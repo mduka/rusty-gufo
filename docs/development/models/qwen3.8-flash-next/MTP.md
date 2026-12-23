@@ -76,6 +76,14 @@ copies, one period of the cycle back; Gufo #1601): within a repeated token or
 a short cycle the newest, longest match is one period back, and a copy capped
 at the history proposed one period a cycle, too short for the copy-first gate
 or a wide copy. Sampled copies stay within their source.
+Greedy requests also match the prompt's numbered lines (tool output such as
+`cat -n`, `00001| ` or `1→`; runs of at least three consecutively numbered
+lines) without their line numbers, decoded and encoded again as plain text,
+so an answer rewriting such a file copies across its lines instead of
+rejoining the copy 12 tokens into each line (Gufo #2140). The longer match
+wins, a copy from these lines ends with their block, and before any neural
+draft it only resumes an accepted copy. They are rebuilt from the session's
+tokens, so snapshots carry none of them.
 The request's first speculative step skips lookup to avoid delaying its first
 token and records the start of generated text. Later matches cannot extend
 back into the prompt's chat wrapper; a common tool header alone must not
@@ -153,7 +161,11 @@ are exclusive.
   batched step share one drafter pass, whose launches round each row as
   its session's own pass when a sampled session takes part (Gufo #1775;
   the draft-vocabulary and whole-head requests then take a pass each);
-  greedy sessions choose joint widths, sampled ones their own. A single
+  greedy sessions choose joint widths, sampled ones their own. Greedy
+  sessions with the same adapter selection, history and drafts (identical
+  requests arriving together) are planned as one at the first one's
+  calibration, each of its drafts taking a row per copy, so the copies keep
+  one width whatever their slots learned before (Gufo #2229). A single
   session's pass up to the selector replays a graph its state keeps per
   shape (Gufo #1787).
 - **Cache.** DFlash2 sessions use the autoregressive continuation components

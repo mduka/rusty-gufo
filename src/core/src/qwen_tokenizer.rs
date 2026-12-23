@@ -462,6 +462,12 @@ impl QwenTokenizer {
         self.bpe.encode_plain(text)
     }
 
+    /// [`Self::encode_text`] over bytes that may hold ill-formed UTF-8, such
+    /// as a decoded token range ([`Self::decode`]).
+    pub fn encode_text_bytes(&self, bytes: &[u8]) -> Vec<TokenId> {
+        self.bpe.encode_plain_bytes(bytes)
+    }
+
     /// Whether `text` spells one of the added tokens [`Self::encode`]
     /// recognises.
     pub fn spells_special_token(&self, text: &str) -> bool {

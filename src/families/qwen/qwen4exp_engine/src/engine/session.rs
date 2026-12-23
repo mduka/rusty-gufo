@@ -61,6 +61,7 @@ impl Session {
         // A fully reused prompt can start decoding without a sync. It still
         // starts a new request: no copy cursor, and no wider first step.
         self.lookup.begin_request();
+        self.line_view.lookup.begin_request();
         self.think_close = ThinkClose::default();
         self.begin_d2_request();
     }
@@ -135,6 +136,7 @@ impl Model {
             ),
             draft_vocab_stale: false,
             lookup: PromptLookup::default(),
+            line_view: LineView::default(),
             think_close: ThinkClose::default(),
             copy_trust: 1.0,
             d2,
@@ -221,6 +223,7 @@ impl Model {
         s.tokens.clear();
         s.draft_vocab_stale = true;
         s.lookup.clear();
+        s.line_view.clear();
         s.think_close = ThinkClose::default();
         s.hidden_base = 0;
         s.draft_length.reset();
@@ -700,6 +703,7 @@ impl Model {
             return Err("prompt exceeds the session context".into());
         }
         s.lookup.begin_request();
+        s.line_view.lookup.begin_request();
         s.think_close = ThinkClose::default();
         s.begin_d2_request();
         if !s.valid {

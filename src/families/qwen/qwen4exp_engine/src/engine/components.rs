@@ -163,6 +163,7 @@ impl Model {
         // Greedy anchors and the draft table follow the rewritten history.
         s.anchor_hint = None;
         // The restore rewrites the tokens in place, not through a snapshot.
+        // The line view notices a rewritten history itself.
         s.lookup.clear();
         s.think_close = ThinkClose::default();
         s.tokens.resize(target as usize, 0);

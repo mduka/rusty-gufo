@@ -2,7 +2,8 @@
 //! the registry of `--lora`, `--lora-scaled` and the steering files with
 //! their default scales, a request's resolved selection, and the cache
 //! inputs that keep an adapted request's prompt cache apart from stock and
-//! from other selections.
+//! from other selections. Each registered file logs one line once every
+//! default is accepted (Gufo #2182).
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -102,6 +103,30 @@ impl TextLoraRegistry {
         }
         *registry.defaults.get_mut().unwrap_or_else(|e| e.into_inner()) =
             registry.resolve(&scales)?;
+        // Log only once every initial scale is accepted (Gufo #2182).
+        for &TextLoraScale { id, scale } in &scales {
+            let Entry { path, registration } = &registry.entries[id];
+            let kind = match registration.kind {
+                TextAdapterKind::Lora => "lora",
+                TextAdapterKind::SteeringAblation => "steering steering=ablation",
+                TextAdapterKind::SteeringAddition => "steering steering=addition",
+            };
+            let ranks = match (registration.ranks.iter().min(), registration.ranks.iter().max()) {
+                (Some(low), Some(high)) => format!("{low}-{high}"),
+                _ => String::new(),
+            };
+            crate::logging::info(
+                "lora",
+                &format!(
+                    "event=adapter_registered id={id} path={path} kind={kind} fingerprint={} \
+                     ranks={ranks} alpha={} scale={} task={}",
+                    registration.fingerprint,
+                    crate::metrics::format_general(f64::from(registration.alpha)),
+                    crate::metrics::format_general(f64::from(scale)),
+                    registration.task_name,
+                ),
+            );
+        }
         Ok(registry)
     }
 

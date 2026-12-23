@@ -1292,6 +1292,17 @@ impl Executor {
         core.lora.ensure_window_ids(&self.stream, rows * core.widths.used, spec)
     }
 
+    /// The first row of the head mixer's output in the scratch, which the
+    /// last pass projected through its output head (`HeadInput`): GPU
+    /// checks hold the target head's adapter update to its factors with it.
+    pub fn head_input(&self) -> Result<Vec<f32>, String> {
+        let mut x = vec![0.0; self.config().hidden_size as usize];
+        self.stream
+            .download(self.core.s.mixed.slice(0..x.len()), &mut x)
+            .map_err(|e| format!("head input: {e}"))?;
+        Ok(x)
+    }
+
     pub fn has_mtp(&self) -> bool {
         self.core.model.mtp.is_some()
     }
@@ -2095,9 +2106,9 @@ impl Executor {
             checkpoints,
             next,
         )?;
-        // The trunk layers apply the session's adapter plan (`PassLora`,
-        // Gufo #1538); it stays lent through the draft block's catch-up,
-        // which takes none of it.
+        // The trunk layers and the target's output head apply the session's
+        // adapter plan (`PassLora`, Gufo #1538, #2213); it stays lent through
+        // the draft block's catch-up, which takes none of it.
         self.core.lora.lend(session.lora.take(), true);
         let result = self.forward_planned(session, &plan, tokens, logits, checkpoints);
         session.lora = self.core.lora.take();
@@ -2252,7 +2263,7 @@ impl Executor {
             end,
             start_pos,
             session.blocks,
-            if end > c.indexer_top_k { end / c.compress_ratio } else { session.blocks },
+            end / c.compress_ratio,
             session.blocks,
         )?;
         session.mutation_epoch += 1;
@@ -2292,10 +2303,12 @@ impl Executor {
         // token budget; every layer shares one ratio.
         let sparse = start_pos + n > c.indexer_top_k;
         let complete = (start_pos + n) / c.compress_ratio;
-        let pool_grid =
-            if sparse && complete > session.blocks { complete - session.blocks } else { 0 };
-        // Decode-sized batches replay as graphs; a pooling backlog (the
-        // first batch past the budget) needs the wider eager grid.
+        // Every pass pools the blocks it completes, before the budget too,
+        // so the raw ring never holds more than one incomplete block between
+        // passes (Gufo #2151).
+        let pool_grid = complete.saturating_sub(session.blocks);
+        // Decode-sized batches replay as graphs, whose grid covers the
+        // blocks n rows can complete; a wider pool takes the eager grid.
         let graph_pool_grid = n / c.compress_ratio + 1;
         // A target under a request adapter plan runs eagerly (Gufo #1538),
         // unless the plan only steers and its terms fold into the combines:
@@ -2410,9 +2423,7 @@ impl Executor {
             self.stream.synchronize().map_err(|e| format!("forward: {e}"))?;
         }
         session.position += n;
-        if plan.body.sparse {
-            session.blocks = plan.complete;
-        }
+        session.blocks = plan.complete;
         if session.mtp_enabled && plan.prefill && n > 1 {
             // Every successor but the last is known: the draft block catches
             // up while the trunk residual is still in scratch. Prefill needs
@@ -3671,7 +3682,7 @@ impl Core {
             let result = pass
                 .hc_mix(&model.hc_head, (tokens - 1) * hc_dim, false, false, 1, false, false)
                 .and_then(|()| {
-                    pass.ctx.dense(&model.output, at(&pass.s.mixed, 0), storage.logits_mut(), 1)
+                    pass.ctx.target_head(at(&pass.s.mixed, 0), storage.logits_mut(), 1, false)
                 });
             self.route.prefill = prefill;
             result?;
@@ -3721,11 +3732,11 @@ impl Core {
                     (MixInput::Res(skip * hc_dim), b.n_logits)
                 };
                 pass.hc_mix_from(&model.hc_head, input, false, false, rows, false, false)?;
-                pass.ctx.dense(
-                    &model.output,
+                pass.ctx.target_head(
                     at(&pass.s.mixed, 0),
                     at_mut(&mut pass.s.logits, 0),
                     rows,
+                    false,
                 )
             })();
             self.route.prefill = prefill;

@@ -27,7 +27,7 @@ use crate::routes::{
 };
 use crate::state::{
     ATTN_SPLITS, AttentionState, DraftTable, FUSED_MIXER_ROWS, Host, LinearState, Q8tKey,
-    ROLLBACK_ROWS, RollbackRow, SELECT_CHUNK, Scratch, VEC_BATCH,
+    ROLLBACK_ROWS, RollbackRow, SELECT_CHUNK, SELECT_DEEP_ROWS, Scratch, VEC_BATCH,
 };
 
 mod attention;

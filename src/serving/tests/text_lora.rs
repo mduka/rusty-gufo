@@ -1,5 +1,5 @@
 //! Request-scoped text adapters (Gufo #1536, #1978, #1958, #1962, #1964,
-//! #1968): the registry of `--lora`, `--lora-scaled` and the steering files,
+//! #1968, #2182): the registry of `--lora`, `--lora-scaled` and the steering files,
 //! a request's selection and its cache identity, and the scheduler cases of
 //! `tests/serving/text/text_generation_scheduler_test.cpp` that run on the
 //! fake runner with its adapter capability (`AdapterRunner`).
@@ -340,6 +340,71 @@ fn steering_shares_the_lora_selection() {
             "a steering registration of another kind or with ranks is rejected"
         );
     }
+}
+
+/// Each registered adapter logs one line naming what the server loaded; a
+/// server without adapters logs none (`TestRegistrationLog`, Gufo #2182).
+#[test]
+fn registered_adapters_are_logged() {
+    let runner = adapter_runner();
+    // Registration lines, plus whether the registry refused the options.
+    let logged = |options: &TextLoraOptions| {
+        let (registry, log) = logging::capture_at(logging::LogLevel::Info, || {
+            TextLoraRegistry::new(&runner, options)
+        });
+        let lines = log
+            .lines()
+            .filter(|line| line.contains("event=adapter_registered"))
+            .map(|line| line[line.find("[lora] ").expect("component")..].to_owned())
+            .collect::<Vec<_>>();
+        (lines, registry.is_err())
+    };
+    assert_eq!(logged(&TextLoraOptions::default()), (vec![], false), "no adapters log none");
+    let file = |path: &str, scale, kind| TextLoraFile { path: path.into(), scale, kind };
+    let files = TextLoraOptions {
+        files: vec![
+            lora_file("a", 1.0),
+            lora_file("b", 0.5),
+            file("s", 2.0, TextAdapterKind::SteeringAblation),
+            file("s", 1.0, TextAdapterKind::SteeringAddition),
+        ],
+        init_without_apply: false,
+    };
+    let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    assert_eq!(
+        logged(&files).0,
+        [
+            format!(
+                "[lora] event=adapter_registered id=0 path=a kind=lora fingerprint={a} \
+                 ranks=2-16 alpha=4 scale=1 task=a"
+            ),
+            format!(
+                "[lora] event=adapter_registered id=1 path=b kind=lora fingerprint={b} \
+                 ranks=2-16 alpha=4 scale=0.5 task=b"
+            ),
+            format!(
+                "[lora] event=adapter_registered id=2 path=s kind=steering steering=ablation \
+                 fingerprint={c} ranks= alpha=0 scale=2 task="
+            ),
+            format!(
+                "[lora] event=adapter_registered id=3 path=s kind=steering steering=addition \
+                 fingerprint={c} ranks= alpha=0 scale=1 task="
+            ),
+        ],
+        "each adapter logs its id, path, kind, fingerprint, ranks, alpha, initial scale and task"
+    );
+    assert_eq!(
+        logged(&options(&[("a", 1.0), ("b", f32::INFINITY)])),
+        (vec![], true),
+        "a refused initial scale logs no adapter as registered"
+    );
+    let mut unapplied = options(&[("a", 1.0)]);
+    unapplied.init_without_apply = true;
+    let (lines, _) = logged(&unapplied);
+    assert!(
+        lines.len() == 1 && lines[0].contains(" scale=0 task=a"),
+        "--lora-init-without-apply logs the initial scale of zero: {lines:?}"
+    );
 }
 
 struct Handle(LoraNumerics);

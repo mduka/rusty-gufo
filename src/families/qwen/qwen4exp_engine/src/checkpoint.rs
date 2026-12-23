@@ -222,9 +222,8 @@ impl Frontier {
         pass_start: u32,
         max_speculative: u32,
     ) -> Self {
-        let pooled = |at: u32, current: u32| {
-            if at > c.indexer_top_k { at / c.compress_ratio } else { current }
-        };
+        // Every pass pools the blocks it completes (Gufo #2151).
+        let pooled = |at: u32, current: u32| at.checked_div(c.compress_ratio).unwrap_or(current);
         let mtp = session
             .mtp
             .as_ref()

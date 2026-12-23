@@ -488,15 +488,35 @@ impl Model {
             fixed_sessions += 1;
         }
         if !greedy.is_empty() {
+            // Greedy sessions with the same adapter, history and drafts
+            // (identical requests arriving together) are planned as one, at
+            // the calibration of the first: copies on slots with different
+            // histories would otherwise take different widths and stop
+            // sharing their work (Gufo #2229).
+            let groups = {
+                let session_of = |j: usize| &*requests[who[greedy[j]]].session;
+                d2policy::group_copies(greedy.len(), |a, b| {
+                    let (x, y) = (session_of(a), session_of(b));
+                    d2policy::same_drafts(&rq[greedy[a]], &rq[greedy[b]])
+                        && x.lora_identity() == y.lora_identity()
+                        && x.tokens == y.tokens
+                })
+            };
             let context = greedy.iter().map(|&g| pending[who[g]].base).max().unwrap_or(0);
-            for &g in &greedy {
-                requests[who[g]].session.touch_d2_estimates(false);
+            for &j in &groups.leader {
+                requests[who[greedy[j]]].session.touch_d2_estimates(false);
             }
-            let sessions: Vec<BatchSession<'_>> = greedy
+            let sessions: Vec<BatchSession<'_>> = groups
+                .leader
                 .iter()
-                .map(|&g| BatchSession {
-                    p: &rq[g].top[..rq[g].n],
-                    cal: &requests[who[g]].session.d2_estimates_read(false).cal,
+                .zip(&groups.copies)
+                .map(|(&j, &copies)| {
+                    let g = greedy[j];
+                    BatchSession {
+                        p: &rq[g].top[..rq[g].n],
+                        cal: &requests[who[g]].session.d2_estimates_read(false).cal,
+                        copies,
+                    }
                 })
                 .collect();
             let costs = requests[who[greedy[0]]].session.d2_costs;
@@ -509,8 +529,8 @@ impl Model {
                 fixed_rows,
                 fixed_sessions,
             );
-            for (&g, width) in greedy.iter().zip(joint) {
-                widths[g] = width;
+            for (&g, &slot) in greedy.iter().zip(&groups.slot) {
+                widths[g] = joint[slot];
             }
         }
         for (g, &i) in who.iter().enumerate() {

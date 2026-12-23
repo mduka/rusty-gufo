@@ -2,11 +2,12 @@
 //! `Session` (`engine.cpp`): prompt sync with prefix reuse, MTP or DFlash2
 //! proposals (greedy drafts verified on the device, sampled proposals with
 //! block verification and residual correction, the length policy), and
-//! host snapshots of payload version 20.
+//! host snapshots of payload version 21.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gufo_core::numbered_lines::strip_numbered_lines;
 use gufo_core::qwen_tokenizer::QwenTokenizer;
 use gufo_core::sampling::{self, SamplerState, SamplingDistribution, TokenId};
 use gufo_core::text::BatchFallbackLog;
@@ -81,7 +82,7 @@ const PREFILL_TAIL_TOKENS: u32 = 128;
 
 /// Compatibility version of session snapshots; bump on payload or inference
 /// arithmetic changes (`kSnapshotPayloadVersion`).
-pub const SNAPSHOT_PAYLOAD_VERSION: u32 = 20;
+pub const SNAPSHOT_PAYLOAD_VERSION: u32 = 21;
 const SESSION_MAGIC: [u8; 8] = *b"QFNSESS1";
 /// The magic of a snapshot taken under an adapter selection, whose identity
 /// follows the header (`kLoraSnapshotMagic`).
@@ -387,6 +388,9 @@ pub struct Session {
     draft_vocab_stale: bool,
     /// The committed tokens indexed for prompt lookup.
     lookup: PromptLookup,
+    /// The prompt's numbered lines without their numbers, a second source
+    /// of greedy copies.
+    line_view: LineView,
     /// Where the current request closed its reasoning, for a sampled
     /// request's lookup.
     think_close: ThinkClose,
@@ -462,6 +466,117 @@ impl ThinkClose {
             Some(at) if at > request_start => at,
             _ => request_start,
         }
+    }
+}
+
+/// The prompt's numbered lines (tool output such as `cat -n`) as an answer
+/// copying them writes them: without their line numbers, retokenized
+/// ([`strip_numbered_lines`], Gufo #2140). Greedy copies also look here; a
+/// negative token separates blocks. Rebuilt from the session's tokens when
+/// needed, so snapshots carry none of it (`view_lookup_`, `view_tokens_`).
+#[derive(Debug, Default)]
+struct LineView {
+    lookup: PromptLookup,
+    tokens: Vec<i32>,
+    /// The session tokens scanned and the last of them: a history holding
+    /// another token there was rewritten, and the view starts over.
+    scanned: usize,
+    last: i32,
+}
+
+impl LineView {
+    /// `ClearLineView`.
+    fn clear(&mut self) {
+        self.lookup.clear();
+        self.tokens.clear();
+        self.scanned = 0;
+        self.last = -1;
+    }
+
+    /// Adds the numbered blocks of the prompt part of `tokens` (before
+    /// `request_start`, all of them without one) not scanned yet, through
+    /// the tokenizer's `decode` and its encoding without special tokens
+    /// (`ExtendLineView`).
+    fn extend(
+        &mut self,
+        tokens: &[i32],
+        request_start: Option<usize>,
+        decode: impl Fn(&[TokenId]) -> Vec<u8>,
+        encode: impl Fn(&[u8]) -> Vec<TokenId>,
+    ) {
+        let end = request_start.map_or(tokens.len(), |start| start.min(tokens.len()));
+        if self.scanned > tokens.len()
+            || (self.scanned != 0 && tokens[self.scanned - 1] != self.last)
+        {
+            self.clear();
+        }
+        if end <= self.scanned {
+            return;
+        }
+        let range: Vec<TokenId> = tokens[self.scanned..end].iter().map(|&t| t as TokenId).collect();
+        let blocks = strip_numbered_lines(&decode(&range));
+        for block in &blocks {
+            self.tokens.extend(encode(block).into_iter().map(|t| t as i32));
+            self.tokens.push(-1);
+        }
+        self.scanned = end;
+        self.last = tokens[end - 1];
+        if !blocks.is_empty() {
+            self.lookup.extend(&self.tokens, false);
+        }
+    }
+
+    /// The view's match for a greedy context (`FindIn`). Before any neural
+    /// draft (`chain` holds the anchor alone) a view copy only resumes one:
+    /// a diff copying numbered lines marks each line, and a fresh view match
+    /// there displaced better MTP drafts.
+    fn find(
+        &self,
+        committed: &[i32],
+        chain: &[i32],
+        minimum: usize,
+        require_resume: bool,
+    ) -> lookup::Match {
+        if self.tokens.is_empty() {
+            return lookup::Match::default();
+        }
+        self.lookup.find_in(
+            &self.tokens,
+            committed,
+            chain,
+            minimum,
+            |_| true,
+            require_resume || chain.len() == 1,
+        )
+    }
+
+    /// Appends the view's tokens from `start` to `chain`
+    /// (`AppendViewLookup`): a copy ends with its block (at the separator),
+    /// after `room` tokens, or with a token `stop` admits. The number
+    /// appended, or `None` with fewer than `minimum` or no tokens available.
+    fn copy(
+        &self,
+        start: usize,
+        room: usize,
+        minimum: usize,
+        stop: impl Fn(i32) -> bool,
+        chain: &mut Vec<i32>,
+    ) -> Option<usize> {
+        let source = self.tokens.get(start..).unwrap_or_default();
+        let available = source.iter().take(room).take_while(|&&t| t >= 0).count();
+        if available < minimum || available == 0 {
+            return None;
+        }
+        let mut count = 0;
+        while count < available {
+            let token = source[count];
+            count += 1;
+            chain.push(token);
+            if stop(token) {
+                break;
+            }
+        }
+        Some(count)
     }
 }
 
@@ -548,11 +663,13 @@ struct PendingDecode {
     /// the session's AR backoff.
     planned_greedy: bool,
     /// Trailing chain tokens copied by prompt lookup (after the MTP drafts),
-    /// the committed index they were copied from, and the copy budget,
-    /// identical in isolated and batched execution and zero on a request's
-    /// first speculative step.
+    /// the committed index they were copied from (with `lookup_view` the
+    /// index in the line view's tokens), and the copy budget, identical in
+    /// isolated and batched execution and zero on a request's first
+    /// speculative step.
     lookup: u32,
     lookup_start: usize,
+    lookup_view: bool,
     lookup_cap: usize,
     /// Trailing chain tokens drafted from deterministic grammar prefixes,
     /// and their row budget, identical in isolated and batched execution
@@ -606,6 +723,7 @@ impl Default for PendingDecode {
             planned_greedy: false,
             lookup: 0,
             lookup_start: 0,
+            lookup_view: false,
             lookup_cap: 0,
             grammar_draft: 0,
             grammar_cap: 0,
@@ -1213,5 +1331,106 @@ mod tests {
         tokens.extend([5, 6, END]);
         assert_eq!(close.source_end(&tokens, Some(7), Some(END)), 6);
         assert_eq!(close.source_end(&tokens, Some(1), Some(END)), 5);
+    }
+
+    fn byte_tokens(text: &str) -> Vec<i32> {
+        text.bytes().map(i32::from).collect()
+    }
+
+    /// A tokenizer of one token per byte.
+    fn extend_bytes(view: &mut LineView, tokens: &[i32], request_start: Option<usize>) {
+        view.extend(
+            tokens,
+            request_start,
+            |range| range.iter().map(|&t| t as u8).collect(),
+            |text| text.iter().map(|&b| TokenId::from(b)).collect(),
+        );
+    }
+
+    const FILE: &str = "fn main() {\n    let total = compute(1, 2);\n    println!(\"{total}\");\n}";
+
+    fn numbered(text: &str) -> String {
+        text.lines().enumerate().map(|(i, line)| format!("{:6}\t{line}\n", i + 1)).collect()
+    }
+
+    /// Gufo #2140: an answer rewriting numbered tool output copies it from
+    /// the view without the line numbers, further than the prompt's own
+    /// lines match, and each copy ends with its block; with the anchor alone
+    /// a view copy only resumes one.
+    #[test]
+    fn numbered_prompt_lines_are_copied_without_their_numbers() {
+        let mut tokens = byte_tokens(&format!("Tool result:\n{}Rewrite it.\n", numbered(FILE)));
+        let request_start = tokens.len();
+        let mut view = LineView::default();
+        view.lookup.begin_request();
+        assert!(!view.lookup.step(request_start), "a request's first step copied");
+        extend_bytes(&mut view, &tokens, Some(request_start));
+        let mut expected = byte_tokens(FILE);
+        expected.push(-1);
+        assert_eq!(view.tokens, expected);
+        let mut plain = PromptLookup::default();
+        plain.begin_request();
+        let _ = plain.step(request_start);
+
+        tokens.extend(byte_tokens("fn main() {\n    let tot"));
+        plain.extend(&tokens, false);
+        extend_bytes(&mut view, &tokens, Some(request_start));
+        assert_eq!(view.tokens, expected, "the answer joined the view");
+        let chain = byte_tokens("al");
+        let own = plain.find(&tokens, &chain, lookup::MIN_MATCH, false);
+        let viewed = view.find(&tokens, &chain, lookup::MIN_MATCH, false);
+        assert_eq!((own.length, viewed.length, viewed.start), (13, 25, 25));
+        let mut copied = chain.clone();
+        assert_eq!(view.copy(viewed.start, 16, 1, |_| false, &mut copied), Some(16));
+        assert_eq!(copied[2..], byte_tokens(" = compute(1, 2)"));
+        let mut copied = chain.clone();
+        let rest = " = compute(1, 2);\n    println!(\"{total}\");\n}";
+        assert_eq!(view.copy(viewed.start, 100, 1, |_| false, &mut copied), Some(rest.len()));
+        assert_eq!(copied[2..], byte_tokens(rest), "the copy crossed its block's end");
+        let mut copied = Vec::new();
+        assert_eq!(
+            view.copy(viewed.start, 100, 1, |t| t == i32::from(b'('), &mut copied),
+            Some(11)
+        );
+        assert_eq!(view.copy(view.tokens.len() - 3, 100, 3, |_| false, &mut copied), None);
+
+        // The anchor alone needs a copy to resume.
+        let anchor = byte_tokens("a");
+        assert_eq!(view.find(&tokens, &anchor, lookup::MIN_MATCH, false).length, 0);
+        view.lookup.observe(viewed.start - 2, 4, 2);
+        let resumed = view.find(&tokens, &anchor, lookup::MIN_MATCH, false);
+        assert_eq!((resumed.length, resumed.start), (24, 24));
+    }
+
+    /// The view follows the prompt part of the history: a later prompt
+    /// adds its numbered blocks after the earlier ones, and a rewritten or
+    /// shortened history rebuilds the view (no snapshot state).
+    #[test]
+    fn the_line_view_follows_the_history() {
+        let mut tokens = byte_tokens(&numbered("a\nb\nc"));
+        let mut view = LineView::default();
+        extend_bytes(&mut view, &tokens, None);
+        let first = [byte_tokens("a\nb\nc"), vec![-1]].concat();
+        assert_eq!(view.tokens, first);
+        let request_start = tokens.len();
+        tokens.extend(byte_tokens("answer\n"));
+        tokens.extend(byte_tokens("1: x\n2: y\n3: z\n"));
+        extend_bytes(&mut view, &tokens, Some(request_start));
+        assert_eq!(view.tokens, first, "the answer was scanned");
+        extend_bytes(&mut view, &tokens, None);
+        let both = [first.clone(), byte_tokens("x\ny\nz"), vec![-1]].concat();
+        assert_eq!(view.tokens, both);
+        assert_eq!(view.scanned, tokens.len());
+        // The same length with another last scanned token starts over.
+        let last = tokens.len() - 1;
+        tokens[last] = i32::from(b' ');
+        extend_bytes(&mut view, &tokens, None);
+        let rewritten = [first, byte_tokens("x\ny\nz "), vec![-1]].concat();
+        assert_eq!(view.tokens, rewritten, "the view kept the old history");
+        tokens.truncate(4);
+        extend_bytes(&mut view, &tokens, None);
+        assert!(view.tokens.is_empty() && view.scanned == 4);
+        let anchor_and_draft = byte_tokens("ab");
+        assert_eq!(view.find(&tokens, &anchor_and_draft, 1, false).length, 0);
     }
 }

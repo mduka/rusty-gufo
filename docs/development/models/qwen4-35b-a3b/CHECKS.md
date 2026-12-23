@@ -120,15 +120,18 @@ cargo test -p gufo-qwen --lib draft_vocab
 ```
 
 Text adapters (`text_lora.rs`, as Flash-Next's, Gufo #1681, #1964, #1978,
-#2039, #2040): two generated adapters over every declared site, the routed
-expert down stacks included, change the logits repeatably, also of a
+#2039, #2040, #2213, #2229): two generated adapters over every declared site, the
+routed expert down stacks and the output head included, change the logits
+repeatably, also of a
 1,025-row prompt whose last layer runs a window past row 0; batched lanes
 match their own bits and tokens, with MTP and with DFlash2; a stock lane
 beside adapted ones is refused; snapshots restore only under their
 selection; an ablation vector, alone or with the adapters, changes the
 logits repeatably and again with another coefficient, and passes the same
-batch and draft checks; zero-B input updates, the fused steering's routes
-and the FP64 dense site oracle as Flash-Next's (Gufo #2070); and the host's
+batch and draft checks; zero-B input updates, the fused steering's routes,
+the FP64 dense site oracle and the head-only adapter's checks as
+Flash-Next's (Gufo #2070, #2213); identical greedy DFlash2 requests in
+one batch keep one width as on Flash-Next (Gufo #2229); and the host's
 runner resets a slot whose selection changes:
 
 ```sh

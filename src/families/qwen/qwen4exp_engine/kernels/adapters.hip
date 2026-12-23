@@ -1192,7 +1192,7 @@ bool AttentionBatchRows(
                    start_pos[i],
                    first_block[i],
                    n_tokens[i],
-                   sparse ? pool_blocks[i] : 0};
+                   pool_blocks[i]};
   }
   if (row != rows)
     return false;
@@ -1203,9 +1203,12 @@ bool AttentionBatchRows(
     return false;
   (void)SmallGemmWholeRows(wk, index_type, x, ik, rows, idim, hidden, stream);
   StoreRowsBatch(ik, rows, idim, capacity, table, stream);
-  // Before the token budget the per-session route keeps the raw keys only:
-  // no indexer query, pooling or selection, and a dense sweep.
-  if (sparse) {
+  // Before the token budget the per-session route pools the completed blocks
+  // but runs no indexer query or selection, and sweeps densely (Gufo #2151).
+  if (!sparse) {
+    PoolIndexerBlocksBatch(ik_gamma, count, pool_grid, ratio, idim, rotary_dim,
+                           theta, eps, capacity, table, stream);
+  } else {
     (void)SmallGemmWholeRows(wq, index_type, x, iq, rows, iheads * idim,
                              hidden, stream);
     RmsNormRows(iq, iq_gamma, iq, rows * iheads, idim, 1, eps, stream);
@@ -1220,6 +1223,52 @@ bool AttentionBatchRows(
                  sparse ? counts : nullptr, sparse ? budget : 0, top_k, table,
                  stream);
   SigmoidMul(ctx, gate, std::size_t{rows} * heads * d, stream);
+  return true;
+}
+
+// --- Gufo #2250: prompt selection at depth ---------------------------------
+
+bool SelectBlocksDeepScratch(const float* q, const __half* blocks,
+                             std::uint32_t* mask, std::uint32_t* scratch,
+                             std::size_t scratch_words, std::uint32_t n_tokens,
+                             const std::uint32_t* start_pos,
+                             std::uint32_t first_token, std::uint32_t ratio,
+                             std::uint32_t budget, std::uint32_t mask_words,
+                             std::uint32_t max_blocks,
+                             std::uint32_t live_blocks, hipStream_t stream) {
+  if (scratch_words * sizeof(std::uint32_t) <
+      SelectDeepScratchBytes(n_tokens)) {
+    return false;
+  }
+  SelectBlocksDeep(q, blocks, mask, SelectDeepLayout(scratch, n_tokens),
+                   n_tokens, start_pos, first_token, ratio, budget, mask_words,
+                   max_blocks, live_blocks, stream);
+  return true;
+}
+
+bool SelectBlocksDeepRows(const float* q, const __half* blocks,
+                          std::uint32_t* mask, float* scores,
+                          std::uint32_t n_tokens,
+                          const std::uint32_t* start_pos,
+                          std::uint32_t first_token, std::uint32_t heads,
+                          std::uint32_t dim, std::uint32_t ratio,
+                          std::uint32_t budget, std::uint32_t mask_words,
+                          std::uint32_t max_blocks, std::uint32_t live_blocks,
+                          const std::uint32_t* deep, std::size_t deep_words,
+                          std::uint32_t deep_tokens, std::uint32_t deep_row,
+                          hipStream_t stream) {
+  if (deep_row > deep_tokens || n_tokens > deep_tokens - deep_row ||
+      deep_words * sizeof(std::uint32_t) <
+          SelectDeepScratchBytes(deep_tokens)) {
+    return false;
+  }
+  // The layout only places pointers: SelectBlocks reads the row states and
+  // the key magnitudes.
+  const SelectDeepScratch layout =
+      SelectDeepLayout(const_cast<std::uint32_t*>(deep), deep_tokens);
+  SelectBlocks(q, blocks, mask, scores, n_tokens, start_pos, first_token,
+               heads, dim, ratio, budget, mask_words, max_blocks, stream,
+               live_blocks, layout.rows + deep_row, layout.key_max);
   return true;
 }
 

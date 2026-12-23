@@ -143,7 +143,7 @@ impl ModelTraits for Qwen4Traits {
     }
 
     /// Qualified with MTP and DFlash2 in `tests/text_lora.rs` (Gufo #1681,
-    /// #2039, #2040).
+    /// #2039, #2040, #2213).
     fn text_lora_sites(&self) -> LoraSites {
         LoraSites {
             mixer_in: true,
@@ -151,6 +151,7 @@ impl ModelTraits for Qwen4Traits {
             shared_gate_up: true,
             shared_down: true,
             routed_down: true,
+            output: true,
         }
     }
 }

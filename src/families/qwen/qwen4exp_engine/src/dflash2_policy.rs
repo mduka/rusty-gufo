@@ -310,10 +310,14 @@ pub fn choose_session_width(
 }
 
 /// One session of a batched cycle: its drafts' top-candidate probabilities
-/// and its calibration.
+/// and its calibration. `copies` (at least one) sessions share its history
+/// and drafts (identical requests arriving together, Gufo #2229): each of its
+/// drafts takes that many rows, so the copies keep one width and stay in
+/// lockstep.
 pub struct BatchSession<'a> {
     pub p: &'a [f32],
     pub cal: &'a Calibration,
+    pub copies: usize,
 }
 
 /// Widths of a batched cycle (several sessions in one verification pass,
@@ -334,20 +338,21 @@ pub fn choose_batch_widths(
     fixed_sessions: usize,
 ) -> Vec<usize> {
     let n = sessions.len().min(MAX_SESSIONS);
-    let all = n + fixed_sessions;
+    debug_assert!(sessions.iter().all(|s| s.copies >= 1), "a session counts itself");
+    let all = fixed_sessions + sessions[..n].iter().map(|s| s.copies).sum::<usize>();
     let mut survive = [1.0f64; MAX_SESSIONS];
     let mut at = [0usize; MAX_SESSIONS];
     let mut order = [0usize; MAX_ROWS + 1];
     let mut w = vec![0; sessions.len()];
-    let mut rows = n + fixed_rows;
-    let mut expect = (n + fixed_rows) as f64;
+    let mut rows = all - fixed_sessions + fixed_rows;
+    let mut expect = rows as f64;
     let mut best_rate = expect / (draft_ms + costs.verify(rows, context, all));
-    let mut best_rows = rows;
-    while rows < MAX_ROWS {
+    let (mut steps, mut best_steps) = (0, 0);
+    loop {
         let mut pick = None;
         let mut gain = 0.0;
         for (i, s) in sessions[..n].iter().enumerate() {
-            if at[i] >= s.p.len() {
+            if at[i] >= s.p.len() || rows + s.copies > MAX_ROWS {
                 continue;
             }
             let g = survive[i] * s.cal.estimate(s.p[at[i]]);
@@ -361,21 +366,61 @@ pub fn choose_batch_widths(
         };
         survive[pick] *= sessions[pick].cal.estimate(sessions[pick].p[at[pick]]);
         at[pick] += 1;
-        order[rows] = pick;
-        rows += 1;
-        expect += gain;
+        order[steps] = pick;
+        steps += 1;
+        rows += sessions[pick].copies;
+        expect += gain * sessions[pick].copies as f64;
         let rate = expect / (draft_ms + costs.verify(rows, context, all));
         if rate > best_rate {
             best_rate = rate;
-            best_rows = rows;
+            best_steps = steps;
         } else if !lookahead {
             break;
         }
     }
-    for &pick in &order[n + fixed_rows..best_rows.max(n + fixed_rows)] {
+    for &pick in &order[..best_steps] {
         w[pick] += 1;
     }
     w
+}
+
+/// Classes of duplicates among some items (`GroupDflash2Copies`), in order
+/// of first appearance: `slot[i]` is item i's class, `leader[k]` the first
+/// member of class k and `copies[k]` its size.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Copies {
+    pub slot: Vec<usize>,
+    pub leader: Vec<usize>,
+    pub copies: Vec<usize>,
+}
+
+/// Groups `items` into [`Copies`] by `same(leader, item)`.
+pub fn group_copies(items: usize, mut same: impl FnMut(usize, usize) -> bool) -> Copies {
+    let mut groups = Copies::default();
+    for i in 0..items {
+        let class = groups.leader.iter().position(|&leader| same(leader, i));
+        match class {
+            Some(k) => {
+                groups.slot.push(k);
+                groups.copies[k] += 1;
+            }
+            None => {
+                groups.slot.push(groups.leader.len());
+                groups.leader.push(i);
+                groups.copies.push(1);
+            }
+        }
+    }
+    groups
+}
+
+/// Whether two proposals drafted the same block after the same anchor
+/// (`SameDflash2Drafts`).
+pub fn same_drafts(x: &Request, y: &Request) -> bool {
+    x.anchor == y.anchor
+        && x.n == y.n
+        && x.tokens[..x.n] == y.tokens[..x.n]
+        && x.top[..x.n] == y.top[..x.n]
 }
 
 /// A grammar's view for [`fit_block`]: whether it admits a token in its
@@ -673,9 +718,9 @@ mod tests {
         // batched: rows go to the confident session first; nothing for
         // hopeless ones; the total stays within the table
         let sessions = [
-            BatchSession { p: &sure, cal: &fresh },
-            BatchSession { p: &none, cal: &fresh },
-            BatchSession { p: &mixed, cal: &fresh },
+            BatchSession { p: &sure, cal: &fresh, copies: 1 },
+            BatchSession { p: &none, cal: &fresh, copies: 1 },
+            BatchSession { p: &mixed, cal: &fresh, copies: 1 },
         ];
         let widths = choose_batch_widths(&sessions, &costs, 0, costs.draft(3), true, 0, 0);
         assert!(widths[0] >= widths[2]);
@@ -683,6 +728,67 @@ mod tests {
         assert!(widths[0] > 0);
         let fixed = choose_batch_widths(&sessions, &costs, 0, costs.draft(3), true, 20, 5);
         assert!(fixed[0] <= widths[0]);
+        // Copies (Gufo #2229): a planned session with k copies pays k rows
+        // per draft, and the pass stays within the table.
+        for k in [2, 4, 8] {
+            let many = choose_batch_widths(
+                &[BatchSession { p: &sure, cal: &fresh, copies: k }],
+                &costs,
+                0,
+                costs.draft(k),
+                true,
+                0,
+                0,
+            );
+            assert!(many[0] > 0);
+            assert!(k * (1 + many[0]) <= MAX_ROWS);
+        }
+        // Two copies of the confident session beside a mixed one: the
+        // copies' rows count twice toward the table, never past it.
+        let w = choose_batch_widths(
+            &[
+                BatchSession { p: &sure, cal: &fresh, copies: 7 },
+                BatchSession { p: &mixed, cal: &fresh, copies: 1 },
+            ],
+            &costs,
+            0,
+            costs.draft(8),
+            true,
+            0,
+            0,
+        );
+        assert!(7 * (1 + w[0]) + 1 + w[1] <= MAX_ROWS);
+    }
+
+    /// Duplicates group in order of first appearance (`GroupDflash2Copies`),
+    /// and two proposals are copies only with the same anchor, length,
+    /// drafts and confidences.
+    #[test]
+    fn copies_group_in_order_of_first_appearance() {
+        let key = [7, 3, 7, 7, 5, 3];
+        let groups = group_copies(key.len(), |a, b| key[a] == key[b]);
+        assert_eq!(groups.leader, [0, 1, 4]);
+        assert_eq!(groups.copies, [3, 2, 1]);
+        assert_eq!(groups.slot, [0, 1, 0, 0, 2, 1]);
+        assert_eq!(group_copies(0, |_, _| true), Copies::default());
+
+        let mut x = Request { anchor: 5, n: 2, ..Request::default() };
+        x.tokens[..3].copy_from_slice(&[1, 2, 3]);
+        x.top[..3].copy_from_slice(&[0.9, 0.8, 0.7]);
+        let mut y = x;
+        y.tokens[2] = 9;
+        y.top[2] = 0.1;
+        assert!(same_drafts(&x, &y), "only the first n drafts count");
+        for change in [
+            |r: &mut Request| r.anchor = 6,
+            |r: &mut Request| r.n = 3,
+            |r: &mut Request| r.tokens[1] = 4,
+            |r: &mut Request| r.top[0] = 0.5,
+        ] {
+            let mut z = x;
+            change(&mut z);
+            assert!(!same_drafts(&x, &z));
+        }
     }
 
     /// The long-run-rate rule (one session's widths): the same choices at
@@ -785,7 +891,10 @@ mod tests {
             // kept one
             let a2: [f32; 7] = std::array::from_fn(|_| draw());
             let w1 = choose_batch_widths(
-                &[BatchSession { p: &a, cal: &sampled }, BatchSession { p: &a2, cal: &sampled }],
+                &[
+                    BatchSession { p: &a, cal: &sampled, copies: 1 },
+                    BatchSession { p: &a2, cal: &sampled, copies: 1 },
+                ],
                 &costs,
                 0,
                 costs.draft(2),
@@ -796,7 +905,10 @@ mod tests {
             let b: [f32; 7] = std::array::from_fn(|i| if i <= w1[0] { a[i] } else { draw() });
             let b2: [f32; 7] = std::array::from_fn(|i| if i <= w1[1] { a2[i] } else { draw() });
             let w2 = choose_batch_widths(
-                &[BatchSession { p: &b, cal: &sampled }, BatchSession { p: &b2, cal: &sampled }],
+                &[
+                    BatchSession { p: &b, cal: &sampled, copies: 1 },
+                    BatchSession { p: &b2, cal: &sampled, copies: 1 },
+                ],
                 &costs,
                 0,
                 costs.draft(2),

@@ -737,12 +737,39 @@ fn proposal_mass(proposal: &Proposal, token: TokenId) -> f64 {
     mass
 }
 
+/// q's support, for full-vocabulary target rows: a token outside it has
+/// exactly zero proposal mass, so the residual loops skip the linear
+/// [`proposal_mass`] scan for nearly every entry without changing a value
+/// (`ProposalSupport`, Gufo #2140).
+struct ProposalSupport<'a> {
+    proposal: &'a Proposal,
+    ids: [TokenId; MTP_CANDIDATES],
+}
+
+impl<'a> ProposalSupport<'a> {
+    fn new(proposal: &'a Proposal) -> Self {
+        let mut ids = [0; MTP_CANDIDATES];
+        ids[..proposal.size].copy_from_slice(&proposal.ids[..proposal.size]);
+        ids[..proposal.size].sort_unstable();
+        Self { proposal, ids }
+    }
+
+    fn mass(&self, token: TokenId) -> f64 {
+        if self.ids[..self.proposal.size].binary_search(&token).is_ok() {
+            proposal_mass(self.proposal, token)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// sum_x max(weight * p(x) - q(x), 0); x outside p's support adds nothing
 /// (`ResidualMass`).
 fn residual_mass(target: &SamplingDistribution, proposal: &Proposal, weight: f64) -> f64 {
+    let support = ProposalSupport::new(proposal);
     let mut sum = 0.0;
     for entry in target.entries() {
-        sum += (weight * entry.value - proposal_mass(proposal, entry.token)).max(0.0);
+        sum += (weight * entry.value - support.mass(entry.token)).max(0.0);
     }
     sum
 }
@@ -834,8 +861,9 @@ pub fn verify_block(
     }
     let mut draw = sampling::uniform(rng) * sum;
     let mut last = None;
+    let support = ProposalSupport::new(proposal);
     for entry in row.entries() {
-        let value = (weight[tau] * entry.value - proposal_mass(proposal, entry.token)).max(0.0);
+        let value = (weight[tau] * entry.value - support.mass(entry.token)).max(0.0);
         if value <= 0.0 {
             continue;
         }
@@ -1735,5 +1763,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// q's support gives every token the mass the linear scan gives it,
+    /// repeated ids summed and tokens outside it zero (`ProposalSupport`).
+    #[test]
+    fn proposal_support_keeps_the_scanned_masses() {
+        let mut proposal = Proposal {
+            ids: [0; MTP_CANDIDATES],
+            probabilities: [0.0; MTP_CANDIDATES],
+            size: 5,
+            token: 7,
+            probability: 0.25,
+        };
+        proposal.ids[..5].copy_from_slice(&[900, 7, 3, 900, 0]);
+        proposal.probabilities[..5].copy_from_slice(&[0.125, 0.25, 0.5, 0.0625, 0.0625]);
+        let support = ProposalSupport::new(&proposal);
+        for token in [0, 1, 3, 7, 8, 899, 900, 901, TokenId::MAX] {
+            assert_eq!(support.mass(token), proposal_mass(&proposal, token), "token {token}");
+        }
+        assert_eq!(support.mass(900), 0.1875);
+        assert_eq!(support.mass(1), 0.0, "a token outside the proposal has mass");
     }
 }

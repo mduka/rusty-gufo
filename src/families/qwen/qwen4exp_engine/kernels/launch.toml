@@ -41,11 +41,19 @@ path = "src/families/qwen/qwen4exp_engine/rocm/kernels_attention.hip.cpp"
 flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument"]
 
 [[source]]
+path = "src/families/qwen/qwen4exp_engine/rocm/kernels_select.hip.cpp"
+flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument"]
+
+[[source]]
 path = "src/families/qwen/qwen4exp_engine/rocm/kernels_gdn.hip.cpp"
 flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument"]
 
 [[source]]
 path = "src/families/qwen/qwen4exp_engine/rocm/kernels_gemm.hip.cpp"
+flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument"]
+
+[[source]]
+path = "src/families/qwen/qwen4exp_engine/rocm/kernels_routed_gemm.hip.cpp"
 flags = ["-O3", "-ffast-math", "-fno-finite-math-only", "-Wno-unused-command-line-argument"]
 
 [[source]]
@@ -2417,6 +2425,10 @@ params = [
   { name = "max_blocks", kind = "scalar", type = "u32" },
   { name = "stream", kind = "stream" },
   { name = "live_blocks", kind = "scalar", type = "u32" },
+  # Without SelectBlocksDeep's row states (select_blocks_deep_rows) every row
+  # is selected here and the key magnitudes take the floats after the scores.
+  { name = "deep_rows", kind = "const", cpp_type = "const gufo::models::qwen4exp::rocm::SelectDeepRow*", value = "nullptr" },
+  { name = "deep_key_max", kind = "const", cpp_type = "const std::uint32_t*", value = "nullptr" },
   { name = "max_context", kind = "scalar", type = "u32", contract_only = true },
 ]
 # The kernels write and read at most max_blocks scores per row, so a wide
@@ -2427,6 +2439,82 @@ probes = [
   { n_tokens = 3, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 2, max_context = 40 },
   { n_tokens = 9, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 0, max_context = 40 },
   { n_tokens = 40, first_token = 0, heads = 4, dim = 128, ratio = 4, budget = 8, mask_words = 2, max_blocks = 64, live_blocks = 10, max_context = 256 },
+]
+
+# Gufo #2250: deep prompt rows select without a score matrix. The scratch is
+# SelectDeepScratchBytes(n_tokens) / 4 words (select_deep_scratch_words):
+# 4 per row state, kSelectDeepCandidates and kSelectDeepSamples per row, the
+# 128 key magnitudes, kSelectDeepSamples sampled blocks and their F16 keys,
+# so n_tokens * 8196 + 266368. Its keys and candidates are blocks below
+# min(live_blocks, max_blocks) and each row's complete blocks.
+[[launcher]]
+name = "select_blocks_deep"
+cpp = "SelectBlocksDeepScratch"
+returns = "supported"
+doc = "Prompt selection at depth without a score matrix (Gufo #2250, SelectBlocksDeep) for the four 128-wide indexer heads: per query (position start_pos + first_token + t), a strided sample of exact scores over blocks below min(live_blocks, max_blocks) places a threshold, one matrix-core sweep keeps the blocks whose score may reach it, and their exact ranking writes the row's visibility bitmap, bit for bit select_blocks' mask. A row shallower than SELECT_DEEP_MIN_BLOCKS blocks, or whose sample misjudged the threshold, keeps its mask row unwritten and is handed back in its row state in `scratch`: select_blocks_deep_rows finishes it. Eager launches only (live_blocks bounds every query's complete blocks). Unsupported, launching nothing, when `scratch` holds fewer than SelectDeepScratchBytes(n_tokens) bytes."
+params = [
+  { name = "q", kind = "in", elem = "f32", len = "n_tokens * 512" },
+  { name = "blocks", kind = "in", elem = "f16", len = "(max_context / ratio) * 128" },
+  { name = "mask", kind = "out", elem = "u32", len = "n_tokens * mask_words" },
+  { name = "scratch", kind = "out", elem = "u32", len = "scratch_words" },
+  { name = "scratch_words", kind = "scalar", type = "usize" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "start_pos", kind = "indices", len = "1", below = "max_context - first_token - n_tokens + 1" },
+  { name = "first_token", kind = "scalar", type = "u32" },
+  { name = "ratio", kind = "scalar", type = "u32" },
+  { name = "budget", kind = "scalar", type = "u32" },
+  { name = "mask_words", kind = "scalar", type = "u32" },
+  { name = "max_blocks", kind = "scalar", type = "u32" },
+  { name = "live_blocks", kind = "scalar", type = "u32" },
+  { name = "max_context", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["n_tokens >= 1", "ratio >= 1", "budget >= 1", "first_token + n_tokens <= max_context", "max_blocks >= 1", "live_blocks <= max_context / ratio", "max_context / ratio <= mask_words * 32", "scratch_words >= n_tokens * 8196 + 266368"]
+# Zero queries and keys score 0: with every block in reach the rows keep
+# more than kSelectDeepCandidates and are handed back; with live_blocks =
+# budget the deepest row ranks its blocks and writes its mask; without
+# blocks every row is handed back. The words are exact
+# (select_deep_scratch_words), which the C++ size accepts.
+probes = [
+  { n_tokens = 3, first_token = 0, ratio = 4, budget = 8, mask_words = 512, max_blocks = 16384, live_blocks = 16384, max_context = 65536, scratch_words = 290956 },
+  { n_tokens = 3, first_token = 0, ratio = 4, budget = 4000, mask_words = 512, max_blocks = 16384, live_blocks = 4000, max_context = 65536, scratch_words = 290956 },
+  { n_tokens = 3, first_token = 0, ratio = 4, budget = 8, mask_words = 512, max_blocks = 16384, live_blocks = 0, max_context = 65536, scratch_words = 290956 },
+  { n_tokens = 40, first_token = 5, ratio = 4, budget = 16, mask_words = 513, max_blocks = 16400, live_blocks = 16400, max_context = 65600, scratch_words = 594208 },
+]
+
+[[launcher]]
+name = "select_blocks_deep_rows"
+cpp = "SelectBlocksDeepRows"
+returns = "supported"
+doc = "select_blocks for queries a select_blocks_deep launch over `deep_tokens` rows handed back (Gufo #2250): these n_tokens queries are its rows deep_row onward, and `deep` is its scratch. Passes of more than eight rows score and mark only the handed-back rows, against the deep launch's key magnitudes (no extra floats after the scores), and leave the other rows' masks as the deep launch wrote them; narrower passes select every row as select_blocks does, the same mask. Unsupported, launching nothing, when the rows lie past deep_tokens or `deep` holds fewer than SelectDeepScratchBytes(deep_tokens) bytes."
+params = [
+  { name = "q", kind = "in", elem = "f32", len = "n_tokens * heads * dim" },
+  { name = "blocks", kind = "in", elem = "f16", len = "(max_context / ratio) * dim" },
+  { name = "mask", kind = "inout", elem = "u32", len = "n_tokens * mask_words" },
+  { name = "scores", kind = "out", elem = "f32", len = "n_tokens * max_blocks" },
+  { name = "n_tokens", kind = "scalar", type = "u32" },
+  { name = "start_pos", kind = "indices", len = "1", below = "max_context - first_token - n_tokens + 1" },
+  { name = "first_token", kind = "scalar", type = "u32" },
+  { name = "heads", kind = "scalar", type = "u32" },
+  { name = "dim", kind = "scalar", type = "u32" },
+  { name = "ratio", kind = "scalar", type = "u32" },
+  { name = "budget", kind = "scalar", type = "u32" },
+  { name = "mask_words", kind = "scalar", type = "u32" },
+  { name = "max_blocks", kind = "scalar", type = "u32" },
+  { name = "live_blocks", kind = "scalar", type = "u32" },
+  { name = "deep", kind = "in", elem = "u32", len = "deep_words" },
+  { name = "deep_words", kind = "scalar", type = "usize" },
+  { name = "deep_tokens", kind = "scalar", type = "u32" },
+  { name = "deep_row", kind = "scalar", type = "u32" },
+  { name = "max_context", kind = "scalar", type = "u32", contract_only = true },
+]
+requires = ["ratio >= 1", "first_token + n_tokens <= max_context", "max_blocks >= 1", "max_context / ratio <= mask_words * 32", "deep_row + n_tokens <= deep_tokens", "deep_words >= deep_tokens * 8196 + 266368"]
+# `deep` of ones hands every row back (handed = 1) with the smallest F16
+# key magnitudes; of zeros it hands none back.
+probes = [
+  { n_tokens = 9, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 0, max_context = 40, deep_tokens = 16, deep_row = 4, deep_words = 397504, deep = 1 },
+  { n_tokens = 40, first_token = 0, heads = 4, dim = 128, ratio = 4, budget = 8, mask_words = 2, max_blocks = 64, live_blocks = 10, max_context = 256, deep_tokens = 40, deep_row = 0, deep_words = 594208, deep = 1 },
+  { n_tokens = 3, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 2, max_context = 40, deep_tokens = 3, deep_row = 0, deep_words = 290956, deep = 1 },
+  { n_tokens = 9, first_token = 2, heads = 4, dim = 128, ratio = 4, budget = 2, mask_words = 1, max_blocks = 32, live_blocks = 0, max_context = 40, deep_tokens = 9, deep_row = 0, deep_words = 340132, deep = 0 },
 ]
 
 [[launcher]]
@@ -2467,7 +2555,7 @@ probes = [
 name = "attention_batch"
 cpp = "AttentionBatchRows"
 returns = "supported"
-doc = "A decode batch's attention for one layer (Gufo #2018, #2035, BatchAttention): every session's rows in one launch per kernel, each row with its session's caches and position as its own decode pass computes it (prepare_attention, the indexer key projection and store_rows; with `sparse` the indexer query, its norm and rotation, pool_indexer_blocks and select_blocks; then attention_split, densely without `sparse`, and the sigmoid output gate). The launcher writes the batch's tables (rows, then the sessions) into `table` before it launches. Unsupported, launching nothing, unless the sessions' n_tokens add up to `rows` and the geometry is the batched kernels' (256-wide heads, kv groups of four, four indexer heads of 128, ratio 4, unquantized indexer projections with K a multiple of 512, a power-of-two ring). Trusted: no queued work still reads `table`, as one slot per layer is when the forward synchronises its stream before the next; each start_pos holds a value below its start_bound and each first_block one below its first_bound, as a session's position and block indices do."
+doc = "A decode batch's attention for one layer (Gufo #2018, #2035, BatchAttention): every session's rows in one launch per kernel, each row with its session's caches and position as its own decode pass computes it (prepare_attention, the indexer key projection and store_rows; without `sparse` pool_indexer_blocks, with it the indexer query, its norm and rotation, pool_indexer_blocks and select_blocks (Gufo #2151); then attention_split, densely without `sparse`, and the sigmoid output gate). The launcher writes the batch's tables (rows, then the sessions) into `table` before it launches. Unsupported, launching nothing, unless the sessions' n_tokens add up to `rows` and the geometry is the batched kernels' (256-wide heads, kv groups of four, four indexer heads of 128, ratio 4, unquantized indexer projections with K a multiple of 512, a power-of-two ring). Trusted: no queued work still reads `table`, as one slot per layer is when the forward synchronises its stream before the next; each start_pos holds a value below its start_bound and each first_block one below its first_bound, as a session's position and block indices do."
 params = [
   { name = "table", kind = "out", elem = "bytes", len = "64 * 16 + 8 * 56", host_visible = true },
   { name = "k_cache", kind = "inout", elem = "f16", list = "count", len = "max_context * kv_heads * d" },
@@ -2524,7 +2612,7 @@ params = [
 requires = ["count >= 1", "count <= 8", "rows >= 1", "rows <= 64", "n_tokens >= 1", "n_tokens <= 8", "n_tokens <= max_context", "start_bound <= max_context - n_tokens + 1", "first_bound <= max_context / ratio + 1", "pool_blocks <= pool_grid", "ratio >= 1", "max_context / ratio <= mask_words * 32", "max_context / ratio <= max_blocks", "budget * ratio <= top_k"]
 probes = [
   { wk = "BF16", wq = "BF16", count = 2, n_tokens = [3, 2], start_bound = [38, 39], first_bound = [11, 11], pool_blocks = [1, 0], rows = 5, stride = 13312, heads = 24, kv_heads = 2, d = 256, rotary_dim = 64, theta = 1e7, eps = 1e-6, hidden = 512, ratio = 4, iheads = 4, idim = 128, capacity = 8, pool_grid = 1, max_blocks = 32, budget = 2, top_k = 8, mask_words = 1, sparse = true, max_context = 40 },
-  { wk = "F32", wq = "F32", count = 3, n_tokens = [1, 8, 2], start_bound = [40, 33, 39], first_bound = [11, 11, 11], pool_blocks = [0, 0, 0], rows = 11, stride = 9216, heads = 16, kv_heads = 2, d = 256, rotary_dim = 64, theta = 1e7, eps = 1e-6, hidden = 1024, ratio = 4, iheads = 4, idim = 128, capacity = 16, pool_grid = 0, max_blocks = 32, budget = 2, top_k = 8, mask_words = 1, sparse = false, max_context = 40 },
+  { wk = "F32", wq = "F32", count = 3, n_tokens = [1, 8, 2], start_bound = [40, 33, 39], first_bound = [11, 11, 11], pool_blocks = [1, 2, 0], rows = 11, stride = 9216, heads = 16, kv_heads = 2, d = 256, rotary_dim = 64, theta = 1e7, eps = 1e-6, hidden = 1024, ratio = 4, iheads = 4, idim = 128, capacity = 16, pool_grid = 2, max_blocks = 32, budget = 2, top_k = 8, mask_words = 1, sparse = false, max_context = 40 },
 ]
 
 [[launcher]]

@@ -120,9 +120,13 @@ factors for `attn_q` (each head's query and output gate interleaved),
 `attn_k`, `attn_v` and `attn_output` on full-attention layers, `attn_qkv`,
 `attn_gate` and `ssm_out` on GDN layers, and `ffn_gate_shexp`,
 `ffn_up_shexp` and `ffn_down_shexp` on all 48 trunk layers; gate and up
-updates apply before SwiGLU. A file that targets other tensors, GDN alpha or
-beta and any routed expert included, is refused whole, and so are Prism
-(Hadamard-folded) bases and adapters whose metadata declares that basis.
+updates apply before SwiGLU. The language model head takes a dense pair on
+`output.weight` when it is separate from `token_embd.weight` (Gufo #2213):
+the update adds to the FP32 logits before sampling or a checkpoint, and
+packed verification uses the arithmetic of single-token decode. A file that
+targets other tensors, GDN alpha or beta, any routed expert and a tied head
+included, is refused whole, and so are Prism (Hadamard-folded) bases and
+adapters whose metadata declares that basis.
 
 Control vectors register with `--steering-ablation PATH:SCALE` or
 `--steering-addition PATH:SCALE` (Gufo #1978): ablation removes each trunk

@@ -930,9 +930,11 @@ impl Executor {
         if h.image_count > h.position
             || h.position == 0
             || h.position > session.max_context
-            || h.blocks > max_blocks
+            || h.blocks != max_blocks
             || h.mtp_position > h.position
-            || h.mtp_blocks > h.mtp_position / h.compress_ratio
+            // Every pass pools the blocks it completes (payload version 21,
+            // Gufo #2151).
+            || h.mtp_blocks != h.mtp_position / h.compress_ratio
             || h.mtp_position - h.mtp_blocks * h.compress_ratio > session.index_capacity
             || h.hidden_rows > h.position
             || h.hidden_rows > self.core.options.max_speculative

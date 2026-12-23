@@ -35,6 +35,10 @@ pub(crate) const ATTN_SPLITS: u32 = 8;
 /// The most queries per block-selection launch; the score scratch (at most
 /// 5 Mi floats beyond VEC_BATCH full rows) bounds it at long contexts.
 pub(crate) const SELECT_CHUNK: u32 = 512;
+/// Prompt rows per deep selection launch (`kSelectDeepRows`, Gufo #2250):
+/// its sweep reads every key once per launch, its scratch holds
+/// `SELECT_DEEP_CANDIDATES` blocks per row.
+pub(crate) const SELECT_DEEP_ROWS: u32 = 1024;
 /// Most rollback rows a session keeps (`RollbackRows`).
 pub(crate) const ROLLBACK_ROWS: u32 = 7;
 /// Rows of one draft head projection: a batch drafts at most eight
@@ -119,10 +123,10 @@ pub(crate) fn declare_session_state(
     let kv_row = c.attention_kv_dim() as usize * 2;
     let indexer_dim = c.indexer_head_dim as usize;
     let index_bytes = indexer_capacity(c, max_batch, max_context) as usize * indexer_dim * 4;
-    // Before sparse attention starts, pooling can lag by indexer_top_k rows
-    // (the raw ring, index_k). Afterwards only an incomplete block precedes
-    // the current batch; completed block keys stay in block_k, one row per
-    // compressed block.
+    // Every pass pools the blocks it completes (Gufo #2151), so only an
+    // incomplete block precedes the current batch in the raw ring
+    // (index_k); completed block keys stay in block_k, one row per
+    // compressed block. The ring keeps Gufo's size (`IndexerCapacity`).
     let pooled = RegionShape::new(indexer_dim * 2, (max_context / c.compress_ratio + 1) as usize);
     let attention = |state: &mut StateDeclaration| -> Result<AttentionIds, String> {
         Ok(AttentionIds {
@@ -203,8 +207,10 @@ pub(crate) fn attention_list_capacity(c: &Config) -> u32 {
     c.indexer_top_k.checked_div(c.compress_ratio).unwrap_or(0)
 }
 
-/// Raw indexer rows a session keeps in its power-of-two ring: before sparse
-/// attention starts, pooling may lag by `indexer_top_k` rows.
+/// Raw indexer rows a session keeps in its power-of-two ring
+/// (`IndexerCapacity`): Gufo sizes it for the `indexer_top_k`-row backlog
+/// of snapshots written before every pass pooled (Gufo #2151), and a pass
+/// of `batch` rows.
 pub(crate) fn indexer_capacity(c: &Config, batch: u32, context: u32) -> u32 {
     (u64::from(context).min(u64::from(c.indexer_top_k) + u64::from(batch)))
         .next_power_of_two()
@@ -429,6 +435,10 @@ pub(crate) struct Scratch {
     /// u32 mask words.
     pub mask: Region,
     pub scores: DeviceBuffer<f32>,
+    /// The deep selection's scratch for `SELECT_DEEP_ROWS` prompt rows
+    /// (`select_deep_scratch_words`); `None` when the context stays
+    /// shallower than `SELECT_DEEP_MIN_BLOCKS` blocks (Gufo #2250).
+    pub select_deep: Option<DeviceBuffer<u32>>,
     pub ctx: Region,
     pub attn_partials: DeviceBuffer<f32>,
     /// A narrow batch's selected blocks per row, compacted once for every
@@ -939,6 +949,13 @@ impl Scratch {
                 (VEC_BATCH as usize * stride).max((5 << 20).min(SELECT_CHUNK as usize * stride))
                     + k::SELECT_SCORE_EXTRA_FLOATS
             })?,
+            select_deep: if c.compress_ratio != 0
+                && context_capacity / c.compress_ratio >= k::SELECT_DEEP_MIN_BLOCKS
+            {
+                Some(alloc::<u32>(stream, k::select_deep_scratch_words(SELECT_DEEP_ROWS as usize))?)
+            } else {
+                None
+            },
             ctx,
             attn_partials: f32s(
                 VEC_BATCH as usize

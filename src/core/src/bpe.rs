@@ -399,11 +399,6 @@ impl BpeTokenizer {
     /// repeated piece copies the tokens of its first occurrence from `out`:
     /// the request-local memo of `BpeEncodeText`, with its limits.
     fn encode_text(&self, text: &str, out: &mut Vec<TokenId>) {
-        // Spans of at least 1,024 bytes after NFC keep the tokens of their
-        // first 128 distinct pieces of 2 to 64 bytes.
-        const MEMO_MIN_SPAN: usize = 1024;
-        const MEMO_PIECE_LEN: RangeInclusive<usize> = 2..=64;
-        const MEMO_CAPACITY: usize = 128;
         if self.pre_tokenizer == PreTokenizer::None {
             self.merge_chunk(text.as_bytes(), out);
             return;
@@ -421,17 +416,59 @@ impl BpeTokenizer {
             normalized = text.nfc().collect();
             &normalized
         };
+        self.encode_pieces(text, text.as_bytes(), out);
+    }
+
+    /// [`Self::encode_text`] over bytes that may hold ill-formed UTF-8, as
+    /// the C++ tokenizer encodes any string: ICU's normalizer copies
+    /// ill-formed sequences as they are and normalises the text between
+    /// them, and the split reads them as `DecodeUtf8` does ([`LaxUtf8`]).
+    fn encode_text_bytes(&self, bytes: &[u8], out: &mut Vec<TokenId>) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            self.encode_text(text, out);
+            return;
+        }
+        if self.pre_tokenizer == PreTokenizer::None {
+            self.merge_chunk(bytes, out);
+            return;
+        }
+        let normalized: Vec<u8>;
+        let bytes = if self.pre_tokenizer == PreTokenizer::Qwen4 {
+            bytes
+        } else {
+            let mut text = Vec::with_capacity(bytes.len());
+            for chunk in bytes.utf8_chunks() {
+                let valid = chunk.valid();
+                if valid.is_ascii() || is_nfc_quick(valid.chars()) == IsNormalized::Yes {
+                    text.extend_from_slice(valid.as_bytes());
+                } else {
+                    text.extend(valid.nfc().collect::<String>().bytes());
+                }
+                text.extend_from_slice(chunk.invalid());
+            }
+            normalized = text;
+            &normalized
+        };
+        self.encode_pieces(&LaxUtf8(bytes), bytes, out);
+    }
+
+    /// Encodes the pieces of normalised `text`, whose bytes are `bytes`.
+    fn encode_pieces<T: SplitText + ?Sized>(&self, text: &T, bytes: &[u8], out: &mut Vec<TokenId>) {
+        // Spans of at least 1,024 bytes after NFC keep the tokens of their
+        // first 128 distinct pieces of 2 to 64 bytes.
+        const MEMO_MIN_SPAN: usize = 1024;
+        const MEMO_PIECE_LEN: RangeInclusive<usize> = 2..=64;
+        const MEMO_CAPACITY: usize = 128;
         let marks = matches!(self.pre_tokenizer, PreTokenizer::Qwen35 | PreTokenizer::Qwen4);
         let mut escaped = Vec::new();
-        let bytes = text.as_bytes();
-        let mut memo = (text.len() >= MEMO_MIN_SPAN).then(|| {
+        let mut memo = (bytes.len() >= MEMO_MIN_SPAN).then(|| {
             HashMap::<&[u8], Range<usize>, FxBuild>::with_capacity_and_hasher(
                 MEMO_CAPACITY,
                 FxBuild::default(),
             )
         });
         let mut offset = 0;
-        while offset < text.len() {
+        while offset < bytes.len() {
             let end = qwen_piece_end(text, offset, marks);
             let piece = &bytes[offset..end];
             offset = end;
@@ -508,6 +545,15 @@ impl BpeTokenizer {
         tokens
     }
 
+    /// [`Self::encode_plain`] over bytes, which may hold ill-formed UTF-8
+    /// (a decoded token range): the C++ `Encode(text,
+    /// {.parse_special_tokens = false})` of any string.
+    pub fn encode_plain_bytes(&self, bytes: &[u8]) -> Vec<TokenId> {
+        let mut tokens = Vec::new();
+        self.encode_text_bytes(bytes, &mut tokens);
+        tokens
+    }
+
     /// The bytes of one token: added tokens verbatim, `<0xHH>` as its byte,
     /// everything else with the GPT-2 byte escaping undone.
     pub fn decode_token(&self, id: TokenId) -> Vec<u8> {
@@ -524,8 +570,67 @@ impl BpeTokenizer {
     }
 }
 
-fn char_at(text: &str, offset: usize) -> char {
-    text[offset..].chars().next().unwrap_or('\0')
+/// Text the piece split reads: a `str`, or bytes that may hold ill-formed
+/// UTF-8 ([`LaxUtf8`]).
+trait SplitText {
+    fn len(&self) -> usize;
+    fn byte(&self, offset: usize) -> u8;
+    /// The character at `offset` and its length in bytes.
+    fn char_at(&self, offset: usize) -> (char, usize);
+}
+
+impl SplitText for str {
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn byte(&self, offset: usize) -> u8 {
+        self.as_bytes()[offset]
+    }
+
+    fn char_at(&self, offset: usize) -> (char, usize) {
+        let c = self[offset..].chars().next().unwrap_or('\0');
+        (c, c.len_utf8())
+    }
+}
+
+/// Bytes read as the C++ tokenizer's `DecodeUtf8` reads them: a lead byte
+/// with its continuation bytes is the code point they spell (overlong forms
+/// included), any other byte is one code point of the byte's value. A
+/// surrogate or a value past U+10FFFF has none of the split's classes, as
+/// U+FFFD.
+struct LaxUtf8<'a>(&'a [u8]);
+
+impl SplitText for LaxUtf8<'_> {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn byte(&self, offset: usize) -> u8 {
+        self.0[offset]
+    }
+
+    fn char_at(&self, offset: usize) -> (char, usize) {
+        let Some(&first) = self.0.get(offset) else {
+            return ('\0', 1);
+        };
+        let (length, mut value) = match first {
+            0xC0..=0xDF => (2, u32::from(first & 0x1F)),
+            0xE0..=0xEF => (3, u32::from(first & 0x0F)),
+            0xF0..=0xF7 => (4, u32::from(first & 0x07)),
+            _ => return (char::from(first), 1),
+        };
+        let Some(continuation) = self.0.get(offset + 1..offset + length) else {
+            return (char::from(first), 1);
+        };
+        for &byte in continuation {
+            if byte & 0xC0 != 0x80 {
+                return (char::from(first), 1);
+            }
+            value = (value << 6) | u32::from(byte & 0x3F);
+        }
+        (char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER), length)
+    }
 }
 
 /// The letter class of the split regex: `[\p{L}\p{M}]` for `qwen35`,
@@ -535,20 +640,20 @@ fn is_word(c: char, marks: bool) -> bool {
 }
 
 /// End of the run of word characters starting at `offset`.
-fn letters_end(text: &str, mut offset: usize, marks: bool) -> usize {
+fn letters_end<T: SplitText + ?Sized>(text: &T, mut offset: usize, marks: bool) -> usize {
     while offset < text.len() {
-        let c = char_at(text, offset);
+        let (c, len) = text.char_at(offset);
         if !is_word(c, marks) {
             break;
         }
-        offset += c.len_utf8();
+        offset += len;
     }
     offset
 }
 
 /// `'s|'t|'re|'ve|'m|'ll|'d`, case-insensitively.
-fn contraction_end(text: &str, offset: usize) -> usize {
-    if text.as_bytes()[offset] != b'\'' {
+fn contraction_end<T: SplitText + ?Sized>(text: &T, offset: usize) -> usize {
+    if text.byte(offset) != b'\'' {
         return offset;
     }
     'suffixes: for suffix in ["s", "t", "re", "ve", "m", "ll", "d"] {
@@ -557,11 +662,11 @@ fn contraction_end(text: &str, offset: usize) -> usize {
             if end == text.len() {
                 continue 'suffixes;
             }
-            let c = char_at(text, end);
+            let (c, len) = text.char_at(end);
             if !folds_to(c, letter) {
                 continue 'suffixes;
             }
-            end += c.len_utf8();
+            end += len;
         }
         return end;
     }
@@ -573,20 +678,20 @@ fn contraction_end(text: &str, offset: usize) -> usize {
 /// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`;
 /// without, the ICU matches of the Qwen2 regex, which has `\p{L}` in place
 /// of `[\p{L}\p{M}]`.
-fn qwen_piece_end(text: &str, offset: usize, marks: bool) -> usize {
+fn qwen_piece_end<T: SplitText + ?Sized>(text: &T, offset: usize, marks: bool) -> usize {
     let contraction = contraction_end(text, offset);
     if contraction != offset {
         return contraction;
     }
-    let first = char_at(text, offset);
-    let after_first = offset + first.len_utf8();
+    let (first, first_len) = text.char_at(offset);
+    let after_first = offset + first_len;
     if is_word(first, marks) {
         return letters_end(text, after_first, marks);
     }
     if !is_newline(first) && !is_letter(first) && !is_number(first) && after_first < text.len() {
-        let next = char_at(text, after_first);
+        let (next, next_len) = text.char_at(after_first);
         if is_word(next, marks) {
-            return letters_end(text, after_first + next.len_utf8(), marks);
+            return letters_end(text, after_first + next_len, marks);
         }
     }
     if is_number(first) {
@@ -594,39 +699,39 @@ fn qwen_piece_end(text: &str, offset: usize, marks: bool) -> usize {
     }
     let mut punctuation_start = offset;
     if first == ' ' && after_first < text.len() {
-        let next = char_at(text, after_first);
+        let (next, _) = text.char_at(after_first);
         if !is_space(next) && !is_word(next, marks) && !is_number(next) {
             punctuation_start = after_first;
         }
     }
-    let punctuation = char_at(text, punctuation_start);
+    let (punctuation, _) = text.char_at(punctuation_start);
     if !is_space(punctuation) && !is_word(punctuation, marks) && !is_number(punctuation) {
         let mut end = punctuation_start;
         while end < text.len() {
-            let c = char_at(text, end);
+            let (c, len) = text.char_at(end);
             if is_space(c) || is_word(c, marks) || is_number(c) {
                 break;
             }
-            end += c.len_utf8();
+            end += len;
         }
         while end < text.len() {
-            let c = char_at(text, end);
+            let (c, len) = text.char_at(end);
             if !is_newline(c) {
                 break;
             }
-            end += c.len_utf8();
+            end += len;
         }
         return end;
     }
     if is_space(first) {
         let (mut end, mut last_start, mut last_newline_end) = (offset, offset, offset);
         while end < text.len() {
-            let c = char_at(text, end);
+            let (c, len) = text.char_at(end);
             if !is_space(c) {
                 break;
             }
             last_start = end;
-            end += c.len_utf8();
+            end += len;
             if is_newline(c) {
                 last_newline_end = end;
             }
@@ -815,6 +920,56 @@ pub(crate) mod tests {
         assert_eq!(qwen2(" \u{301}x"), [" \u{301}", "x"]);
         assert_eq!(qwen2("e\u{301}t"), ["e", "\u{301}t"]);
         assert_eq!(qwen2("'\u{17F}"), ["'\u{17F}"]);
+    }
+
+    fn lax_pieces(bytes: &[u8]) -> Vec<&[u8]> {
+        let mut out = Vec::new();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            let end = qwen_piece_end(&LaxUtf8(bytes), offset, true);
+            out.push(&bytes[offset..end]);
+            offset = end;
+        }
+        out
+    }
+
+    /// Ill-formed UTF-8 splits as `DecodeUtf8` reads it: a stray byte is the
+    /// code point of its value (0xE4 the letter U+00E4, 0x86 a control, 0xA0
+    /// a no-break space), an overlong form is the code point it spells, and
+    /// a surrogate has no class.
+    #[test]
+    fn ill_formed_bytes_split_as_their_values() {
+        let text = "Grüße, 東京";
+        let expected: Vec<&[u8]> = pieces(text).into_iter().map(str::as_bytes).collect();
+        assert_eq!(lax_pieces(text.as_bytes()), expected);
+        let truncated: &[&[u8]] = &[b"x\xE2", b"\x86"];
+        assert_eq!(lax_pieces(b"x\xE2\x86"), truncated);
+        let stray: &[&[u8]] = &[b"ab\xE4cd", b" ", b"1", b"2"];
+        assert_eq!(lax_pieces(b"ab\xE4cd 12"), stray);
+        let space: &[&[u8]] = &[b"a", b"\xA0", b"\xA0b"];
+        assert_eq!(lax_pieces(b"a\xA0\xA0b"), space);
+        let overlong: &[&[u8]] = &[b"it", b"'\xC1\xB3", b"\xED\xA0\x80!"];
+        assert_eq!(lax_pieces(b"it'\xC1\xB3\xED\xA0\x80!"), overlong);
+    }
+
+    /// Bytes encode as their text where they are UTF-8; ill-formed bytes
+    /// stay as they are and the text between them is normalised on its own.
+    #[test]
+    fn byte_encoding_keeps_ill_formed_bytes() {
+        let tokens: Vec<Vec<u8>> = (0..=255u8).map(|b| byte_level(&[b])).collect();
+        let bpe = BpeTokenizer::new::<_, &[u8]>(&tokens, &[], &[])
+            .unwrap()
+            .with_pre_tokenizer(PreTokenizer::Qwen35);
+        for text in ["e\u{301} it's", "Grüße, 東京"] {
+            assert_eq!(bpe.encode_plain_bytes(text.as_bytes()), bpe.encode_plain(text));
+        }
+        assert_eq!(
+            bpe.encode_plain_bytes(b"e\xCC\x81\xFFe\xCC\x81"),
+            [0xC3, 0xA9, 0xFF, 0xC3, 0xA9],
+            "U+00E9 on both sides of the stray byte"
+        );
+        let qwen4 = bpe.with_pre_tokenizer(PreTokenizer::Qwen4);
+        assert_eq!(qwen4.encode_plain_bytes(b"e\xCC\x81\xFF"), [0x65, 0xCC, 0x81, 0xFF]);
     }
 
     #[test]

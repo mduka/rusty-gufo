@@ -297,8 +297,6 @@ impl Counts {
 struct Geometry {
     /// Tokens per pooled indexer block.
     ratio: u32,
-    /// Positions up to which the indexer pools no block.
-    top_k: u32,
     /// Bytes of one raw indexer row.
     raw_row: usize,
     /// Bytes of one kept trunk row.
@@ -312,11 +310,10 @@ struct Geometry {
 impl Geometry {
     /// The counts of a frontier at `position` that a pass from `live` (the
     /// session before it, with the draft block when `mtp`) leaves
-    /// (`MakePrefillCheckpoint`): blocks pool past the indexer's top-k only,
-    /// and the draft block stands one row behind.
+    /// (`PrefillCheckpointPositions`): every pass pools the blocks it
+    /// completes (Gufo #2151), and the draft block stands one row behind.
     fn counts_at(&self, live: Counts, mtp: bool, position: u32) -> Counts {
-        let pooled =
-            |at: u32, current: u32| if at > self.top_k { at / self.ratio } else { current };
+        let pooled = |at: u32, current: u32| at.checked_div(self.ratio).unwrap_or(current);
         let (draft, draft_blocks) = if mtp {
             let draft = position.saturating_sub(1);
             (draft, pooled(draft, live.draft_blocks))
@@ -1431,7 +1428,6 @@ impl Qwen4expEngine {
         let config = model.config();
         let geometry = Geometry {
             ratio: config.compress_ratio,
-            top_k: config.indexer_top_k,
             raw_row: config.indexer_head_dim as usize * 4,
             hidden_row: config.hc_dim() as usize * 4,
             key_row: config.attention_kv_dim() as usize * 2,
@@ -2178,23 +2174,21 @@ mod tests {
         assert_eq!(ring_pieces(3, 1, 4, 16, row), None);
     }
 
-    /// An in-pass checkpoint pools blocks past the indexer's top-k only, and
-    /// its draft block stands one row behind (`MakePrefillCheckpoint`).
+    /// An in-pass checkpoint has every block it completes pooled, before
+    /// the indexer's top-k too (Gufo #2151), and its draft block stands one
+    /// row behind (`PrefillCheckpointPositions`).
     #[test]
     fn checkpoint_counts_follow_the_pass() {
-        let g = Geometry {
-            ratio: 4,
-            top_k: 2048,
-            raw_row: 0,
-            hidden_row: 0,
-            key_row: 0,
-            pooled_row: 0,
-            vocab: 0,
-        };
-        let live = Counts { target: 100, blocks: 0, draft: 99, draft_blocks: 0 };
+        let g =
+            Geometry { ratio: 4, raw_row: 0, hidden_row: 0, key_row: 0, pooled_row: 0, vocab: 0 };
+        let live = Counts { target: 100, blocks: 25, draft: 99, draft_blocks: 24 };
         assert_eq!(
             g.counts_at(live, true, 1000),
-            Counts { target: 1000, blocks: 0, draft: 999, draft_blocks: 0 }
+            Counts { target: 1000, blocks: 250, draft: 999, draft_blocks: 249 }
+        );
+        assert_eq!(
+            g.counts_at(live, true, 1027),
+            Counts { target: 1027, blocks: 256, draft: 1026, draft_blocks: 256 }
         );
         assert_eq!(
             g.counts_at(live, true, 2050),
@@ -2205,6 +2199,9 @@ mod tests {
             Counts { target: 2049, blocks: 512, draft: 0, draft_blocks: 0 }
         );
         assert_eq!(g.counts_at(live, true, 0).draft, 0);
+        // Without compression the live counts stand.
+        let flat = Geometry { ratio: 0, ..g };
+        assert_eq!(flat.counts_at(live, false, 1000).blocks, 25);
     }
 
     /// A step that ends before the prompt stops on a selection block; one

@@ -345,7 +345,24 @@ impl<T: LookupToken> PromptLookup<T> {
         accept_source: impl Fn(usize) -> bool,
         require_resume: bool,
     ) -> Match {
-        self.search(committed, tail, minimum, accept_source, require_resume, None)
+        self.search(committed, committed, tail, minimum, accept_source, require_resume, None)
+    }
+
+    /// [`Self::find_accepted`] with the indexed tokens in `source` instead of
+    /// the context's own committed history: a view of the context, such as
+    /// its numbered lines without their numbers
+    /// ([`crate::numbered_lines::strip_numbered_lines`]). The match's start
+    /// indexes `source`.
+    pub fn find_in(
+        &self,
+        source: &[T],
+        committed: &[T],
+        tail: &[T],
+        minimum: usize,
+        accept_source: impl Fn(usize) -> bool,
+        require_resume: bool,
+    ) -> Match {
+        self.search(source, committed, tail, minimum, accept_source, require_resume, None)
     }
 
     /// [`Self::find_accepted`] that also reports how many tokens of the best
@@ -366,13 +383,22 @@ impl<T: LookupToken> PromptLookup<T> {
         require_resume: bool,
     ) -> (Match, Option<usize>) {
         let mut agreed = None;
-        let found =
-            self.search(committed, tail, minimum, accept_source, require_resume, Some(&mut agreed));
+        let found = self.search(
+            committed,
+            committed,
+            tail,
+            minimum,
+            accept_source,
+            require_resume,
+            Some(&mut agreed),
+        );
         (found, agreed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search(
         &self,
+        source: &[T],
         committed: &[T],
         tail: &[T],
         minimum: usize,
@@ -407,12 +433,12 @@ impl<T: LookupToken> PromptLookup<T> {
                 break;
             }
             let end_at = end as usize;
-            // An occurrence ending at `end` proposes committed[end..]. The
-            // key matched; extend backwards against the context.
+            // An occurrence ending at `end` proposes source[end..]. The key
+            // matched; extend backwards against the context.
             let mut length = KEY_TOKENS;
             while length < max_match
                 && end_at > length
-                && committed[end_at - length - 1] == at(context - length - 1)
+                && source[end_at - length - 1] == at(context - length - 1)
             {
                 length += 1;
             }
@@ -444,7 +470,7 @@ impl<T: LookupToken> PromptLookup<T> {
                 let mut k = 0;
                 while k < same
                     && other.start + k < self.prev.len()
-                    && committed[other.start + k] == committed[best.start + k]
+                    && source[other.start + k] == source[best.start + k]
                 {
                     k += 1;
                 }
@@ -887,6 +913,33 @@ mod tests {
         assert!(
             !lookup.splice(&committed, line0, 16, is_break, is_blank, &mut out),
             "a line longer than SPLICE_MAX_FIELD before the run was spliced"
+        );
+    }
+
+    /// `find_in` matches the context against another source (a view of
+    /// it): the context's own history is not searched, and the proposal
+    /// indexes the view (upstream `CheckFindInView`).
+    #[test]
+    fn finds_in_a_view_of_the_context() {
+        let view = range(1000, 40);
+        // A prompt that does not hold the view.
+        let mut committed = range(5000, 30);
+        committed.extend(&view[5..15]);
+        let mut lookup = PromptLookup::default();
+        lookup.extend(&view, false);
+        let tail = [1015, 1016];
+        let found = lookup.find_in(&view, &committed, &tail, MIN_MATCH, |_| true, false);
+        assert_eq!(
+            (found.length, found.start),
+            (12, 17),
+            "the view match does not continue the view"
+        );
+        let mut own = PromptLookup::default();
+        own.extend(&committed, false);
+        assert_eq!(
+            own.find(&committed, &tail, MIN_MATCH, false).length,
+            0,
+            "the context's own history matched the view's passage"
         );
     }
 }

@@ -186,7 +186,7 @@ impl Executor {
             pos + n,
             pos,
             blocks,
-            if pos + n > c.indexer_top_k { (pos + n) / c.compress_ratio } else { blocks },
+            (pos + n) / c.compress_ratio,
             blocks,
         )?;
         session.mutation_epoch += 1;
@@ -195,7 +195,9 @@ impl Executor {
         }
         let sparse = pos + n > c.indexer_top_k;
         let complete = (pos + n) / c.compress_ratio;
-        let pool = if sparse { complete.saturating_sub(blocks) } else { 0 };
+        // The draft block pools the blocks it completes on every pass, as
+        // the trunk does (Gufo #2151).
+        let pool = complete.saturating_sub(blocks);
         let graph_pool = n / c.compress_ratio + 1;
         let graph = source == HiddenSource::Kept && n <= VEC_BATCH && pool <= graph_pool;
         // Captured graphs bake in the head: key on the one this draft reads
@@ -238,9 +240,7 @@ impl Executor {
         let mtp = session.mtp.as_mut().ok_or("no MTP block loaded")?;
         mtp.position = pos + n;
         mtp.residual_valid = !kv_only;
-        if sparse {
-            mtp.blocks = complete;
-        }
+        mtp.blocks = complete;
         Ok(())
     }
 
@@ -883,32 +883,30 @@ impl Core {
                     max_context,
                 )
                 .map_err(launch_error("indexer key store"))?;
-                if b.pos + n > c.indexer_top_k {
-                    k::pool_indexer_blocks(
-                        stream,
-                        mtp.attention.index_k.as_slice(),
-                        a.indexer_k_norm.view(),
-                        mtp.attention.block_k.as_mut_slice(),
-                        control.mtp_blocks().view(),
-                        position.view(),
-                        n,
-                        b.pool_grid,
-                        c.compress_ratio,
-                        c.indexer_head_dim,
-                        c.rotary_dim,
-                        c.rope_theta,
-                        eps,
-                        index_capacity,
-                        vision.rope(),
-                        pass.ctx.yarn.enabled,
-                        pass.ctx.yarn.low,
-                        pass.ctx.yarn.high,
-                        pass.ctx.yarn.inv_factor,
-                        pass.ctx.yarn.mscale,
-                        max_context,
-                    )
-                    .map_err(launch_error("indexer pooling"))?;
-                }
+                k::pool_indexer_blocks(
+                    stream,
+                    mtp.attention.index_k.as_slice(),
+                    a.indexer_k_norm.view(),
+                    mtp.attention.block_k.as_mut_slice(),
+                    control.mtp_blocks().view(),
+                    position.view(),
+                    n,
+                    b.pool_grid,
+                    c.compress_ratio,
+                    c.indexer_head_dim,
+                    c.rotary_dim,
+                    c.rope_theta,
+                    eps,
+                    index_capacity,
+                    vision.rope(),
+                    pass.ctx.yarn.enabled,
+                    pass.ctx.yarn.low,
+                    pass.ctx.yarn.high,
+                    pass.ctx.yarn.inv_factor,
+                    pass.ctx.yarn.mscale,
+                    max_context,
+                )
+                .map_err(launch_error("indexer pooling"))?;
                 return Ok(());
             }
             match &a.qkv {

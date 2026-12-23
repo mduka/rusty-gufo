@@ -91,8 +91,8 @@ pub struct ContinuationTags {
     pub chat_template_reference_sha256: &'static str,
 }
 
-/// The trunk projections request adapters may target, in every trunk
-/// layer (`LoraSites`, Gufo #1538, #1681, #2039, #2040).
+/// The projections request adapters may target (`LoraSites`, Gufo #1538,
+/// #1681, #2039, #2040, #2213).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoraSites {
     /// Attention Q/K/V or the Gated DeltaNet QKV and gate.
@@ -105,6 +105,8 @@ pub struct LoraSites {
     pub shared_down: bool,
     /// `ffn_down_exps.weight`, every routed expert.
     pub routed_down: bool,
+    /// A separate `output.weight`, once per model.
+    pub output: bool,
 }
 
 impl LoraSites {
@@ -114,6 +116,7 @@ impl LoraSites {
             || self.shared_gate_up
             || self.shared_down
             || self.routed_down
+            || self.output
     }
 }
 

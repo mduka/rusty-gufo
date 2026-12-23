@@ -8,6 +8,7 @@
 use gufo_formats::GgmlType;
 use gufo_hip::blas::{AlgoPolicy, BlasLt, Heuristic, Layout, MatmulShape, Op};
 use gufo_hip::{Bf16, DeviceSlice, DeviceSliceMut, F16, IndexSlice, Launch, LaunchError, Stream};
+use gufo_lora::device::LowRankRegime;
 use gufo_qwen4exp_kernels as k;
 
 use crate::config::Config;
@@ -480,6 +481,32 @@ impl Ctx<'_> {
             r0 += count;
         }
         Ok(())
+    }
+
+    /// The target's output head (`TargetHead`, Gufo #2213): `rows` rows of
+    /// the head mixer's output `x` projected into `logits` (a packed batch's
+    /// through [`Ctx::dense_batch`]), then the pass's adapter update at the
+    /// output head added to those FP32 logits with one decode row's
+    /// arithmetic (`SmallRows`) at any width, so wide verification computes
+    /// what decode does. The draft heads project through [`Ctx::dense`]
+    /// directly and keep the stock head.
+    pub fn target_head(
+        &mut self,
+        x: DeviceSlice<'_, f32>,
+        mut logits: DeviceSliceMut<'_, f32>,
+        rows: u32,
+        packed: bool,
+    ) -> Result<()> {
+        let model = self.model;
+        if packed {
+            self.dense_batch(&model.output, x, logits.reborrow(), rows)?;
+        } else {
+            self.dense(&model.output, x, logits.reborrow(), rows)?;
+        }
+        let site = crate::lora::output_site(self.config().num_layers);
+        self.lora
+            .add(self.stream, site, x, logits, rows, LowRankRegime::SmallRows, None)
+            .map_err(launch_error("output head adapter"))
     }
 
     /// `out[t] = w . x[t]` for `n` rows (`Dense(w, x, out, n)`).

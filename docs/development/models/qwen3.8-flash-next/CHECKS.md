@@ -105,7 +105,8 @@ cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu,models \
 
 Text adapters (`text_lora.rs`, the essentials of Gufo's
 `tests/families/qwen/qwen4exp/text_lora_test.cpp`, Gufo #1538, #1978,
-#2039, #2040): two generated adapters over every declared site change the
+#2039, #2040, #2213, #2229): two generated adapters over every declared site, the
+separate output head included, change the
 prefill and decode logits repeatably, and a changed selection invalidates
 the populated session while an equivalent one keeps its plan; batched
 evaluation gives each lane's own bits, and adapted MTP and DFlash2 lanes
@@ -119,8 +120,14 @@ vector's fused combines give the same logits alone (captured decode steps)
 and beside those updates (`CheckSteeredInputs`, Gufo #2070), and that route
 and the eager one of two terms at the MoE writes each give the C++
 engine's logits of the same route; every dense site's pairs meet the FP64
-oracle in both regimes and input types (`CheckSiteOracle`); stock is stock
-again after them; and the host's runner resets a populated slot whose
+oracle in both regimes and input types (`CheckSiteOracle`); a head-only
+adapter at multiplier zero leaves the prompt and decode logits as stock's,
+its decode update meets the FP64 oracle over the head's actual input row,
+and its snapshot restores only under the same selection and scale
+(`CheckHead`); stock is stock again after them; two identical greedy
+DFlash2 requests in one batch, one on a slot whose calibration learned from
+earlier traffic, emit the same tokens and draft and accept as many in every
+call (Gufo #2229); and the host's runner resets a populated slot whose
 selection changes (`check_text_lora`):
 
 ```sh
@@ -177,7 +184,10 @@ unsteered combine, the deferring combine's stored-back row included
 (`steered_combine.rs`, Gufo #2070; its ignored `fused_and_eager_layer_routes`
 runs one layer on each steering route's kernels, asserts the FFN norm and
 the residual after the MoE combine agree and reports the next mixer's norm,
-where Gufo's routes differ), and the DFlash2 drafters' kernels
+where Gufo's routes differ), deep prompt selection with the rows it hands
+back finished on the ordinary path, against the ordinary mask bit for bit
+from just below its depth to a 1M-token context (`select_deep.rs`,
+`CheckDeep`, Gufo #2250), and the DFlash2 drafters' kernels
 at both drafters' widths: context GEMV rows against their pass split
 (passes of up to eight rows, and row-invariant ones up to 64), top-k
 against a host sort and the target features, stream mean and mixed read

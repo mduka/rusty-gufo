@@ -1,5 +1,6 @@
-//! Text adapters on Qwen4-35B-A3B (Gufo #1681, #1964, #1978, #2039, #2040;
-//! the essentials of `tests/families/qwen/qwen4exp/text_lora_test.cpp`):
+//! Text adapters on Qwen4-35B-A3B (Gufo #1681, #1964, #1978, #2039, #2040,
+//! #2213, #2229; the essentials of
+//! `tests/families/qwen/qwen4exp/text_lora_test.cpp`):
 //! cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test text_lora
 //!
 //! Needs the trunk (`GUFO_QWEN4_MODEL`), the MTP sidecar
@@ -8,8 +9,8 @@
 //! `tests/reference/cpp_steering_dump.cpp`), and fails without them.
 //! Two generated adapters cover every declared site: the dense ones at ranks
 //! around the four-wide chunk, each routed expert stack at rank 5 in the
-//! first layer and 1 or 2 after it. The draft heads keep their weights: the
-//! adapted target verifies their proposals.
+//! first layer and 1 or 2 after it, the output head included. The draft
+//! heads keep their weights: the adapted target verifies their proposals.
 
 #![cfg(feature = "gpu")]
 #![allow(clippy::unwrap_used)]
@@ -29,7 +30,7 @@ use gufo_core::text::lora::{
     TextAdapterKind, TextLoraRegistration, TextLoraSelection, TextLoraTerm, text_lora_multiplier,
 };
 use gufo_engine_runner::testing::check_text_lora;
-use gufo_lora::device::{DeviceLoraAdapter, DeviceLoraPlan, LORA_SCRATCH_FLOATS};
+use gufo_lora::device::{DeviceLoraAdapter, DeviceLoraPlan, LORA_SCRATCH_FLOATS, LowRankRegime};
 use gufo_lora::fixture::{
     ControlDirection, FactorFixture, TemporaryDirectory, text_lora_metadata, write_control_vector,
     write_text_lora,
@@ -392,46 +393,8 @@ fn check_site_oracle(model: &mut Model, adapters: &[(&Path, TextLoraTerm)]) {
         .collect();
     let files: Vec<Vec<u8>> =
         adapters.iter().map(|(path, _)| std::fs::read(path).unwrap()).collect();
-    let pairs: Vec<Vec<oracle::OraclePair>> = sites
-        .iter()
-        .map(|site| {
-            adapters
-                .iter()
-                .zip(&files)
-                .map(|((_, term), bytes)| {
-                    let gguf = Gguf::parse(bytes).unwrap();
-                    let factor = |suffix: &str| {
-                        let tensor = gguf.tensor(&format!("{}.{suffix}", site.name)).unwrap();
-                        assert_eq!(tensor.bytes as u64, 4 * tensor.elements(), "F32 factor");
-                        let raw: Vec<f32> = bytes[tensor.offset..tensor.offset + tensor.bytes]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|word| f32::from_le_bytes(*word))
-                            .collect();
-                        (tensor.dims.clone(), oracle::original_f32(&raw))
-                    };
-                    let ((dims, a), (_, b)) = (factor("lora_a"), factor("lora_b"));
-                    let adapter = term.handle.as_any().downcast_ref::<DeviceLoraAdapter>().unwrap();
-                    let index = adapter
-                        .pairs()
-                        .iter()
-                        .position(|pair| pair.site as usize == site.id)
-                        .expect("registered pair");
-                    let pair = &adapter.pairs()[index];
-                    oracle::OraclePair {
-                        a,
-                        b,
-                        rank: dims[1] as usize,
-                        multiplier: f64::from(term.multipliers[index]),
-                        half_factors: pair.a.is_half() && pair.b.is_half(),
-                        round_a: pair.a.is_half(),
-                        round_b: pair.b.is_half(),
-                    }
-                })
-                .collect()
-        })
-        .collect();
+    let pairs: Vec<Vec<oracle::OraclePair>> =
+        sites.iter().map(|site| oracle_pairs(site, adapters, &files)).collect();
     let selection = Arc::new(adapters.iter().map(|(_, term)| term.clone()).collect::<Vec<_>>());
     let mut plan = None;
     let count = site_count(model.config());
@@ -439,6 +402,51 @@ fn check_site_oracle(model: &mut Model, adapters: &[(&Path, TextLoraTerm)]) {
     let stream = model.executor().stream();
     let mut scratch = stream.alloc::<f32>(LORA_SCRATCH_FLOATS).unwrap();
     oracle::check_sites(stream, plan.as_ref().unwrap(), &sites, &pairs, scratch.as_mut_slice());
+}
+
+/// The pairs of `adapters` (their files, read as `files`, and terms) at
+/// `site` as the oracle reads them: the factors from the files by name, only
+/// their storage types from the device.
+fn oracle_pairs(
+    site: &oracle::Site,
+    adapters: &[(&Path, TextLoraTerm)],
+    files: &[Vec<u8>],
+) -> Vec<oracle::OraclePair> {
+    adapters
+        .iter()
+        .zip(files)
+        .map(|((_, term), bytes)| {
+            let gguf = Gguf::parse(bytes).unwrap();
+            let factor = |suffix: &str| {
+                let tensor = gguf.tensor(&format!("{}.{suffix}", site.name)).unwrap();
+                assert_eq!(tensor.bytes as u64, 4 * tensor.elements(), "F32 factor");
+                let raw: Vec<f32> = bytes[tensor.offset..tensor.offset + tensor.bytes]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|word| f32::from_le_bytes(*word))
+                    .collect();
+                (tensor.dims.clone(), oracle::original_f32(&raw))
+            };
+            let ((dims, a), (_, b)) = (factor("lora_a"), factor("lora_b"));
+            let adapter = term.handle.as_any().downcast_ref::<DeviceLoraAdapter>().unwrap();
+            let index = adapter
+                .pairs()
+                .iter()
+                .position(|pair| pair.site as usize == site.id)
+                .expect("registered pair");
+            let pair = &adapter.pairs()[index];
+            oracle::OraclePair {
+                a,
+                b,
+                rank: dims[1] as usize,
+                multiplier: f64::from(term.multipliers[index]),
+                half_factors: pair.a.is_half() && pair.b.is_half(),
+                round_a: pair.a.is_half(),
+                round_b: pair.b.is_half(),
+            }
+        })
+        .collect()
 }
 
 /// The logits after the first `n` tokens of a fixed prompt and after one
@@ -485,6 +493,81 @@ fn check_zero_b(model: &mut Model, directory: &TemporaryDirectory) -> Arc<TextLo
         assert!(prompt_logits(model, Some(&zero), n) == stock, "zero B changed {n}-row logits");
     }
     zero
+}
+
+/// The output head alone (`CheckHead`, Gufo #2213): a head pair installed
+/// at multiplier zero leaves the prompt and decode logits as stock's, bit
+/// for bit (serving drops zero-scale terms); at scale 0.75 the decode row's
+/// update holds to the FP64 oracle of the file's factors over the head's
+/// actual input row; and the adapted snapshot restores only under the same
+/// selection and scale.
+fn check_head(model: &mut Model, directory: &TemporaryDirectory) {
+    let head = model.lora_sites().last().unwrap().clone();
+    assert_eq!(head.name, "output.weight", "the output head is not the last site");
+    let site = oracle::Site {
+        name: head.name.clone(),
+        layer: head.id / SLOTS,
+        inputs: head.inputs as u32,
+        outputs: head.outputs as u32,
+        recurrent: false,
+        down: false,
+        id: head.id as usize,
+    };
+    let path = directory.path().join("fixture-head.gguf");
+    oracle::write_dense_fixture("qwen4exp", std::slice::from_ref(&site), &path, 4103, 37);
+    let registration = model.register_lora(path.to_str().unwrap()).unwrap();
+    let selection = Arc::new(vec![term(&registration, 0.75)]);
+    let prompt = model.tokenize("Name three rivers that cross a border.");
+    let mut stock = model.create_session(SessionMode::Autoregressive, CONTEXT).unwrap();
+    let mut adapted = model.create_session(SessionMode::Autoregressive, CONTEXT).unwrap();
+    let mut zero = term(&registration, 0.75);
+    zero.scale = 0.0;
+    zero.multipliers[0] = 0.0;
+    model.install_lora(&mut adapted, Some(Arc::new(vec![zero]))).unwrap();
+    model.sync(&mut stock, &prompt).unwrap();
+    model.sync(&mut adapted, &prompt).unwrap();
+    assert!(
+        bits(stock.logits()) == bits(adapted.logits()),
+        "zero-scale output.weight changed prefill logits"
+    );
+    model.evaluate(&mut stock, 42).unwrap();
+    model.evaluate(&mut adapted, 42).unwrap();
+    assert!(
+        bits(stock.logits()) == bits(adapted.logits()),
+        "zero-scale output.weight changed decode logits"
+    );
+    model.install_lora(&mut adapted, Some(Arc::clone(&selection))).unwrap();
+    model.sync(&mut adapted, &prompt).unwrap();
+    model.evaluate(&mut adapted, 42).unwrap();
+    let x = model.executor().head_input().unwrap();
+    let files = [std::fs::read(&path).unwrap()];
+    let pairs = oracle_pairs(&site, &[(&path, selection[0].clone())], &files);
+    let ratio = oracle::error_ratio(
+        &site,
+        &pairs,
+        &x,
+        stock.logits(),
+        adapted.logits(),
+        LowRankRegime::SmallRows,
+        false,
+    );
+    assert!(ratio <= 1.0, "output.weight decode delta differs from FP64 (worst {ratio})");
+    let payload = model.save_snapshot(&mut adapted).unwrap();
+    assert!(
+        model.restore_snapshot(&mut stock, &payload).is_err(),
+        "stock restored head-adapted logits"
+    );
+    model.install_lora(&mut stock, Some(Arc::new(vec![term(&registration, 1.5)]))).unwrap();
+    assert!(
+        model.restore_snapshot(&mut stock, &payload).is_err(),
+        "restored head-adapted logits at another scale"
+    );
+    model.install_lora(&mut stock, Some(Arc::clone(&selection))).unwrap();
+    model.restore_snapshot(&mut stock, &payload).unwrap();
+    assert!(bits(stock.logits()) == bits(adapted.logits()), "restored head-adapted logits differ");
+    eprintln!(
+        "output.weight decode FP64 worst={ratio} limit=1; snapshot isolated by selection and scale"
+    );
 }
 
 /// Steering folded into the combines (Gufo #2070): an ablation vector alone
@@ -602,11 +685,11 @@ fn adapters_on_qwen4_with_mtp() {
     assert!(model.supports_text_lora());
     // Attention Q, K, V and output or GDN QKV-and-gate (one fused GGUF
     // tensor) and output, shared-expert gate, up and down, and the routed
-    // down stack, in every trunk layer.
+    // down stack, in every trunk layer, then the separate output head.
     let c = model.config().clone();
     let declared: usize =
         (0..c.num_layers).map(|il| if c.is_linear_layer(il) { 6 } else { 8 }).sum();
-    assert_eq!(model.lora_sites().len(), declared, "declared sites");
+    assert_eq!(model.lora_sites().len(), declared + 1, "declared sites");
     let directory = TemporaryDirectory::new("gufo-qwen4-text-lora");
     let [first, second] = register(&mut model, &directory);
 
@@ -645,6 +728,7 @@ fn adapters_on_qwen4_with_mtp() {
         &mut model,
         &[(&files[0], term(&first, 1.0)), (&files[1], term(&second, -0.5))],
     );
+    check_head(&mut model, &directory);
 
     let lane = &mut lanes[0];
     model.install_lora(&mut lane.session, None).unwrap();
@@ -673,6 +757,60 @@ fn adapters_on_qwen4_with_mtp() {
     check_text_lora(&runner, b"text-lora", Arc::new(vec![term(&registered, 1.0)]), 40);
 }
 
+/// Identical greedy requests decoding in one batch keep one width, whatever
+/// their slots learned before (Gufo #2229): one slot's DFlash2 calibration
+/// first learns from 64 tokens of its own (a reset keeps it), the other's
+/// stays fresh, and each batched call drafts and accepts as many tokens on
+/// both.
+fn check_identical_batch(model: &mut Model) {
+    let prefix = model.tokenize("The city inside the hollow tree was famous for");
+    let mut fresh = model.create_session(SessionMode::Speculative, CONTEXT).unwrap();
+    let mut used = model.create_session(SessionMode::Speculative, CONTEXT).unwrap();
+    model.sync(&mut used, &prefix).unwrap();
+    let mut sampler = greedy();
+    let mut done = 0;
+    while done < 64 {
+        let step = model.decode_step(&mut used, 8, &mut sampler, false, 1).unwrap();
+        assert!(!step.tokens.is_empty(), "a decode step emitted nothing");
+        done += step.tokens.len();
+    }
+    assert!(used.statistics().drafted > 0, "the trained slot never drafted");
+    model.reset(&mut used);
+    model.sync(&mut used, &prefix).unwrap();
+    model.sync(&mut fresh, &prefix).unwrap();
+    let (mut sa, mut sb) = (greedy(), greedy());
+    let mut done = 0;
+    while done < 32 {
+        let (before_a, before_b) = (fresh.statistics(), used.statistics());
+        let mut requests = [
+            DecodeRequest {
+                session: &mut fresh,
+                max_tokens: 32 - done,
+                sampler: &mut sa,
+                stop_at_eos: false,
+            },
+            DecodeRequest {
+                session: &mut used,
+                max_tokens: 32 - done,
+                sampler: &mut sb,
+                stop_at_eos: false,
+            },
+        ];
+        let mut results = model.decode_batch(&mut requests).into_iter();
+        let (ra, rb) = (results.next().unwrap().unwrap(), results.next().unwrap().unwrap());
+        let (after_a, after_b) = (fresh.statistics(), used.statistics());
+        assert!(!ra.tokens.is_empty(), "a batched decode emitted nothing");
+        assert_eq!(ra.tokens, rb.tokens, "identical batched DFlash2 requests diverged");
+        assert_eq!(
+            (after_a.drafted - before_a.drafted, after_a.accepted - before_a.accepted),
+            (after_b.drafted - before_b.drafted, after_b.accepted - before_b.accepted),
+            "identical batched DFlash2 requests took different widths"
+        );
+        done += ra.tokens.len();
+    }
+    assert!(fresh.statistics().drafted > 0, "identical batched DFlash2 requests never drafted");
+}
+
 #[test]
 fn adapters_on_qwen4_with_dflash2() {
     let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -697,4 +835,5 @@ fn adapters_on_qwen4_with_dflash2() {
     check_speculative(&mut model, &selection);
     let steering = register_ablation(&mut model, &directory);
     check_speculative(&mut model, &Arc::new(vec![term(&steering, 2.0)]));
+    check_identical_batch(&mut model);
 }

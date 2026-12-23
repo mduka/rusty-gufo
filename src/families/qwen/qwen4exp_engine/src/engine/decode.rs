@@ -208,16 +208,19 @@ impl Model {
         // scheduling a peer must not change a sampled request's proposals or
         // RNG sequence. A request's first speculative step copies nothing.
         pending.lookup_cap = if s.lookup.step(base as usize) { cap } else { 0 };
+        // The numbered prompt lines' lookup bounds its matches by the same
+        // request start.
+        let _ = s.line_view.lookup.step(base as usize);
         if pending.lookup_cap != 0 {
+            let request_start = s.lookup.save().request_start;
+            let request_start =
+                (request_start != lookup::NO_STATE).then_some(request_start as usize);
             if sampled {
                 // Sampled requests index their starting prompt. Once the
                 // request closed its reasoning, that span is immutable as
                 // well and often holds code, JSON or text the answer repeats:
                 // it is indexed up to its `</think>`, the live answer still
                 // left out (Gufo #1814).
-                let request_start = s.lookup.save().request_start;
-                let request_start =
-                    (request_start != lookup::NO_STATE).then_some(request_start as usize);
                 let end = s.think_close.source_end(&s.tokens, request_start, self.think_end);
                 if request_start.is_some_and(|start| end > start) {
                     s.lookup.extend(&s.tokens[..end], false);
@@ -226,6 +229,14 @@ impl Model {
                 }
             } else {
                 s.lookup.extend(&s.tokens, false);
+                // Answers are copied from the prompt: its numbered lines
+                // join the view.
+                s.line_view.extend(
+                    &s.tokens,
+                    request_start,
+                    |range| self.tokenizer.decode(range),
+                    |text| self.tokenizer.encode_text_bytes(text),
+                );
             }
         }
         // Copies can supply the whole chain without the neural head. A
@@ -375,6 +386,25 @@ impl Model {
             lookup::MIN_MATCH
         };
         let found = s.lookup.find(&s.tokens, &pending.chain, min_match, require_resume);
+        // A greedy copy of numbered prompt lines finds them without their
+        // numbers; the longer match wins (Gufo #2140).
+        if !pending.sampled {
+            let viewed = s.line_view.find(&s.tokens, &pending.chain, min_match, require_resume);
+            if viewed.length > found.length {
+                let room = cap - pending.chain.len();
+                let stop = |t| stop_at_eos && self.is_stop_token(t);
+                let Some(count) =
+                    s.line_view.copy(viewed.start, room, minimum, stop, &mut pending.chain)
+                else {
+                    return false;
+                };
+                pending.lookup = count as u32;
+                pending.lookup_start = viewed.start;
+                pending.lookup_view = true;
+                pending.width = pending.chain.len();
+                return true;
+            }
+        }
         if found.length == 0 {
             return false;
         }
@@ -442,6 +472,7 @@ impl Model {
         }
         pending.lookup = count as u32;
         pending.lookup_start = found.start;
+        pending.lookup_view = false;
         pending.width = pending.chain.len();
         count != 0
     }
@@ -797,7 +828,8 @@ impl Model {
             s.stats.lookup_accepted += u64::from(keep - 1 - mtp_accepted);
         }
         if pending.lookup != 0 {
-            s.lookup.observe(
+            let lookup = if pending.lookup_view { &mut s.line_view.lookup } else { &mut s.lookup };
+            lookup.observe(
                 pending.lookup_start,
                 pending.lookup as usize,
                 (keep - 1 - mtp_accepted) as usize,
