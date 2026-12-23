@@ -8,8 +8,9 @@ sampling, prefill, snapshot and serving checks live in
 (`quality.rs`, `serving.rs`, `snapshot.rs`; `GUFO_FLASH_NEXT_QUALITY=batch`,
 `prefill`, `cache` or `replay` selects a part of `quality.rs`), the engine's
 unit checks (metadata at both geometries, n-gram hashing, reads and each
-sequence's row counts, the MTP policy and proposal sampling, the routed
-batch's report of non-finite router logits) next to its code. On the device,
+sequence's row counts, the MTP policy and proposal sampling, greedy
+copies from the prompt's numbered lines (Gufo #2140), the routed batch's
+report of non-finite router logits) next to its code. On the device,
 the executor's `invalid_routing`
 check (Gufo #1596's `--invalid-router-only`, on the artifact) refuses a
 prefill whose first router holds a NaN before the expert GEMMs, returns from
@@ -62,9 +63,10 @@ The host's runner serves the engine of the extension API's LLM contract
 keeps C++'s component layout, metadata and compatibility identity (the
 engine's `src/continuation.rs`; its unit checks, a unit
 check of the inventory against the layout, and `continuation_identity.rs`
-against C++'s goldens): pooled indexer rows count blocks and the draft
-block's rows lag the trunk, the raw indexer rings and the draft residual are
-assembled from pieces. On the artifact, `component_adapter.rs` ports
+against C++'s goldens of v0.44.0): pooled indexer rows count the blocks
+every pass completes, the raw indexer rows at most one incomplete block
+(Gufo #2151), and the draft block's rows lag the trunk, the raw indexer
+rings and the draft residual are assembled from pieces. On the artifact, `component_adapter.rs` ports
 `continuation_adapter_test.cpp` through the host's runner and inventory
 adapter:
 - checkpoints captured byte for byte restore into another slot with the same
@@ -77,7 +79,10 @@ adapter:
 - a reassigned slot continues as a fresh one;
 - in-pass checkpoints equal the native in-pass restore and split passes;
 - keys keep the native rotation under dynamic YaRN, also in a capture of a
-  session past the native context;
+  session past the native context (ignored since Gufo #2151: the restored
+  session then measures a mean logit distance of 0.71665 against the
+  check's bound of 0.5, as Gufo v0.44.0's `continuation_adapter_test
+  --yarn-only` does);
 - under dynamic YaRN a drafterless session's grammar-forced spans stop at
   the level boundary and give the tokens and log probabilities of one-token
   steps (`CheckDynamicYarnForcedSpan`, Gufo #1855);

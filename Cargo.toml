@@ -106,7 +106,7 @@ publish = false
 # 0.43.0's `src/runtime/cache` without TP=2's parts: lineage, retention, disk
 # tier.
 gufo-cache = { path = "src/runtime/cache" }
-# Gufo 0.43.0's command lines of every gufo command, parsed with clap,
+# Gufo 0.44.0's command lines of every gufo command, parsed with clap,
 # without its C ABI: the binary implements the host.
 gufo-cli = { path = "src/cli/dispatch" }
 gufo-cli-kernels = { path = "src/cli/kernels" }
@@ -190,7 +190,7 @@ gufo-http-client = { path = "src/protocol/http_client" }
 # Gufo 0.42.0's HTTP server transport without its C ABI: `gufo serve` over
 # hyper and tokio.
 gufo-http-server = { path = "src/protocol/http_server" }
-# Gufo 0.43.0's generated-text parser, verbatim: reasoning, content and tool
+# Gufo 0.44.0's generated-text parser, verbatim: reasoning, content and tool
 # calls of every text endpoint.
 gufo-generation-parse = { path = "src/serving/text/generation_parse" }
 # Gufo 0.39.0's Prometheus registry, verbatim: `/metrics` of every server.
@@ -231,7 +231,7 @@ gufo-extension-manager = { path = "src/ext/extension_manager" }
 gufo-model = { path = "src/cli/model" }
 gufo-qwen35moe-kernels = { path = "src/models/qwen35moe/kernels" }
 gufo-serve = { path = "src/serving" }
-# The command lines Gufo 0.43.0 parses with clap, pinned and with the
+# The command lines Gufo 0.44.0 parses with clap, pinned and with the
 # features as upstream sets them.
 clap = { version = "=4.5.61", default-features = false, features = ["std", "error-context", "help", "usage", "string"] }
 # WebP decoding of chat images (libwebp in C++), pure Rust.

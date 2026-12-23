@@ -4,8 +4,8 @@
 mod component_fixture;
 mod fake_cache;
 
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Once};
 
 use gufo_cache::ResourceCategory;
 use gufo_cache::testing::{DRAFT, TARGET};
@@ -969,11 +969,26 @@ fn backing_preparation_follows_captures() {
 
 use gufo_serve::pool::TextRunnerDiskCacheOptions;
 
+/// Raises this process's soft limit of open files to its hard limit. The
+/// disk tests run in parallel, each with a store of its own, and together
+/// reach the usual soft limit of 1024; a disk write that cannot open a file
+/// then drops its checkpoint, as a failed optional write does.
+fn allow_many_open_files() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    static RAISED: Once = Once::new();
+    RAISED.call_once(|| {
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = limit.maximum;
+        setrlimit(Resource::Nofile, limit).expect("open file limit");
+    });
+}
+
 fn disk_options(
     directory: &std::path::Path,
     staging: usize,
     step: usize,
 ) -> TextRunnerDiskCacheOptions {
+    allow_many_open_files();
     TextRunnerDiskCacheOptions {
         directory: directory.to_path_buf(),
         capacity_bytes: 1 << 20,

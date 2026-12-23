@@ -7,8 +7,10 @@ page, its speed against Gufo's C++ engine in
 engine, with their settings and qualification gaps, are Gufo's records:
 
 - [DeepSeek V4 Flash](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/deepseek-v4-flash/BENCHMARKS.md)
-- [Qwen3.8 27B](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-27b/BENCHMARKS.md)
-- [Qwen3.8 Flash-Next](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3.8-flash-next/BENCHMARKS.md)
+- [Qwen3.8 27B](https://github.com/gufo-org/gufo/blob/v0.44.0/docs/internal/models/qwen3.8-27b/BENCHMARKS.md)
+- [Qwen3.8 Flash-Next](https://github.com/gufo-org/gufo/blob/v0.44.0/docs/internal/models/qwen3.8-flash-next/BENCHMARKS.md)
+- [Qwen4 35B-A3B](https://github.com/gufo-org/gufo/blob/v0.44.0/docs/internal/models/qwen4-35b-a3b/BENCHMARKS.md)
+- [Inkling 2 Mini](https://github.com/gufo-org/gufo/blob/v0.44.0/docs/internal/models/inkling-2-mini/BENCHMARKS.md)
 - [Qwen3-TTS](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3-tts/BENCHMARKS.md)
 - [Qwen3-ASR](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/qwen3-asr/BENCHMARKS.md)
 - [EmbeddingGemma 2](https://github.com/gufo-org/gufo/blob/v0.34.0/docs/internal/models/embeddinggemma-2/BENCHMARKS.md)

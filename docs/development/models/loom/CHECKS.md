@@ -92,6 +92,25 @@ cargo test --profile gpu-test -p gufo-loom         # no GPU, no Loom runtime
   Gufo's), linked directories, SDK series, unsafe card paths, probing, and
   loom-fun repositories resolved to models against a fake Hub.
 
+## Against Gufo v0.44.0
+
+The C++ build of v0.44.0 and rusty-gufo, both on a runtime built from
+v0.44.0's embed sources (hrx-system v0.3.0), served
+`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705` (Gufo's functional pin, SDK
+0.3) one after the other on gfx1151, 2026-12-22:
+
+- Gufo's conformance suite (`src/models/loom/tools/validation/conformance.py`
+  of v0.44.0): 28 of its 29 checks pass on both sides, and the reasoning
+  effort check fails on both.
+- The same greedy requests (plain chat, thinking, automatic, required and
+  no tool calls, a streamed call, `/apply-template`, two turns, two
+  conversations sharing a prefix and two long prompts of about 18,000
+  tokens), and four concurrent requests with `--sessions 4`, give the same
+  outputs.
+- Withheld tool syntax (#2208), a call marker in prose and a malformed
+  call in requests without tools: the same content and warnings, four on
+  each side.
+
 ## Against Gufo v0.36.0
 
 `cpp/gufo-cpp-v0.36.0-loom` (Gufo v0.36.0 with Loom, runtime from
@@ -132,15 +151,15 @@ image and the cache reuse.
   `loom_text_embed_verify_batch_drafts` (#2079) and
   `loom_text_embed_output_withheld` (#2208), which the runtime must export,
   and `options_ex.span_capacity` (#2086), all asserted by `layout.c`. The
-  comparison above ran on SDK 0.2.0; a run with a 0.3 package
-  (`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705`, Gufo's functional pin)
-  and a runtime built from Gufo v0.44.0's embed sources is still to do. Since v0.42.0 those sources keep the whole sampling record
-  when a request needs logits (#1606): a runtime built from earlier ones
-  keeps 16 bytes of it, so a 32-byte record's penalties and min-p are
-  lost.
+  comparison against v0.36.0 ran on SDK 0.2.0, the one
+  [against v0.44.0](#against-gufo-v0440) on a 0.3 package. Since v0.42.0
+  those sources keep the whole sampling record when a request needs logits
+  (#1606): a runtime built from earlier ones keeps 16 bytes of it, so a
+  32-byte record's penalties and min-p are lost.
 - Gufo v0.43.0's copy drafts and their gate (#2079, #2087), extra stops
   (#2106), the mixed host and device epoch (#2084), the shared prefix
   (#2080), grid captures on pass ends (#2089, `gufo-cache`'s planning
   tests) and the raw streaming of Gemma 4 and Inkling 2 calls (#2107,
-  #2112), and Gufo v0.44.0's withheld text and calls of any size (#2208),
-  are checked against fakes only.
+  #2112), and Gufo v0.44.0's calls of any size (#2208), are checked
+  against fakes only; its withheld text (#2208) also on the device, with a
+  call marker in prose and a malformed call.

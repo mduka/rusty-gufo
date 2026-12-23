@@ -59,7 +59,7 @@ cargo test --profile gpu-test -p gufo-qwen4-35b-a3b-kernels --features gpu
 On the artifact: the upload (`upload.rs`: weights kept as stored byte for
 byte, the re-encoded ones at their Q8_0 size, the Q6_K head, the F16
 stacks, the split MTP projection, and the Q8_0 embedding and head a DFlash2
-drafter reads), the forward and session dumps of Gufo v0.43.0's C++ build
+drafter reads), the forward and session dumps of Gufo v0.44.0's C++ build
 (`forward.rs`, `session.rs`, MTP and DFlash2 sessions), and Flash-Next's
 model tests (`quality.rs`,
 `serving.rs`, `snapshot.rs`, `checkpoint.rs`, `batch.rs`,
@@ -156,7 +156,7 @@ The forward and session tests read the C++ dumps from `GUFO_QWEN4_FIXTURES`
 (default `target/qwen4-35b-a3b`; [local fixtures](../../TESTING.md#local-fixtures)):
 the prompts from `tests/prompt_fixtures.rs`, then
 `src/models/qwen4_35b_a3b/tests/reference/cpp_*.cpp` built against Gufo
-v0.43.0 (`tests/reference/build.sh`), run in that directory with `$M` the
+v0.44.0 (`tests/reference/build.sh`), run in that directory with `$M` the
 first trunk shard and `$MTP` the MTP file:
 
 ```sh
@@ -205,6 +205,13 @@ v0.43.0's moves, by at most 9.5e-6, with the same argmax, and the token
 and step files are equal. Against those dumps (December 18, 2026, on the
 sync's engine before its text adapters) the three qwen4exp kernel crates
 and this crate's tests passed, the forward and session dumps bit for bit.
+Gufo v0.44.0's dumps (recorded December 22, 2026: forward, session,
+batch, DFlash2 session and steering) equal v0.43.0's file for file but
+for the snapshot and sync dumps, which carry #2151's payload v21; the
+ordered sums of #2237 compile to the same arithmetic with ROCm 10.1.
+Against them (December 22, 2026) the qwen4exp kernel crates and this
+crate's tests passed, the ignored checkpoint, snapshot and serving checks
+included.
 
 ## Pass splits and in-pass checkpoints
 

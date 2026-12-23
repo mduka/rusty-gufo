@@ -121,12 +121,21 @@ if "FAKE_ARGV" in os.environ:
         f.write(os.environ["FAKE_SIDE"] + " " + " ".join(sys.argv[1:]) + "\\n")
 scale = float(os.environ.get("FAKE_SCALE", "1.0"))
 port = int(sys.argv[sys.argv.index("--port") + 1])
+# A disk cache directory is new: the server creates it, as Gufo's does.
+if "--cache-disk" in sys.argv:
+    disk = sys.argv[sys.argv.index("--cache-disk") + 1]
+    os.mkdir(disk)
+    with open(os.path.join(disk, "checkpoint"), "w") as f:
+        f.write("written")
 time.sleep(0.05)
 hold(int(os.environ.get("FAKE_MEMORY", "1000000000")))
 # Requests in flight: with FAKE_CROWDED a transcription waits briefly for a
 # peer and, sharing the server with one, answers other text.
 inflight = 0
 changed = threading.Condition()
+# System messages seen: a later conversation opening with one restores its
+# 30 tokens, unless FAKE_NO_CACHE.
+systems = set()
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -187,10 +196,16 @@ class Handler(BaseHTTPRequestHandler):
         if "FAKE_BODIES" in os.environ:
             with open(os.environ["FAKE_BODIES"], "a") as f:
                 f.write(json.dumps(request) + "\\n")
-        prompt = request["messages"][0]["content"]
+        prompt = request["messages"][-1]["content"]
+        cached = 0
+        if request["messages"][0]["role"] == "system":
+            with changed:
+                if request["messages"][0]["content"] in systems and "FAKE_NO_CACHE" not in os.environ:
+                    cached = 30
+                systems.add(request["messages"][0]["content"])
         time.sleep(0.02 * scale)
         text = os.environ.get("FAKE_TEXT", "") + hashlib.sha256(prompt.encode()).hexdigest()[:8]
-        usage = {"prompt_tokens": 40, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": 0},
+        usage = {"prompt_tokens": 40, "completion_tokens": 8, "prompt_tokens_details": {"cached_tokens": cached},
                  "gufo": {"prefill_tokens": 40, "queue_ms": 0.1, "prefill_ms": 5.0 * scale,
                           "decode_ms": 15.0 * scale, "ttft_ms": 5.0 * scale, "mean_inter_token_ms": 2.0,
                           "max_inter_token_ms": 3.0, "requested_logical_concurrency": 1,
@@ -212,7 +227,7 @@ server.serve_forever()
 # tens of percent. Runs of equal sides check measuring, comparing and
 # recording, with tolerances no such noise reaches; a slower candidate sleeps
 # three times as long.
-EQUAL_SIDES = ("--tolerance", "10", "--load-tolerance", "10")
+EQUAL_SIDES = ("--tolerance", "10", "--load-tolerance", "10", "--concurrent-tolerance", "10")
 # Millisecond requests: scheduling noise exceeds the default 0.5 %.
 SLOWER_SIDES = ("--tolerance", "0.2")
 SLOWER = "3"
@@ -302,14 +317,23 @@ class AbTest(unittest.TestCase):
             return ab.ServeWorkload(name="serve", command=["serve"], samples="", stage_fields=[],
                                     gated_stages=[], **fields)
         before_sampling = {name: value for name, value in dataclasses.asdict(workload()).items()
-                           if name not in {"port", "temperature", "candidate_args", "request", "mixed", "paragraph"}}
+                           if name not in {"port", "temperature", "candidate_args", "request", "mixed", "paragraph",
+                                           "system", "cache_disk"}}
         digest = hashlib.sha256(
             json.dumps(["ServeWorkload", before_sampling], sort_keys=True, default=str).encode()).hexdigest()
         self.assertEqual(ab.workload_digest(workload()), digest)
         self.assertNotEqual(ab.workload_digest(workload(temperature=0.8)), digest)
-        # So does serving without request fields or a mixed burst.
+        # So does serving without request fields, a mixed burst, a system
+        # message or a disk cache.
         self.assertNotEqual(ab.workload_digest(workload(request={"reasoning_effort": "none"})), digest)
         self.assertNotEqual(ab.workload_digest(workload(mixed=[2, 1], paragraph="Hello.")), digest)
+        self.assertNotEqual(ab.workload_digest(workload(system="Rules.")), digest)
+        disk = workload(cache_disk=True)
+        self.assertNotEqual(ab.workload_digest(disk), digest)
+        # Where the disk caches go does not change the key.
+        other = workload(cache_disk=True)
+        disk.cache_disk_root, other.cache_disk_root = Path("/a"), Path("/b")
+        self.assertEqual(ab.workload_digest(disk), ab.workload_digest(other))
         # The candidate's own arguments leave the baseline's key alone.
         self.assertEqual(ab.workload_digest(workload(candidate_args=["--cache-ram-warm-bytes", "1"])), digest)
         # So does the idle sample.
@@ -409,6 +433,43 @@ class AbTest(unittest.TestCase):
         mixed = collections.Counter(prompt.partition(". ")[0].rsplit("-", 1)[1] + ":" + str(prompt.count("Hi."))
                                     for prompt in prompts if prompt.startswith("Benchmark nonce ab-mixed-3-1-"))
         self.assertEqual(mixed, {"0:3": 10, "1:1": 10, "2:1": 10})
+
+    def test_conversations_share_a_system_message_that_every_measured_request_restores(self) -> None:
+        bodies = self.dir / "bodies"
+        a, b = (self.fake_server(side, FAKE_BODIES=str(bodies)) for side in "AB")
+        code, report = self.run_serve(a, b, EQUAL_SIDES, "--system", "Rules.", "--mixed", "2,1", "--prompt", "Hi.")
+        self.assertEqual(code, 0)
+        sent = [json.loads(line) for line in bodies.read_text().splitlines()]
+        self.assertTrue(sent)
+        for body in sent:
+            # The prompt cache stays on: the server's default.
+            self.assertNotIn("cache_prompt", body)
+            self.assertEqual(body["messages"][0], {"role": "system", "content": "Rules."})
+            self.assertEqual(body["messages"][1]["role"], "user")
+            self.assertTrue(body["messages"][1]["content"].startswith("Benchmark nonce ab"))
+        # The warmup request of each server stores the message; every
+        # measured request restores it, and how much is part of the identity.
+        self.assertEqual(report["identity"]["cached_prompt_tokens"], [30, 30])
+        self.assertEqual(report["identity"]["mixed_cached_prompt_tokens"], [30] * 4)
+        # A server that restores nothing does not measure what the workload
+        # claims.
+        a, b = (self.fake_server(side, FAKE_NO_CACHE="1") for side in "AB")
+        code, report = self.run_serve(a, b, EQUAL_SIDES, "--system", "Rules.")
+        self.assertEqual((code, report), (2, None))
+
+    def test_each_server_keeps_its_disk_cache_in_a_new_directory_removed_when_it_stops(self) -> None:
+        argv_log = self.dir / "argv"
+        a, b = (self.fake_server(side, FAKE_ARGV=str(argv_log)) for side in "AB")
+        root = self.dir / "disk"
+        code, report = self.run_serve(a, b, EQUAL_SIDES, "--cache-disk", str(root))
+        self.assertEqual(code, 0)
+        disks = [line.split()[line.split().index("--cache-disk") + 1] for line in argv_log.read_text().splitlines()]
+        # A warmup round and four rounds of each side, each server its own
+        # directory (the fake server fails on one that exists).
+        self.assertEqual(len(set(disks)), 10)
+        self.assertTrue(all(Path(disk).parent.parent == root for disk in disks))
+        self.assertEqual(list(root.iterdir()), [])
+        self.assertNotIn("--cache-disk", report["workload"]["arguments"])
 
     def run_tts(self, baseline: Path, candidate: Path,
                 timing: tuple[str, ...] = SLOWER_SIDES, *extra: str) -> tuple[int, dict | None]:
@@ -950,7 +1011,7 @@ class AbTest(unittest.TestCase):
             concurrency="1,4", model=Path("m.gguf"), context=8192, server_args="", prompt_repeat=1, name="",
             port=1, max_tokens=128, warmup=1, repeat=1, temperature=0.0, candidate_server_args="",
             idle_seconds=0.0, rounds=8, sysfs_root=self.dir / "sys", meminfo=self.meminfo, prompt=None,
-            request={}, mixed=[]))
+            request={}, mixed=[], system="", cache_disk=None))
         invocations = [
             ab.Invocation(side=side, round=i, request_ms=[4000.0], load_ms=300.0,
                           stages={"client_ttft_ms": 400.0, "decode_ms_per_token": 20.0,

@@ -235,7 +235,12 @@ fn exhaustion(model: &mut Model, prompt: &[i32], mode: SessionMode) {
     assert!(borrowed.device_bytes() != 0, "{mode:?}: the capture did not borrow");
     gufo_hip::cap_reported_device_free(0);
     model.reset(&mut source);
-    model.sync(&mut source, &prompt[20..52]).unwrap();
+    // One token past the block grid (Gufo's test stops on it, at 32): every
+    // pass pools the blocks it completes (Gufo #2151), so an autoregressive
+    // capture on the grid freezes no raw indexer rows and only reuses a
+    // released state block, which Gufo's capture takes without a headroom
+    // check too. The raw row of an incomplete block needs headroom.
+    model.sync(&mut source, &prompt[20..53]).unwrap();
     assert_eq!(
         borrowed.device_bytes(),
         0,

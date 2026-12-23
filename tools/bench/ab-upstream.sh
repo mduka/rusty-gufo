@@ -38,6 +38,9 @@
 # The candidate's `serve llm` servers also get CANDIDATE_SERVE_ARGS (default
 # `--cache-ram-warm-bytes 2147483648`, Gufo's fixed cache backing; empty:
 # rusty-gufo's default of 512 MiB), which the baseline's key leaves out.
+# serve-q4-ar-prefix-disk's servers keep their disk caches in new directories
+# under $OUT/cache-disk, each removed when its server stops (up to the
+# default --cache-disk-bytes, 8 GiB, while it runs).
 #
 # Models come from the environment; a workload whose model is unset is
 # skipped:
@@ -240,6 +243,13 @@ ab q4-mtp 8 3 GUFO_QWEN4_MODEL -- \
 # Qwen4 with its DFlash2 drafter, whose rows and logits Gufo #1928 and #1954 change.
 ab q4-dflash2 8 3 GUFO_QWEN4_MODEL GUFO_QWEN4_DFLASH_MODEL -- \
   text --model "$QW4" --dflash-model "$QW4D" --prompt-tokens 512 --gen-tokens 128
+# Past 16,384 indexer blocks (65,536 tokens at ratio 4) every pass of the pp
+# row selects its blocks without the score matrix (Gufo #2250); the bench
+# sizes the context to 66,049 tokens. An invocation prefills the depth five
+# times (an untimed pp pass, two timed, two before tg), about 100 s, so it
+# runs fewer rounds than the d32k rows.
+ab q4-ar-d64k 4 2 GUFO_QWEN4_MODEL -- \
+  text --model "$QW4" --prompt-tokens 512 --gen-tokens 64 --depth 65536
 ab ds-ar 6 3 GUFO_DEEPSEEK_V4_FLASH_MODEL -- \
   text --model "$DS" --prompt-tokens 512 --gen-tokens 128
 ab ds-dspark 6 3 GUFO_DEEPSEEK_V4_FLASH_MODEL GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL -- \
@@ -327,10 +337,105 @@ ab serve-q4-mtp-scripts-t08 6 1 GUFO_QWEN4_MODEL -- \
   serve --model "$QW4" --name mtp-scripts-t08 --prompt "$SCRIPTS" --prompt-repeat 1 --max-tokens 256 \
   --request '{"reasoning_effort": "none"}' --temperature 0.8 \
   --server-args "--speculative mtp --seed 42" --concurrency 1,8
+# Greedy MTP replies that copy a file shown with `cat -n` line numbers: the
+# drafts copy the prompt's lines without their numbers (Gufo #2140). Gufo
+# also verifies such copies in wide passes, which rusty-gufo's qwen4exp does
+# not run (docs/development/PARITY.md, the chained recurrent state row), so
+# this workload shows that gap as slower decoding: in the functional check
+# of #2140, a copied function took 28 verification rounds here and 11 in
+# Gufo, with the same tokens.
+number_lines() { # text: each line behind its number, as `cat -n` prints it
+  local n=0 line
+  while IFS= read -r line; do
+    n=$((n + 1))
+    printf '%6d\t%s\n' "$n" "$line"
+  done <<<"$1"
+}
+RECORDS_PY='import csv
+import io
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Record:
+    name: str
+    city: str
+    amount: float
+    tags: list = field(default_factory=list)
+
+
+def parse_records(text, delimiter=","):
+    """Parse CSV text into records, skipping blank and comment lines."""
+    rows = []
+    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    for index, row in enumerate(reader):
+        if not row or row[0].startswith("#"):
+            continue
+        if len(row) < 3:
+            raise ValueError(f"line {index + 1}: expected 3 fields, got {len(row)}")
+        name, city, amount = (value.strip() for value in row[:3])
+        try:
+            total = float(amount)
+        except ValueError as error:
+            raise ValueError(f"line {index + 1}: bad amount {amount!r}") from error
+        tags = [tag.strip().lower() for tag in row[3:] if tag.strip()]
+        rows.append(Record(name=name, city=city, amount=total, tags=tags))
+    return rows
+
+
+def total_by_city(records):
+    """Sum the amounts per city, largest first."""
+    totals = {}
+    for record in records:
+        totals[record.city] = totals.get(record.city, 0.0) + record.amount
+    return dict(sorted(totals.items(), key=lambda item: (-item[1], item[0])))
+
+
+def tagged(records, tag):
+    """The records that carry a tag, in their original order."""
+    wanted = tag.strip().lower()
+    return [record for record in records if wanted in record.tags]
+
+
+def write_summary(records, stream):
+    """Write one line per city and a final total line."""
+    totals = total_by_city(records)
+    width = max((len(city) for city in totals), default=4)
+    for city, amount in totals.items():
+        stream.write(f"{city:<{width}}  {amount:>12.2f}\n")
+    label = "total"
+    stream.write(f"{label:<{width}}  {sum(totals.values()):>12.2f}\n")
+    return len(totals)'
+LINES="Output of \`cat -n records.py\`:
+$(number_lines "$RECORDS_PY")
+
+Copy the file exactly as it is, without the line numbers, in one \`\`\`python code block. \
+Change nothing and add nothing else."
+ab serve-q4-mtp-lines 6 3 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name mtp-lines --prompt "$LINES" --prompt-repeat 1 --max-tokens 512 \
+  --request '{"reasoning_effort": "none"}' --server-args "--speculative mtp" --concurrency 1,4
 # Prompts of about 8,200, 1,550, 400 and 60 tokens arrive together and
 # prefill shortest first (Gufo #1861): each one's time to the first token.
 ab serve-q4-ar-mixed 6 3 GUFO_QWEN4_MODEL -- \
   serve --model "$QW4" --name ar-mixed --context 16384 --concurrency 1 --mixed 170,32,8,1
+# serve-q4-ar-mixed with a disk tier and a shared prefix (Gufo #2238 and the
+# time to the first token of back-to-back requests): every conversation opens
+# with the same system message of about 4,400 tokens, and each server keeps
+# its --cache-disk in a new directory under $OUT/cache-disk, removed when it
+# stops. After the warmup request each request restores the message and
+# prefills only its own turn, one after the other and in the mixed bursts,
+# while the disk tier writes; the restored token counts must be equal.
+TEAMS=(billing support accounts shipping) QUEUES=(finance escalation review logistics)
+MANUAL="You are the help desk assistant of a parcel company. Answer customers by these policies.
+$(for ((n = 1; n <= 80; n++)); do
+  printf 'Policy %d: a ticket for the %s team that names record %d gets a first reply within %d hours; after %d '\
+'replies without a fix it moves to the %s queue, citing clause %d.%d of the service agreement.\n' \
+    "$n" "${TEAMS[n % 4]}" $((1000 + 37 * n)) $((n % 9 + 2)) $((n % 4 + 2)) "${QUEUES[n / 4 % 4]}" \
+    $((n % 12 + 1)) $((n % 7 + 1))
+done)"
+ab serve-q4-ar-prefix-disk 6 3 GUFO_QWEN4_MODEL -- \
+  serve --model "$QW4" --name ar-prefix-disk --context 16384 --concurrency 1 --mixed 170,32,8,1 \
+  --system "$MANUAL" --cache-disk "$OUT/cache-disk"
 # Speech, images and embeddings.
 ab asr 8 3 GUFO_QWEN3_ASR_MODEL GUFO_QWEN3_ASR_AUDIO -- \
   asr --model "${GUFO_QWEN3_ASR_MODEL:-}" --audio "${GUFO_QWEN3_ASR_AUDIO:-}"

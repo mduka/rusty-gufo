@@ -5,6 +5,130 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* **Breaking:** Qwen4 35B-A3B and Qwen3.8 Flash-Next pool the indexer blocks
+  each pass completes, also before the indexer's token budget, as in Gufo
+  0.44.0 (#2151), so a cache checkpoint keeps at most the three raw indexer
+  rows of an unfinished block instead of up to 2,048: a Flash-Next
+  checkpoint holds 119,050,400 bytes of private state instead of
+  131,614,880 (119,420,576 instead of 133,032,096 with MTP), Qwen4's shrink
+  alike, and the cache keeps more of them in the same budget. Their snapshot
+  payload becomes version 21 (`payload_layout=qfn-rocm-session-snapshot-v21`
+  in the disk cache's compatibility identity), so disk checkpoints stored by
+  earlier versions for these models no longer restore and are computed
+  again. Outputs do not change.
+* Qwen4 35B-A3B and Qwen3.8 Flash-Next run their shared engine's kernels of
+  Gufo 0.44.0 (#2227, #2237, #2251) with the same outputs: the ordered sums
+  of #2237 compile to the same arithmetic with ROCm 10.1. From 16,384
+  indexer blocks of context (64K tokens), prompt passes wider than eight
+  rows select their attention blocks without a score matrix, with the same
+  masks, which Gufo measured up to 32% faster at 1M tokens (#2250); an
+  executor whose context reaches that depth holds 34.6 MB of GPU scratch
+  for it. Greedy speculative requests also copy from the prompt's numbered
+  lines (`cat -n`, `00001|` and `1→` tool output) without their line
+  numbers, so an answer that rewrites such a file copies across its lines,
+  and sampled verification with `top_k` 0 finds the proposal's support by
+  binary search, faster with the same draws (#2140). Identical greedy
+  DFlash2 requests decoding in one batch keep one draft width and stay in
+  lockstep (#2229). Tokens do not change; the drafts, steps and acceptance
+  of greedy speculative requests that copy numbered lines do.
+* Text adapters on Qwen4 35B-A3B and Qwen3.8 Flash-Next may target a
+  separate `output.weight`, as in Gufo 0.44.0 (#2213): the dense pair adds
+  its update to the target's FP32 logits before sampling or a checkpoint,
+  while the MTP and DFlash2 drafters' heads stay stock. Such files were
+  refused whole before; a file that targets a tied head (no `output.weight`,
+  the embedding reused) still is (`output.weight has no declared site`).
+  `serve llm` logs each registered adapter once every initial scale is
+  accepted (#2182): `[lora] event=adapter_registered` with its `id`,
+  `path`, `kind` (`lora`, or `steering` with `steering=ablation` or
+  `addition`), `fingerprint`, `ranks`, `alpha`, `scale` and `task`.
+* Transcriptions follow Gufo 0.44.0 (#2123, #2124, #2147). `verbose_json`
+  takes `timestamp_granularities[]` (`word`, `segment`, or both by
+  repeating the field) and returns only the selected rows, where every value
+  was refused with 400 `unsupported_option`; other formats refuse the field
+  with 400 `unsupported_option` (`timestamp_granularities[] requires
+  verbose_json`), and an unknown value answers 400
+  `invalid_timestamp_granularity`. `response_format=diarized_json` returns
+  speaker-labelled `transcript.text.segment` rows with `speaker_count` and
+  `diarization_status`, buffered, or streamed after the text deltas;
+  neither Qwen3-ASR nor Nemotron 3.5 ASR labels speakers, so their
+  transcripts report `segments: []` and `diarization_status: unavailable`.
+  A prompt, language or other field the model rejects answers 400
+  `invalid_transcription_request`, also as a stream's error event, and
+  counts as `invalid` in `gufo_asr_requests_total`. Messages change:
+  `response_format must be json, text, verbose_json, or diarized_json`,
+  `streaming transcription requires json or diarized_json`, `transcription
+  supports temperature 0 only` (was `native Qwen3-ASR supports temperature
+  0 only`), and a model directory no speech recognition model claims is
+  refused at startup with `no ASR provider recognized the model for <id>`
+  (was `Qwen3-ASR service requires the supported 1.7B model`). The server
+  guide gives the hour of audio the 128 MiB request body limit holds.
+  Transcripts do not change.
+* Serving follows Gufo 0.44.0: `/slots` reports the running request's
+  `draft_rounds`, `draft_proposed` and `draft_accepted`, updated after each
+  decode step, and `/metrics` counts each session's proposed and accepted
+  draft tokens (`gufo_slot_draft_tokens_total`,
+  `gufo_slot_draft_accepted_tokens_total`, #2203) and the rows of each
+  runner decode call (the `gufo_decode_submission_rows` histogram, #2129).
+  The aggregate draft and prompt-lookup counters
+  (`llamacpp:spec_decode_num_drafts_total`, the two `spec_decode` token
+  counters and `gufo_spec_lookup_*`) advance after each decode step instead
+  of when the request ends, so a failed or cancelled request keeps the
+  steps it ran; llama-server adds them at the end, and the totals agree
+  once requests have finished (#2203). A prompt target that a concurrent
+  request shares is kept as a learned branch point, so the disk step writes
+  it and a later branch restores it after a restart (#2238). Under a cgroup
+  limit with the host's `/proc/meminfo` (a systemd scope, a Kubernetes
+  pod), free GTT no longer bounds the host caches when the GPU heap does
+  not cover host memory, where they are pinned host memory GTT does not
+  count (#2165).
+* Command lines follow Gufo 0.44.0: `gufo bench --concurrency` above 1 is
+  refused before loading with exit status 2 and one message for every model
+  but DeepSeek V4 Flash (`Error: <provider> bench supports --concurrency 1
+  only; use the serving benchmark for concurrent requests`), also for Loom
+  packages, Inkling 2 Mini and adapted runs, which ignored it, in place of
+  the models' own refusals with exit status 1 (#2224). `prompt` and `chat`
+  on a Loom package, Inkling 2 Mini or an adapted run take
+  `--reasoning-effort` and `--preserve-thinking` as the other models do, and
+  `--reasoning-effort` accepts `xhigh` and `max` (#2190); `--speculative
+  off` or `none` turns off a Loom package's own drafter in `prompt`, `chat`
+  and `bench`, where it kept drafting (#2191); and a Loom package's
+  benchmark builds a long prompt with a few dozen token counts instead of
+  one per phrase (#2195). `gufo diagnose` names a gfx1151 GPU Strix Halo or
+  Gorgon Halo by the CPU model, else by the GPU's name (#2226); `gufo eval`
+  also finds its questions in `share/gufo/eval` two levels above the
+  executable, also when an ELF loader starts it (#2215); and the device
+  probe copies one device word into another instead of a memset, which HIP
+  stages through a CPU mapping that a GPU reset breaks (#2131).
+* A Qwen3.8 GGUF carrying Qwen's official template of 2026-11-07
+  (Qwen3.8-27B at `37561816`, Flash-Next at `812d96e1`), which only adds
+  `{% generation %}` markers, loads with the compiled Qwen3.8 formatter, as
+  in Gufo 0.44.0 (#2183). For NemoChonk-Nano-95B-A7B, which follows in a
+  step of its own, GGUF files with MXFP4 tensors (type 39) open, where they
+  were refused as an unsupported storage type, a tool syntax may end a call
+  with its JSON arguments (#2141) and take the members of its root object in
+  any order, and an engine may name its own tool dialect (#2176); a
+  registered dialect whose tagged values carry no type has them typed by
+  the tool's schema, as llama.cpp's MiniMax-M3 parser does (#2185). No
+  model here uses these yet, so no tool call changes.
+* Sampling a whole-row distribution (temperature and min-p only, as sampled
+  verification takes it) finds its maximum in eight chains and skips zero
+  weights, in 13% of the time under min-p over a 262,144-token vocabulary
+  and 72% without, with the same draws, as in Gufo 0.44.0 (#2176).
+* The functional suites take Gufo 0.44.0's `logprobs.py` and
+  `prefill_scheduling.py` for models that reason with thinking off
+  (#2176) and its DeepSeek V4.1 Flash hunks of `messages_count_tokens.py`,
+  `openai_sdk.py` and `reasoning_budget.py`, which no preset here takes yet
+  (#2228).
+* Qwen4 35B-A3B, Qwen3.8 Flash-Next and Loom packages follow Gufo 0.44.0's
+  C++ build where it changed them, and the speech recognition servers its
+  transcription API ([relation to Gufo](docs/development/PARITY.md)). Not
+  ported: NemoChonk-Nano-95B-A7B (a step of its own after this one; the
+  prerequisites above are in), Gufo 0.44.0's changes to DeepSeek V4.1
+  Flash, TP=2 and the extension system, its benchmark tooling
+  (gufo-benchmarks/2, `bench-model.py`), the end of reasoning at a runner's
+  compact tool-call header (#2184, MiMo's) and the `xml_item` values of
+  #2185, which build on the keyed tag closers left out with 0.43.0, nor
+  #2226's names of gfx1150 devices.
 * **Breaking:** text LoRA adapters and control vectors, as in Gufo 0.43.0
   (#1535 to #1538, #1681, #1945, #1957, #1958, #1960, #1962, #1964, #1968,
   #1978, #2036 to #2040, #2070), on Qwen3.8 27B and the dense Qwen3.5
@@ -52,10 +176,16 @@ Notable user-facing changes are recorded here. Versions follow
   buffers reach the model at its input sample rate (#1870), and an upload
   that cannot be resampled answers 400 `invalid_audio_input`; both models
   take 16 kHz, so their transcripts do not change.
-* **Breaking:** the Loom runtime must be built again from Gufo 0.43.0's
+* **Breaking:** the Loom runtime must be built again from Gufo 0.44.0's
   embed sources (hrx-system v0.3.0 stays): a runtime without
-  `loom_text_embed_verify_batch_drafts` no longer loads (#2079). Loom
-  packages follow Gufo 0.43.0: tool calls in Qwen XML, hermes, Gemma 4 and
+  `loom_text_embed_verify_batch_drafts` (#2079) or
+  `loom_text_embed_output_withheld` (#2208) no longer loads. Loom packages
+  follow Gufo 0.44.0: text the package's reader withheld as a tool call but
+  its parser rejects or finds no call in (a call marker in prose, a
+  malformed call) is returned as content, with a warning in the log, and
+  parsed calls of any size reach the client, where calls over 64 KiB were
+  lost; a call cut by the token limit is still dropped (#2208). They follow
+  Gufo 0.43.0 too: tool calls in Qwen XML, hermes, Gemma 4 and
   Inkling 2 syntax stream as argument deltas, read by rusty-gufo's parsers
   (#2075, #2107, #2112); `tool_choice: none` renders no tools into the
   prompt (#2111); a package's `extra_eos_ids` end a response (#2106);
@@ -457,7 +587,7 @@ Notable user-facing changes are recorded here. Versions follow
   and a greedy copy continues past the committed history (#1601). A
   Flash-Next or Qwen4 load is reported on standard error as Gufo does
   (`Model loaded in N ms (success).`), not among the generated text.
-* Every command line is parsed as in Gufo 0.43.0 (#1580, #1585, #1590): help
+* Every command line is parsed as in Gufo 0.44.0 (#1580, #1585, #1590): help
   comes from clap (an about line, usage, then the options under their
   headings) on standard output, and an unknown or invalid option is a usage
   error that names it and exits with status 2. Gufo's commands and options

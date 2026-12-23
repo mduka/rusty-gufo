@@ -71,12 +71,13 @@ Every invocation must produce identical outputs (transcript and token counts,
 and the generated token IDs where both sides report them; for `gufo bench` the
 SHA-256 traces of every tg run's token IDs and the DFlash2 acceptance; for
 `gufo serve` the completions at the lowest concurrency and of a mixed burst,
-for `gufo serve asr` the transcript, each of a burst equal to the lone one),
-within a run and across runs, so a candidate's outputs must equal the
-stored baseline's; the first mismatch aborts. With `--allow-output-mismatch`
-the sides may differ, but each must repeat its own. When a model's reference
-fixture matches the audio (by SHA-256) and token limit, every reported ID
-sequence must equal it as well.
+with a shared system message also the prompt tokens each request restored
+from the cache, for `gufo serve asr` the transcript, each of a burst equal to
+the lone one), within a run and across runs, so a candidate's outputs must
+equal the stored baseline's; the first mismatch aborts. With
+`--allow-output-mismatch` the sides may differ, but each must repeat its own.
+When a model's reference fixture matches the audio (by SHA-256) and token
+limit, every reported ID sequence must equal it as well.
 
 Peak memory is what a run takes from the rest of the machine: host memory
 the kernel cannot reclaim (`/proc/meminfo` MemTotal minus MemAvailable,
@@ -110,6 +111,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import datetime
 import hashlib
 import json
@@ -369,7 +371,17 @@ class ServeWorkload(Workload):
     `mixed[k]` times. The median time to the first token of each prompt
     length and the time to the end of the burst are gated as concurrent
     stages, and its completions must be identical too: on a model whose
-    outputs do not depend on batch composition or pass splits."""
+    outputs do not depend on batch composition or pass splits.
+
+    With `system`, conversations that open with one shared system message:
+    every request sends it before its own user turn and leaves the prompt
+    cache on, so after the warmup each request restores the message and
+    prefills only its turn. Each measured request must restore part of its
+    prompt, and the restored token counts must be identical as well. With
+    `cache_disk`, each server keeps its disk tier (`--cache-disk`) in a new
+    directory inside `cache_disk_root`, removed when the server stops: the
+    rounds send the same requests, so a directory kept across them would let
+    one round restore another's checkpoints."""
 
     port: int = 18531
     prompt: str = ""
@@ -381,10 +393,16 @@ class ServeWorkload(Workload):
     request: dict[str, Any] = field(default_factory=dict)
     mixed: list[int] = field(default_factory=list)
     paragraph: str = ""
+    system: str = ""
+    cache_disk: bool = False
     # Server arguments of the candidate only, for settings the baseline has
     # no option for (rusty-gufo's cache reserve, which Gufo fixes at 2 GiB).
     # Not part of the digest: the baseline runs the same workload.
     candidate_args: list[str] = field(default_factory=list)
+    # Where the servers' disk caches go (`--cache-disk`, a Path): a plain
+    # attribute, outside the digest, as the place does not change what is
+    # measured.
+    cache_disk_root = None
     # The idle sample (`--idle-seconds`): in round `idle_round` the server
     # stays up this long after the last request and the memory counters are
     # read before it stops. Plain attributes, outside the digest: the wait
@@ -400,10 +418,10 @@ class ServeWorkload(Workload):
         base_url = f"http://127.0.0.1:{self.port}"
         deadline = time.monotonic() + timeout
         extra = self.candidate_args if side.startswith("B") else []
-        with tempfile.TemporaryFile() as log:
+        with tempfile.TemporaryFile() as log, self.disk_cache() as disk:
             started = time.perf_counter()
             process = subprocess.Popen(
-                [str(binary), *self.command, *extra, "--port", str(self.port)],
+                [str(binary), *self.command, *extra, *disk, "--port", str(self.port)],
                 stdout=log, stderr=subprocess.STDOUT, env=env, preexec_fn=kill_first_on_oom,
             )
             try:
@@ -415,36 +433,12 @@ class ServeWorkload(Workload):
                     time.sleep(0.05)
                 load_ms = (time.perf_counter() - started) * 1000.0
                 model = serving_bench.discover_model(base_url, 30.0)
-                results, _ = serving_bench.measure_levels(
-                    base_url=base_url,
-                    model=model,
-                    prompt=self.prompt,
-                    max_tokens=self.max_tokens,
-                    temperature=self.temperature,
-                    concurrency_levels=self.concurrency,
-                    warmup_rounds=self.warmup,
-                    repetitions=self.repetitions,
-                    timeout_seconds=max(1.0, deadline - time.monotonic()),
-                    cache_prompt=False,
-                    run_nonce="ab",
-                    extra_body=self.request,
-                )
+                results = self.levels(base_url, model, deadline, self.concurrency, "ab")
                 mixed = None
                 if self.mixed:
-                    mixed, _ = serving_bench.measure_levels(
-                        base_url=base_url,
-                        model=model,
-                        prompt="",
+                    mixed = self.levels(
+                        base_url, model, deadline, [len(self.mixed)], "ab-mixed",
                         prompts=["\n\n".join(self.paragraph for _ in range(repeat)) for repeat in self.mixed],
-                        max_tokens=self.max_tokens,
-                        temperature=self.temperature,
-                        concurrency_levels=[len(self.mixed)],
-                        warmup_rounds=self.warmup,
-                        repetitions=self.repetitions,
-                        timeout_seconds=max(1.0, deadline - time.monotonic()),
-                        cache_prompt=False,
-                        run_nonce="ab-mixed",
-                        extra_body=self.request,
                     )
                 if self.idle_seconds > 0 and round_index == self.idle_round and self.idle_counters is not None:
                     time.sleep(self.idle_seconds)
@@ -459,12 +453,57 @@ class ServeWorkload(Workload):
                         process.wait()
         return self.summarize(side, round_index, load_ms, results, mixed)
 
+    @contextlib.contextmanager
+    def disk_cache(self):
+        """The server's `--cache-disk` arguments: with `cache_disk`, a path the
+        server creates inside a new directory, which is removed once the
+        server has stopped."""
+        if not self.cache_disk:
+            yield []
+            return
+        self.cache_disk_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="gufo-ab-", dir=self.cache_disk_root) as parent:
+            yield ["--cache-disk", str(Path(parent) / "cache")]
+
+    def levels(self, base_url: str, model: str, deadline: float, concurrency: list[int], nonce: str,
+               prompts: list[str] | None = None) -> dict[str, Any]:
+        """The warmup and measured rounds at each level: single user turns
+        that bypass the prompt cache, or with `system` conversations that
+        open with it and use the cache."""
+        timeout = max(1.0, deadline - time.monotonic())
+        if self.system:
+            return system_levels(
+                base_url=base_url, model=model, system=self.system, prompt=self.prompt, prompts=prompts,
+                max_tokens=self.max_tokens, temperature=self.temperature, concurrency_levels=concurrency,
+                warmup_rounds=self.warmup, repetitions=self.repetitions, timeout_seconds=timeout,
+                run_nonce=nonce, extra_body=self.request,
+            )
+        results, _ = serving_bench.measure_levels(
+            base_url=base_url,
+            model=model,
+            prompt="" if prompts else self.prompt,
+            prompts=prompts,
+            max_tokens=self.max_tokens,
+            temperature=self.temperature,
+            concurrency_levels=concurrency,
+            warmup_rounds=self.warmup,
+            repetitions=self.repetitions,
+            timeout_seconds=timeout,
+            cache_prompt=False,
+            run_nonce=nonce,
+            extra_body=self.request,
+        )
+        return results
+
     def summarize(self, side: str, round_index: int, load_ms: float, results: dict[str, Any],
                   mixed: dict[str, Any] | None = None) -> Invocation:
         low = results[f"c{min(self.concurrency)}"]
         samples = low["samples"]
         levels = [*results.values(), *(mixed or {}).values()]
-        if any(sample["cache_hit"] for level in levels for sample in level["samples"]):
+        hits = [sample["cache_hit"] for level in levels for sample in level["samples"]]
+        if self.system and not all(hits):
+            raise ValueError(f"{side}: a benchmark request did not restore the shared system message")
+        if not self.system and any(hits):
             raise ValueError(f"{side}: a benchmark request hit a prompt cache")
         stages = {
             "client_ttft_ms": statistics.median(sample["client_ttft_ms"] for sample in samples),
@@ -481,6 +520,8 @@ class ServeWorkload(Workload):
             "completion_tokens": [sample["completion_tokens"] for sample in ordered],
             "prompt_tokens": [sample["prompt_tokens"] for sample in ordered],
         }
+        if self.system:
+            identity["cached_prompt_tokens"] = [sample["cached_prompt_tokens"] for sample in ordered]
         if mixed is not None:
             burst = mixed[f"c{len(self.mixed)}"]
             for repeat in sorted(set(self.mixed), reverse=True):
@@ -495,6 +536,8 @@ class ServeWorkload(Workload):
                 "mixed_completion_tokens": [sample["completion_tokens"] for sample in ordered],
                 "mixed_prompt_tokens": [sample["prompt_tokens"] for sample in ordered],
             })
+            if self.system:
+                identity["mixed_cached_prompt_tokens"] = [sample["cached_prompt_tokens"] for sample in ordered]
         return Invocation(
             side=side,
             round=round_index,
@@ -509,6 +552,42 @@ def mixed_stage(level: int, repeat: int) -> str:
     """A mixed burst's stage: the time to the first token of its requests
     whose prompt repeats the paragraph `repeat` times (`c4_prompt170_ttft_ms`)."""
     return f"c{level}_prompt{repeat}_ttft_ms"
+
+
+def system_levels(*, base_url: str, model: str, system: str, prompt: str, prompts: list[str] | None,
+                  max_tokens: int, temperature: float, concurrency_levels: list[int], warmup_rounds: int,
+                  repetitions: int, timeout_seconds: float, run_nonce: str,
+                  extra_body: dict[str, Any]) -> dict[str, Any]:
+    """`serving_bench.measure_levels` for conversations that share a system
+    message: request i of a round sends `system` and then its own user turn,
+    the nonce and its prompt as measure_levels words them, and leaves the
+    prompt cache on. The rounds and their summary are serving_bench's own, so
+    the metrics are those of the other serve workloads."""
+
+    def run_round(concurrency: int, repetition: int) -> Any:
+        gate = threading.Barrier(concurrency + 1)
+
+        def execute(index: int) -> Any:
+            user = (f"Benchmark nonce {run_nonce}-{concurrency}-{repetition}-{index}. "
+                    + (prompts[index % len(prompts)] if prompts else prompt))
+            return serving_bench.run_request(
+                base_url=base_url, model=model, prompt=user, max_tokens=max_tokens, temperature=temperature,
+                timeout_seconds=timeout_seconds, client_id=f"gufo-bench-c{concurrency}-r{repetition}-i{index}",
+                concurrency=concurrency, repetition=repetition, request_index=index, start_gate=gate,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                extra_body=extra_body,
+            )
+
+        samples = serving_bench._run_workers(execute, concurrency, gate)
+        return serving_bench._round_from_samples(concurrency, repetition, samples)
+
+    results: dict[str, Any] = {}
+    for concurrency in concurrency_levels:
+        for warmup in range(warmup_rounds):
+            run_round(concurrency, -(warmup + 1))
+        results[f"c{concurrency}"] = serving_bench._summarize_rounds(
+            [run_round(concurrency, repetition) for repetition in range(repetitions)])
+    return results
 
 
 def healthy(base_url: str) -> bool:
@@ -1044,7 +1123,10 @@ def serve_workload(args: argparse.Namespace) -> Workload:
         request=request,
         mixed=mixed,
         paragraph=paragraph if mixed else "",
+        system=args.system,
+        cache_disk=args.cache_disk is not None,
     )
+    workload.cache_disk_root = args.cache_disk
     workload.idle_seconds = args.idle_seconds
     workload.idle_round = args.rounds - 1
     workload.idle_counters = MemoryCounters(args.sysfs_root, args.meminfo)
@@ -1619,14 +1701,15 @@ def workload_digest(workload: Workload) -> str:
     fields = {name: value for name, value in asdict(workload).items() if name not in {"port", "candidate_args"}}
     # Greedy serving keeps the digest it had before sampled runs existed, a
     # TTS workload without a burst the one it had before bursts existed, and
-    # serving without request fields or a mixed burst the one it had before
-    # those existed, so their stored baselines stay valid.
+    # serving without request fields, a mixed burst, a system message or a
+    # disk cache the one it had before those existed, so their stored
+    # baselines stay valid.
     if not fields.get("temperature", 1.0):
         del fields["temperature"]
     if not fields.get("burst", 1):
         del fields["burst"]
     if isinstance(workload, ServeWorkload):
-        for name in ("request", "mixed", "paragraph"):
+        for name in ("request", "mixed", "paragraph", "system", "cache_disk"):
             if not fields[name]:
                 del fields[name]
     text = json.dumps([type(workload).__name__, fields], sort_keys=True, default=str)
@@ -2240,6 +2323,12 @@ def add_workloads(parser: argparse.ArgumentParser) -> None:
     serve.add_argument("--mixed", type=prompt_repeats, default=[],
                        help="after the levels, a burst of one request per entry at once, each prompt the "
                             "paragraph repeated that many times (comma separated, e.g. 170,32,8,1)")
+    serve.add_argument("--system", default="",
+                       help="a system message every request opens with, before its own user turn; the prompt "
+                            "cache stays on and every measured request must restore part of its prompt")
+    serve.add_argument("--cache-disk", type=Path,
+                       help="give each server a --cache-disk in a new directory inside this one, removed when "
+                            "the server stops")
     serve.add_argument("--port", type=int, default=18531)
     serve.add_argument("--idle-seconds", type=float, default=40.0,
                        help="in each run's last round, memory in use after this many idle seconds "
