@@ -3342,6 +3342,9 @@ fn llama_slots_and_metrics() {
             "n_prompt_tokens_processed",
             "prompt_ms",
             "predicted_ms",
+            "draft_rounds",
+            "draft_proposed",
+            "draft_accepted",
         ] {
             assert!(field(key).is_number(), "{key}");
         }
@@ -3382,6 +3385,9 @@ fn llama_slots_and_metrics() {
             remaining_tokens: 5,
             prefill_ms: 12.5,
             decode_ms: 30.25,
+            draft_rounds: 2,
+            draft_tokens: 7,
+            draft_accepted_tokens: 5,
         },
     ];
     let slots = json::parse_str(&get("/v1/slots")).expect("slots");
@@ -3397,8 +3403,14 @@ fn llama_slots_and_metrics() {
             && busy.member_size("n_prompt_tokens_processed", 0) == 2
             && busy.member_double("prompt_ms", 0.0) == 12.5
             && busy.member_double("predicted_ms", 0.0) == 30.25
+            && busy.member_size("draft_rounds", 0) == 2
+            && busy.member_size("draft_proposed", 0) == 7
+            && busy.member_size("draft_accepted", 0) == 5
     );
-    assert_eq!(slots.items()[0].member_double("predicted_ms", -1.0), 0.0);
+    assert!(
+        slots.items()[0].member_double("predicted_ms", -1.0) == 0.0
+            && slots.items()[0].member_size("draft_proposed", 99) == 0
+    );
     let token = &busy.find("next_token").expect("next").items()[0];
     assert!(token.member_size("n_remain", 0) == 5 && token.member_size("n_decoded", 0) == 3);
 

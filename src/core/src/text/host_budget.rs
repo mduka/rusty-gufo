@@ -138,7 +138,11 @@ pub struct HostCeilingTerms {
     /// GTT limit less GTT used (all processes), less the reserve, and less
     /// outstanding state unless VRAM is the larger pool (a carve-out holds
     /// the state). Only under a cgroup limit: the container cannot see the
-    /// host's memory, but GTT figures are global.
+    /// host's memory, but GTT figures are global. Not applied where
+    /// `/proc/meminfo` is the host's and the device heap (the larger of GTT
+    /// and VRAM) does not cover host memory ([`gufo_mem::heap_covers_host`]):
+    /// the caches are then pinned or managed host memory, which GTT does not
+    /// count.
     pub gtt: u64,
 }
 
@@ -195,10 +199,18 @@ impl HostMemorySample {
             if !state_outside_cgroup {
                 terms.cgroup = terms.cgroup.saturating_sub(self.outstanding);
             }
-            // The container cannot see memory the host gave others, GTT
+            // Where /proc/meminfo is the cgroup's own view (LXCFS), the
+            // container cannot see memory the host gave others, GTT
             // included, but the GTT figures are global: they keep the
-            // budget within what the GPU can still map (Gufo #2030).
-            if self.gtt_total != 0 {
+            // budget within what the host still has (Gufo #2030). Where the
+            // device heap covers host memory, the caches are device pages,
+            // which are GTT. Elsewhere they are pinned or managed host
+            // memory, which the GTT figures do not count, and the host term
+            // sees the host, so free GTT does not bound them (Gufo #2159).
+            let caches_outside_gtt = !self.meminfo_is_cgroup_view
+                && self.total != 0
+                && !gufo_mem::heap_covers_host(self.gtt_total.max(self.vram_total), self.total);
+            if self.gtt_total != 0 && !caches_outside_gtt {
                 terms.gtt = self
                     .gtt_total
                     .saturating_sub(self.gtt_used)

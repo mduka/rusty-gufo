@@ -3037,6 +3037,60 @@ fn near_tail_disk_branch_survives_restart() {
     assert_eq!(generate(&mut cold), token);
 }
 
+/// A branch diverging at its own stable boundary shares the prompt target
+/// itself. Within the disk step of an earlier checkpoint, that learned
+/// branch point is still written, so a later branch restores it after a
+/// restart (`SharedStableTargetIsWrittenDespiteDiskStep`, Gufo #2238).
+#[test]
+fn shared_stable_target_is_written_despite_disk_step() {
+    const STABLE: usize = 1600;
+    for in_pass in [false, true] {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let disk = TextRunnerDiskCacheOptions {
+            capacity_bytes: 1 << 24,
+            ..disk_options(temp.path(), 7, 2048)
+        };
+        let seed = iota(3200, 10);
+        let branch = |tail: Token| {
+            let mut prompt = seed[..STABLE].to_vec();
+            prompt.resize(STABLE + 100, tail);
+            prompt
+        };
+        {
+            let runner = Arc::new(FakeRunner {
+                in_pass,
+                max_in_pass_tail: usize::MAX,
+                ..FakeRunner::default()
+            });
+            let pool = disk_pool(&runner, 1, &disk);
+            let mut first = request(&pool, &seed[..1000], options(true, 0));
+            prefill(&mut first);
+            generate(&mut first);
+            first.commit().expect("commit");
+            let mut whole = request(&pool, &seed, options(true, 0));
+            prefill(&mut whole);
+            generate(&mut whole);
+            whole.commit().expect("commit");
+            let mut fork = request(&pool, &branch(9999), options(true, STABLE));
+            assert_eq!(fork.cached_prompt_tokens(), 1000, "in_pass {in_pass}");
+            prefill(&mut fork);
+            generate(&mut fork);
+            fork.commit().expect("commit");
+            pool.flush_disk();
+        }
+        let runner = Arc::new(FakeRunner::default());
+        let pool = disk_pool(&runner, 1, &disk);
+        let mut restored = request(&pool, &branch(8888), options(true, 0));
+        assert!(restored.cache_disk_hit(), "in_pass {in_pass}");
+        assert_eq!(
+            restored.cached_prompt_tokens(),
+            STABLE,
+            "in_pass {in_pass}: the shared stable boundary was refused by the disk step"
+        );
+        restored.invalidate();
+    }
+}
+
 fn window_runner(private_state: bool) -> FakeRunner {
     // Window 6 rows, ring 16, chunks of 4.
     FakeRunner { window_rows: 6, ring_rows: 16, private_state, ..FakeRunner::default() }

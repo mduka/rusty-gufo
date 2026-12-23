@@ -97,6 +97,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
                 .ok_or_else(|| Error::logic("invalid request in batched text advance"))?;
             advances.push(TextRunnerAdvance { state: inner.state_mut()?, token });
         }
+        crate::metrics::metrics().decode_submission_rows.observe(advances.len() as f64);
         let results = self.validated.runner.advance_batch(&mut advances);
         self.note_batch_fallbacks(advances.len());
         let results = results?;
@@ -159,6 +160,7 @@ impl<R: TextModelRunner> TextRunnerPool<R> {
             let (state, sampler) = inner.state_and_sampler()?;
             decodes.push(TextRunnerDecode { state, max_tokens: budget, sampler });
         }
+        crate::metrics::metrics().decode_submission_rows.observe(decodes.len() as f64);
         let steps = self.validated.runner.decode_batch(&mut decodes);
         self.note_batch_fallbacks(decodes.len());
         let steps = steps?;

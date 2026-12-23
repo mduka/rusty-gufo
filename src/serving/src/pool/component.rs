@@ -151,6 +151,17 @@ fn missing_lease() -> Error {
     Error::logic("component cache lease is held by a capture")
 }
 
+/// `PromptPurpose`: a prompt target other requests share
+/// (`shared_checkpoints`) is a learned branch point; disk spacing must not
+/// skip it.
+fn prompt_purpose(shared_checkpoints: &[usize], position: usize) -> SnapshotPurpose {
+    if shared_checkpoints.contains(&position) {
+        SnapshotPurpose::BranchPoint
+    } else {
+        SnapshotPurpose::Continuation
+    }
+}
+
 /// Captures and publishes an intermediate checkpoint at `position`
 /// (`CaptureBoundarySnapshotNow`): copies others depend on compete like
 /// continuation boundaries; the rest give way under pressure.
@@ -599,10 +610,10 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         {
             self.checkpoints.insert(index, target);
         }
-        // Prompt snapshots are retained as continuation boundaries already.
-        if self.checkpoints.binary_search(&position).is_ok() {
-            self.shared_checkpoints.push(position);
-        }
+        // A prompt target is retained as a continuation either way.
+        // Recording it too keeps it a learned branch point, written despite
+        // disk spacing.
+        self.shared_checkpoints.push(position);
         position
     }
 
@@ -734,7 +745,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         let purpose = if self.retain_fallback && complete {
             SnapshotPurpose::Retry
         } else {
-            SnapshotPurpose::Continuation
+            prompt_purpose(&self.shared_checkpoints, tokens)
         };
         self.retain_snapshot = lease.try_reserve_snapshot(
             self.snapshot_bytes,
@@ -942,7 +953,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
             preserve,
             refused: false,
         };
-        let Self { lease, prompt, .. } = self;
+        let Self { lease, prompt, shared_checkpoints, .. } = self;
         if let Some(lease) = lease.as_mut() {
             let _ = (|| -> Result<()> {
                 // A checkpoint captured before it in this step took the
@@ -953,7 +964,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                     capture.bytes,
                     position,
                     preserve,
-                    SnapshotPurpose::Continuation,
+                    prompt_purpose(shared_checkpoints, position),
                     &prompt[..position],
                 );
                 if !capture.refused {
@@ -1037,7 +1048,7 @@ impl<R: TextModelRunner> ComponentRequest<R> {
                         claim,
                         snapshot_position,
                         self.retain_fallback && self.fallback_position == 0,
-                        SnapshotPurpose::Continuation,
+                        prompt_purpose(&self.shared_checkpoints, snapshot_position),
                         &self.snapshot_tokens,
                     )
                 {
@@ -1151,20 +1162,20 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         self.prompt_snapshot_attempted = true;
         self.snapshot_bytes = capture.bytes;
         let payload = capture.snapshot.as_ref().map_or(0, ComponentSnapshot::payload_bytes);
-        let Self { lease, prompt, prefill_offset, .. } = self;
+        let Self { lease, prompt, prefill_offset, shared_checkpoints, .. } = self;
         let retained = match lease.as_mut() {
             Some(lease) => {
                 // Checkpoints captured after it in the step reserved for
                 // themselves. Publication admits under the lease's
-                // reservation, so restore this target's continuation purpose
-                // first. A step whose later pass was cancelled may stop at
-                // the target itself; its capture stays valid.
+                // reservation, so restore this target's own purpose first. A
+                // step whose later pass was cancelled may stop at the target
+                // itself; its capture stays valid.
                 let reserved = capture.snapshot.is_some()
                     && lease.try_reserve_snapshot(
                         capture.bytes,
                         capture.position,
                         capture.preserve,
-                        SnapshotPurpose::Continuation,
+                        prompt_purpose(shared_checkpoints, capture.position),
                         &prompt[..capture.position],
                     );
                 let retained =
@@ -1384,7 +1395,9 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         self.capture_prompt_snapshot(true);
         self.state_reusable = false;
         let runner = self.runner.clone();
-        runner.advance(self.state_mut()?, token)?;
+        let state = self.state_mut()?;
+        crate::metrics::metrics().decode_submission_rows.observe(1.0);
+        runner.advance(state, token)?;
         self.pending_selection = None;
         self.state_reusable = true;
         Ok(())
@@ -1415,7 +1428,9 @@ impl<R: TextModelRunner> ComponentRequest<R> {
         let runner = self.runner.clone();
         let Self { lease, sampler, .. } = self;
         let lease = lease.as_mut().ok_or_else(missing_lease)?;
-        let step = runner.decode_step(lease.state_mut()?, max_tokens, sampler)?;
+        let state = lease.state_mut()?;
+        crate::metrics::metrics().decode_submission_rows.observe(1.0);
+        let step = runner.decode_step(state, max_tokens, sampler)?;
         self.record_step(&step, max_tokens)?;
         Ok(step)
     }

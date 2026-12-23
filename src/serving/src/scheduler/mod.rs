@@ -322,6 +322,9 @@ struct RequestShared {
     live_cached_prompt_tokens: AtomicUsize,
     live_prefill_tokens: AtomicUsize,
     live_generated_tokens: AtomicUsize,
+    live_draft_rounds: AtomicUsize,
+    live_draft_tokens: AtomicUsize,
+    live_draft_accepted_tokens: AtomicUsize,
     /// The `f64` bits of the timed prefill and decode work already added to
     /// the session's counters; `/slots` reads them too. Only the scheduler
     /// thread writes them.
@@ -486,6 +489,34 @@ impl<R: TextModelRunner> Work<R> {
             self.result.decode_ms,
             slot.map(|slot| &slot.decode_seconds),
         );
+    }
+
+    /// Adds one decode step's speculative counts to the request's result,
+    /// to the copies `/slots` reads, and to the aggregate and session
+    /// counters, so all of them advance while the request runs
+    /// (`RecordDecodeStepDrafts`).
+    fn record_decode_step_drafts(&mut self, step: &TextDecodeStep) {
+        let result = &mut self.result;
+        result.draft_rounds += step.draft_rounds;
+        result.draft_tokens += step.draft_tokens;
+        result.draft_accepted_tokens += step.draft_accepted_tokens;
+        result.lookup_tokens += step.lookup_tokens;
+        result.lookup_accepted_tokens += step.lookup_accepted_tokens;
+        let shared = &self.shared;
+        shared.live_draft_rounds.store(result.draft_rounds, Ordering::Relaxed);
+        shared.live_draft_tokens.store(result.draft_tokens, Ordering::Relaxed);
+        shared.live_draft_accepted_tokens.store(result.draft_accepted_tokens, Ordering::Relaxed);
+        metrics::record_draft_metrics(
+            step.draft_rounds,
+            step.draft_tokens,
+            step.draft_accepted_tokens,
+            step.lookup_tokens,
+            step.lookup_accepted_tokens,
+        );
+        if let Some(slot) = &self.slot_metrics {
+            slot.draft_tokens.add(step.draft_tokens as u64);
+            slot.draft_accepted_tokens.add(step.draft_accepted_tokens as u64);
+        }
     }
 
     fn runner(&mut self) -> Result<&mut PoolRequest<R>> {

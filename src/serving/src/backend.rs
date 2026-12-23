@@ -224,6 +224,11 @@ pub struct SessionState {
     /// counted by the session's `/metrics` series.
     pub prefill_ms: f64,
     pub decode_ms: f64,
+    /// Speculative verification rounds and proposed and accepted draft
+    /// tokens of the current request so far, as its log line reports them.
+    pub draft_rounds: usize,
+    pub draft_tokens: usize,
+    pub draft_accepted_tokens: usize,
 }
 
 /// Sessions sharing their demand-mapped state (Gufo #715), when they do

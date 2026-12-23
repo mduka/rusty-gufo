@@ -1,4 +1,4 @@
-//! Port of Gufo 0.39.0's `tests/serving/metrics/metrics_golden_test.cpp`:
+//! Port of Gufo 0.44.0's `tests/serving/metrics/metrics_golden_test.cpp`:
 //! the text server's `/metrics` scraped after each recorded step equals
 //! Gufo's golden (`tests/fixtures/metrics/text_server.golden`) byte for byte,
 //! once rusty-gufo's own families ([`OWN_FAMILIES`]) are taken out; those are
@@ -166,6 +166,8 @@ fn text_server_metrics_match_the_golden() {
     slots[1].prefill_seconds.add(0.5);
     slots[1].generated_tokens.add(3);
     slots[1].decode_seconds.add(0.25);
+    slots[1].draft_tokens.add(8);
+    slots[1].draft_accepted_tokens.add(6);
     section("two session slots, the second used");
     assert_eq!(metrics().slots(1).len(), 1);
 

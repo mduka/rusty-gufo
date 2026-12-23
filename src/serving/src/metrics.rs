@@ -221,6 +221,8 @@ pub struct SlotMetrics {
     pub prefill_seconds: FloatCounter,
     pub generated_tokens: Counter,
     pub decode_seconds: FloatCounter,
+    pub draft_tokens: Counter,
+    pub draft_accepted_tokens: Counter,
 }
 
 /// The families of [`SlotMetrics`] and the series created so far.
@@ -229,6 +231,8 @@ struct Slots {
     prefill_seconds: FloatCounterFamily,
     generated_tokens: CounterFamily,
     decode_seconds: FloatCounterFamily,
+    draft_tokens: CounterFamily,
+    draft_accepted_tokens: CounterFamily,
     created: Mutex<Vec<SlotMetrics>>,
 }
 
@@ -243,6 +247,7 @@ const REQUEST_TOKEN_COUNTS: [f64; 21] = [
     16384.0, 32768.0, 65536.0, 131072.0, 262144.0, 524288.0, 1048576.0,
 ];
 const COMPLETION_COUNTS: [f64; 1] = [1.0];
+const DECODE_ROWS: [f64; 11] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 16.0, 32.0, 64.0];
 
 /// The text server's metrics (`TextMetrics`). Schedulers add their own
 /// deltas to the request gauges, so a draining scheduler and its
@@ -271,6 +276,11 @@ pub struct TextMetrics {
     pub e2e_request_seconds: Histogram,
     pub time_per_output_token_seconds: Histogram,
     pub inter_token_seconds: Histogram,
+    /// Rows per runner decode call: one for each single-request call
+    /// (`advance`, serial fallback included, or a multi-token
+    /// `decode_step`), the submitted rows for each `advance_batch` or
+    /// `decode_batch` call, failed calls included.
+    pub decode_submission_rows: Histogram,
     pub request_prefill_seconds: Histogram,
     pub request_decode_seconds: Histogram,
     pub request_prompt_tokens: Histogram,
@@ -305,6 +315,8 @@ impl TextMetrics {
                 prefill_seconds: slots.prefill_seconds.add(&labels),
                 generated_tokens: slots.generated_tokens.add(&labels),
                 decode_seconds: slots.decode_seconds.add(&labels),
+                draft_tokens: slots.draft_tokens.add(&labels),
+                draft_accepted_tokens: slots.draft_accepted_tokens.add(&labels),
             });
         }
         created[..count].to_vec()
@@ -388,6 +400,11 @@ impl TextMetrics {
             "gufo_inter_token_latency_seconds",
             "Time between consecutive generated tokens within a request",
             &TOKEN_LATENCY_SECONDS,
+        );
+        let decode_submission_rows = m.histogram(
+            "gufo_decode_submission_rows",
+            "Rows submitted per text runner decode call, including failed calls",
+            &DECODE_ROWS,
         );
         let request_prefill_seconds = m.histogram(
             "gufo_request_prefill_time_seconds",
@@ -543,6 +560,14 @@ impl TextMetrics {
                 "gufo_slot_decode_seconds_total",
                 "Timed decode work of each session's requests",
             ),
+            draft_tokens: m.counter_family(
+                "gufo_slot_draft_tokens_total",
+                "Draft tokens proposed by each session",
+            ),
+            draft_accepted_tokens: m.counter_family(
+                "gufo_slot_draft_accepted_tokens_total",
+                "Draft tokens accepted by each session",
+            ),
             created: Mutex::new(Vec::new()),
         };
         Self {
@@ -569,6 +594,7 @@ impl TextMetrics {
             e2e_request_seconds,
             time_per_output_token_seconds,
             inter_token_seconds,
+            decode_submission_rows,
             request_prefill_seconds,
             request_decode_seconds,
             request_prompt_tokens,
@@ -597,6 +623,24 @@ pub fn metrics() -> &'static TextMetrics {
     &TEXT_METRICS
 }
 
+/// Adds speculative work to the aggregate counters: the scheduler once per
+/// decode step, other backends once when a request ends
+/// (`RecordDraftMetrics`).
+pub fn record_draft_metrics(
+    rounds: usize,
+    tokens: usize,
+    accepted: usize,
+    lookup_tokens: usize,
+    lookup_accepted: usize,
+) {
+    let m = metrics();
+    m.draft_rounds.add(rounds as u64);
+    m.draft_tokens.add(tokens as u64);
+    m.draft_accepted_tokens.add(accepted as u64);
+    m.lookup_tokens.add(lookup_tokens as u64);
+    m.lookup_accepted_tokens.add(lookup_accepted as u64);
+}
+
 /// Adds one finished request to the request totals and speed gauges. The
 /// scheduler calls this when a request ends, whether or not its client reads
 /// the result; failed requests are not added.
@@ -606,11 +650,6 @@ pub fn record_request_metrics(result: &GenerationResult) {
     m.prompt_seconds.add(result.prefill_ms / 1000.0);
     m.gen_seconds.add(result.decode_ms / 1000.0);
     m.max_sequence_tokens.observe((result.prompt_tokens + result.completion_tokens) as u64);
-    m.draft_rounds.add(result.draft_rounds as u64);
-    m.draft_tokens.add(result.draft_tokens as u64);
-    m.draft_accepted_tokens.add(result.draft_accepted_tokens as u64);
-    m.lookup_tokens.add(result.lookup_tokens as u64);
-    m.lookup_accepted_tokens.add(result.lookup_accepted_tokens as u64);
     let prompt_per_second = prefill_tokens_per_second(result);
     let generated_per_second = if result.decode_ms > 0.0 && result.completion_tokens > 0 {
         result.completion_tokens as f64 / (result.decode_ms / 1000.0)
@@ -642,6 +681,13 @@ pub fn record_server_metrics(result: &GenerationResult) {
     let m = metrics();
     m.prompt_tokens.add(prompt_tokens as u64);
     m.gen_tokens.add(result.completion_tokens as u64);
+    record_draft_metrics(
+        result.draft_rounds,
+        result.draft_tokens,
+        result.draft_accepted_tokens,
+        result.lookup_tokens,
+        result.lookup_accepted_tokens,
+    );
     record_request_metrics(result);
 }
 

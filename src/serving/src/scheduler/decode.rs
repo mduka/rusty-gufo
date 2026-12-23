@@ -60,11 +60,7 @@ impl<R: TextModelRunner> Worker<R> {
         let remaining =
             work.token_limit - work.result.tokens.len() + usize::from(work.preview_token.is_some());
         let step = work.runner()?.decode_step(remaining)?;
-        work.result.draft_rounds += step.draft_rounds;
-        work.result.draft_tokens += step.draft_tokens;
-        work.result.draft_accepted_tokens += step.draft_accepted_tokens;
-        work.result.lookup_tokens += step.lookup_tokens;
-        work.result.lookup_accepted_tokens += step.lookup_accepted_tokens;
+        work.record_decode_step_drafts(&step);
         check_preview_result(work, &step)?;
         for selection in &step.selections {
             if !self.publish_decoded_selection(work, selection) {
@@ -364,11 +360,7 @@ impl<R: TextModelRunner> Worker<R> {
                         "serial-fallback".into()
                     };
             }
-            work.result.draft_rounds += step.draft_rounds;
-            work.result.draft_tokens += step.draft_tokens;
-            work.result.draft_accepted_tokens += step.draft_accepted_tokens;
-            work.result.lookup_tokens += step.lookup_tokens;
-            work.result.lookup_accepted_tokens += step.lookup_accepted_tokens;
+            work.record_decode_step_drafts(&step);
             if let Err(failure) = check_preview_result(work, &step) {
                 self.complete_failure(work, failure);
                 continue;

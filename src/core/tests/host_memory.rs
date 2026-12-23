@@ -647,6 +647,51 @@ fn snapshot_ceiling_budgets_state_where_charged() {
         "without GTT figures the cgroup and host terms decide"
     );
 
+    // A Kubernetes pod (Gufo #2159): memory.max = 93 GiB, /proc/meminfo the
+    // host's, 20 GiB of GTT with 15.6 GiB used by session state. A heap that
+    // small leaves the caches in pinned and managed host memory, which the
+    // GTT figures do not count, so free GTT does not bound them.
+    let mut pod = HostMemorySample {
+        available: 102 * GIB,
+        total: 128 * GIB,
+        cgroup_limit: 93 * GIB,
+        cgroup_available: 92 * GIB,
+        gtt_total: 20 * GIB,
+        gtt_used: 15613 * MIB,
+        gtt_charged: Some(false),
+        ..HostMemorySample::default()
+    };
+    assert_eq!(
+        pod.ceiling_terms(RESERVE).gtt,
+        u64::MAX,
+        "with the host's /proc/meminfo free GTT does not bound host memory"
+    );
+    assert!(
+        pod.snapshot_ceiling_bytes() == 92 * GIB - RESERVE && pod.pinnable_bytes() == 92 * GIB,
+        "the pod's caches get its cgroup room"
+    );
+    pod.gtt_charged = None;
+    pod.outstanding = 4 * GIB;
+    assert_eq!(
+        pod.snapshot_ceiling_bytes(),
+        92 * GIB - RESERVE - 4 * GIB,
+        "until the charge is measured, state comes off the cgroup room"
+    );
+    // GTT that covers host memory (within the background floor) makes the
+    // caches device pages, which GTT counts: free GTT bounds them again.
+    let mut covered = HostMemorySample { gtt_total: 120 * GIB, gtt_used: 110 * GIB, ..pod };
+    assert!(
+        covered.ceiling_terms(RESERVE).gtt == 10 * GIB - RESERVE - 4 * GIB
+            && covered.snapshot_ceiling_bytes() == 10 * GIB - RESERVE - 4 * GIB,
+        "where the heap covers host memory free GTT bounds the caches"
+    );
+    covered.total = 0;
+    assert_eq!(
+        covered.ceiling_terms(RESERVE).gtt,
+        10 * GIB - RESERVE - 4 * GIB,
+        "without MemTotal the GTT term stays"
+    );
+
     // A 96 GiB carve-out holds session state in VRAM: GTT headroom bounds
     // the ceiling but takes no state, and the host term stays.
     let carve = HostMemorySample {

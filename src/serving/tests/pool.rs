@@ -53,6 +53,13 @@ fn stats() -> Stats {
     Arc::default()
 }
 
+/// Tests that run decode calls take this: `gufo_decode_submission_rows` is
+/// the process's, and [`decode_submission_rows`] checks its exact increase.
+fn decode_serial() -> MutexGuard<'static, ()> {
+    static SERIAL: Mutex<()> = Mutex::new(());
+    SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// What a checkpoint restores besides the adapter's rows.
 #[derive(Debug, Clone, Default)]
 struct FakeFrontier {
@@ -205,6 +212,7 @@ impl TextModelRunner for FakeRunner {
             TextExecutionPlan::SERIAL,
             TextExecutionPlan::batched(2),
             TextExecutionPlan::batched(4),
+            TextExecutionPlan::batched(8),
         ]
     }
 
@@ -349,6 +357,7 @@ fn stable_prefix(tokens: usize) -> AcquireOptions<NoPromptContext> {
 
 #[test]
 fn bounded_prefill_decode_and_prefix_reuse() {
+    let _serial = decode_serial();
     let stats = stats();
     let pool = pool(FakeRunner::new(&stats), 1);
     assert_eq!(pool.descriptor().model_id, "fake-model", "pool exposes the validated runner");
@@ -521,6 +530,7 @@ fn request_binds_and_clears_cancellation() {
 /// without a new fallback does neither.
 #[test]
 fn a_batch_fallback_is_logged_and_counted_once() {
+    let _serial = decode_serial();
     let stats = stats();
     let runner = FakeRunner::new(&stats);
     let fallbacks = Arc::clone(&runner.fallbacks);
@@ -555,6 +565,7 @@ fn a_batch_fallback_is_logged_and_counted_once() {
 
 #[test]
 fn batched_advance_preserves_independent_requests() {
+    let _serial = decode_serial();
     let stats = stats();
     let pool = pool(FakeRunner::new(&stats), 2);
     let mut first = pool.acquire(vec![1]).expect("acquire");
@@ -585,6 +596,60 @@ fn batched_advance_preserves_independent_requests() {
     );
     first.invalidate();
     second.invalidate();
+}
+
+/// Gufo's `TestDecodeSubmissionRows`: each runner decode call observes the
+/// rows it submits once, bucketed by the rows and not by the plan's width.
+#[test]
+fn decode_submission_rows() {
+    let _serial = decode_serial();
+    const NAME: &str = "gufo_decode_submission_rows";
+    let sample = |series: String| -> f64 {
+        gufo_serve::metrics::sample(&series)
+            .and_then(|value| value.parse().ok())
+            .expect("the histogram renders")
+    };
+    let count = || sample(format!("{NAME}_count"));
+    let sum = || sample(format!("{NAME}_sum"));
+    let bucket = |limit: usize| sample(format!("{NAME}_bucket{{le=\"{limit}\"}}"));
+    let (count_before, sum_before) = (count(), sum());
+    let (singles, small, total) = (bucket(1), bucket(4), bucket(8));
+
+    let stats = stats();
+    let pool = pool(FakeRunner::sized(&stats, 1024), 8);
+    let plan = pool.select_decode_plan(8).expect("plan");
+    let mut prompt: Token = 0;
+    for width in [8, 8, 4, 1] {
+        let mut requests: Vec<_> = (0..width)
+            .map(|_| {
+                prompt += 1;
+                pool.acquire(vec![prompt]).expect("acquire")
+            })
+            .collect();
+        for request in &mut requests {
+            assert!(
+                request.prefill(1).expect("prefill").decode_ready
+                    && !request.select_next().expect("select").stop,
+                "row ready to advance"
+            );
+        }
+        if width == 1 {
+            requests[0].advance().expect("advance");
+        } else {
+            // The four-row submission also uses the width-eight plan.
+            let mut rows: Vec<_> = requests.iter_mut().collect();
+            let results = pool.advance_batch(&mut rows, &plan).expect("advance batch");
+            assert!(results.iter().all(|r| r.is_ok()));
+        }
+    }
+    assert!(
+        count() - count_before == 4.0 && sum() - sum_before == 21.0,
+        "count each advance once and sum the rows submitted to the runner"
+    );
+    assert!(
+        bucket(1) - singles == 1.0 && bucket(4) - small == 2.0 && bucket(8) - total == 4.0,
+        "bucket submitted rows independently of the plan width"
+    );
 }
 
 #[test]
@@ -678,6 +743,7 @@ fn concurrent_sessions_capture_checkpoints_on_a_worker() {
 /// with Gufo's schema.
 #[test]
 fn commit_reports_the_component_cache() {
+    let _serial = decode_serial();
     let stats = stats();
     let pool = pool(FakeRunner::new(&stats), 1);
     let mut request = pool.acquire(vec![1, 2, 3, 4, 5]).expect("acquire");

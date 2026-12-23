@@ -294,7 +294,7 @@ fn request_totals_do_not_need_a_consumer() {
             after.draft_rounds - before.draft_rounds == 2
                 && after.draft_tokens - before.draft_tokens == 7
                 && after.draft_accepted_tokens - before.draft_accepted_tokens == 5,
-            "draft totals count at completion: {after:?} {before:?}"
+            "draft totals count once without a consumer: {after:?} {before:?}"
         );
     }
 }
@@ -549,6 +549,8 @@ fn nearly_equal(left: f64, right: f64) -> bool {
 #[test]
 fn model_owned_batch_metrics() {
     let _serial = serial();
+    const ROWS: &str = "gufo_decode_submission_rows";
+    let rows_before = histogram(ROWS).1;
     for actual_width in [1, 2] {
         let before = metrics::snapshot();
         metrics::metrics().slots(2);
@@ -557,6 +559,11 @@ fn model_owned_batch_metrics() {
                 + slot_sample("gufo_slot_generated_tokens_total", 1)
         };
         let slot_before = slot_tokens();
+        let slot_drafts = || {
+            slot_sample("gufo_slot_draft_tokens_total", 0)
+                + slot_sample("gufo_slot_draft_tokens_total", 1)
+        };
+        let slot_drafts_before = slot_drafts();
         let control = FakeControl::with_gate(
             Config {
                 multi_token_decode: true,
@@ -580,10 +587,67 @@ fn model_owned_batch_metrics() {
             after.prompt_tokens - before.prompt_tokens == 2
                 && after.generated_tokens - before.generated_tokens == 24
                 && after.draft_rounds - before.draft_rounds == 8
-                && slot_tokens() - slot_before == 24.0,
+                && slot_tokens() - slot_before == 24.0
+                && slot_drafts() - slot_drafts_before
+                    == (after.draft_tokens - before.draft_tokens) as f64,
             "speculative batches and HTTP completion count each token once"
         );
     }
+    // Two requests, four multi-token steps each, for both runner widths.
+    assert_eq!(
+        histogram(ROWS).1 - rows_before,
+        16.0,
+        "multi-token decode counts one row per request per step"
+    );
+}
+
+/// The decode submissions of Gufo's `TestQueuedAndPrefillCancellation`: a
+/// cancelled queued request submits nothing.
+#[test]
+fn queued_cancellation_adds_no_decode_submission() {
+    let _serial = serial();
+    const ROWS: &str = "gufo_decode_submission_rows";
+    let before = histogram(ROWS).0;
+    let control = FakeControl::with_gate(Config::default(), |g| g.block_advance_label = Some(1));
+    let scheduler = scheduler(&control, 1);
+    let mut active = submit(&scheduler, &[1, 10], 2);
+    control.wait_for_advance(1);
+    let mut queued = submit(&scheduler, &[2, 20], 1);
+    queued.cancel();
+    control.release_advance();
+    assert!(!wait(&mut active).cancelled, "active request completes normally");
+    assert!(wait(&mut queued).cancelled, "queued request cancellation is reported");
+    assert_eq!(histogram(ROWS).0 - before, 2, "queued cancellation adds no decode submission");
+}
+
+/// The decode submissions of Gufo's `TestFourResidentRequestsMakeProgress`.
+#[test]
+fn serial_fallback_counts_each_runner_call() {
+    let _serial = serial();
+    const ROWS: &str = "gufo_decode_submission_rows";
+    let before = histogram(ROWS).0;
+    let control = FakeControl::new(Config::default());
+    let scheduler = scheduler(&control, 4);
+    let mut requests: Vec<SchedulerRequest> =
+        (1..=4).map(|label| submit(&scheduler, &[label, label + 10], 3)).collect();
+    for request in &mut requests {
+        assert_eq!(wait(request).execution_plan, "serial-fallback");
+    }
+    assert_eq!(histogram(ROWS).0 - before, 12, "serial fallback counts each scalar runner call");
+}
+
+/// The decode submissions of Gufo's
+/// `TestRunnerFailureInvalidatesAndDoesNotPoisonReplacement`.
+#[test]
+fn a_failed_advance_counts_as_one_submission() {
+    let _serial = serial();
+    const ROWS: &str = "gufo_decode_submission_rows";
+    let before = histogram(ROWS).0;
+    let control = FakeControl::with_gate(Config::default(), |g| g.throw_advance_label = Some(9));
+    let scheduler = scheduler(&control, 1);
+    let failure = submit(&scheduler, &[9, 90], 2).wait(None).expect_err("runner failure");
+    assert_eq!(failure.message(), "injected scheduler runner failure");
+    assert_eq!(histogram(ROWS).0 - before, 1, "a failed advance still counts as one submission");
 }
 
 /// Gufo's `TestSessionMetrics`: each session counts its own request's
@@ -696,4 +760,79 @@ fn session_seconds_live_and_on_failure() {
              omit it"
         );
     }
+}
+
+/// Gufo's `TestSessionDraftsLive` (Gufo #2148): draft counts advance per
+/// decode step in `/slots`, in the session counters and in the aggregate
+/// counters, and end equal to the result's.
+#[test]
+fn session_drafts_live() {
+    let _serial = serial();
+    // The fake drafts three tokens per step; block in the second step.
+    let control = FakeControl::with_gate(
+        Config {
+            incremental_prefill: false,
+            multi_token_decode: true,
+            prefix_reuse: false,
+            ..Config::default()
+        },
+        |g| {
+            g.block_advance_label = Some(1);
+            g.block_advance_at = 3;
+        },
+    );
+    let scheduler = scheduler(&control, 1);
+    let slot = || {
+        (
+            slot_sample("gufo_slot_draft_tokens_total", 0),
+            slot_sample("gufo_slot_draft_accepted_tokens_total", 0),
+        )
+    };
+    let slot_before = slot();
+    let before = metrics::snapshot();
+
+    let mut request = submit(&scheduler, &[1], 5);
+    control.wait_for_advance(1);
+    let live = scheduler.session_states()[0].clone();
+    let slot_live = slot();
+    let during = metrics::snapshot();
+    assert!(
+        live.processing
+            && live.draft_rounds == 1
+            && live.draft_tokens == 4
+            && live.draft_accepted_tokens == 3,
+        "/slots reports the running request's draft totals: {live:?}"
+    );
+    assert!(
+        during.draft_rounds - before.draft_rounds == 1
+            && during.draft_tokens - before.draft_tokens == 4
+            && during.draft_accepted_tokens - before.draft_accepted_tokens == 3
+            && slot_live.0 - slot_before.0 == 4.0
+            && slot_live.1 - slot_before.1 == 3.0,
+        "draft counters advance before the request ends"
+    );
+    control.release_advance();
+    let result = wait(&mut request);
+
+    let slot_after = slot();
+    let after = metrics::snapshot();
+    assert!(
+        result.draft_rounds == 2
+            && result.draft_tokens == 7
+            && result.draft_accepted_tokens == 5
+            && after.draft_rounds - before.draft_rounds == 2
+            && after.draft_tokens - before.draft_tokens == 7
+            && after.draft_accepted_tokens - before.draft_accepted_tokens == 5
+            && slot_after.0 - slot_before.0 == 7.0
+            && slot_after.1 - slot_before.1 == 5.0,
+        "live draft counters end at the request's totals"
+    );
+    let idle = scheduler.session_states()[0].clone();
+    assert!(
+        !idle.processing
+            && idle.draft_rounds == 0
+            && idle.draft_tokens == 0
+            && idle.draft_accepted_tokens == 0,
+        "idle sessions report no draft counts"
+    );
 }

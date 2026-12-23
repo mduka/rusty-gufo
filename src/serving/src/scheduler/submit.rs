@@ -164,6 +164,11 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
                     },
                     prefill_ms: f64::from_bits(request.live_prefill_ms.load(Ordering::Relaxed)),
                     decode_ms: f64::from_bits(request.live_decode_ms.load(Ordering::Relaxed)),
+                    draft_rounds: request.live_draft_rounds.load(Ordering::Relaxed),
+                    draft_tokens: request.live_draft_tokens.load(Ordering::Relaxed),
+                    draft_accepted_tokens: request
+                        .live_draft_accepted_tokens
+                        .load(Ordering::Relaxed),
                 }
             })
             .collect()
@@ -294,6 +299,9 @@ impl<R: TextModelRunner> TextGenerationScheduler<R> {
             live_cached_prompt_tokens: AtomicUsize::new(0),
             live_prefill_tokens: AtomicUsize::new(0),
             live_generated_tokens: AtomicUsize::new(0),
+            live_draft_rounds: AtomicUsize::new(0),
+            live_draft_tokens: AtomicUsize::new(0),
+            live_draft_accepted_tokens: AtomicUsize::new(0),
             live_prefill_ms: AtomicU64::new(0),
             live_decode_ms: AtomicU64::new(0),
         });
