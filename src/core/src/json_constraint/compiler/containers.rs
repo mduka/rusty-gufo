@@ -410,6 +410,7 @@ impl<'a> Compiler<'a> {
             suffix = [self.optional(first)?, tail];
         }
         let mut members = Vec::new();
+        let mut names = Vec::new();
         let mut required_at = Vec::new();
         for (key, value) in self.members(properties) {
             self.count_strings(key)?;
@@ -419,12 +420,66 @@ impl<'a> Compiler<'a> {
             if keywords && !is_identifier(key) {
                 return Err(invalid("property name cannot be written as a keyword argument"));
             }
+            names.push(key);
             let name = self.key_literal(key, keywords)?;
             let ws = if keywords { self.seq(vec![])? } else { self.ws };
             let body = self.visit(value, depth + 1)?;
             members.push(self.seq(vec![name, ws, byte(assign), ws, body])?);
         }
+        if self.values.any_order_root && depth == 0 && closed && !keywords {
+            let inner = self.any_order_members(&members, &names, &required)?;
+            return self.braces(inner, keywords);
+        }
         self.object_members(&members, &required_at, suffix, keywords)
+    }
+
+    /// A closed object's members in any order, each at most once, the
+    /// required ones all present (`AnyOrderMembers`): one member, then the
+    /// others each after a comma. Up to 10 members the subsets are rules
+    /// shared by every first member; wider objects use request-local
+    /// argument sets (one without each first member).
+    fn any_order_members(
+        &mut self,
+        members: &[u32],
+        names: &[&str],
+        required: &BTreeSet<&str>,
+    ) -> Result<u32, SchemaError> {
+        let n = members.len();
+        let mut later = Vec::with_capacity(n);
+        for (&name, &member) in names.iter().zip(members) {
+            later.push((name.to_owned(), self.seq(vec![self.ws, byte(b','), self.ws, member])?));
+        }
+        let mut choices: Rule = Vec::new();
+        if required.is_empty() {
+            choices.push(Vec::new());
+        }
+        if n > 10 {
+            for (i, &member) in members.iter().enumerate() {
+                let mut rest = later.clone();
+                rest.remove(i);
+                let needed: BTreeSet<String> = required
+                    .iter()
+                    .filter(|&&name| name != names[i])
+                    .map(|&name| name.to_owned())
+                    .collect();
+                choices.push(vec![member, self.arguments(&rest, &needed, &BTreeSet::new())?]);
+            }
+            return self.new_rule(choices);
+        }
+        let needed = names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| required.contains(*name))
+            .fold(0_u32, |mask, (i, _)| mask | (1 << i));
+        let requirements = BTreeSet::from([needed]);
+        let mut suffixes = BTreeMap::new();
+        for (i, &member) in members.iter().enumerate() {
+            choices.push(vec![
+                member,
+                self.native_suffix(&later, &requirements, 1 << i, &mut suffixes)?,
+            ]);
+        }
+        self.new_rule(choices)
     }
 
     /// The members of an object after its `{`, then `suffix`: index 0 of a

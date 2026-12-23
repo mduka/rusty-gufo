@@ -4,7 +4,7 @@
 use gufo_core::json_constraint::{ToolFormat, ToolSyntax};
 use gufo_core::text::{
     ChatRequest, Error, InitialOutputState, PromptContext, ReasoningMarkup, ReasoningTags, Result,
-    TextPreparedPrompt, Token,
+    TextPreparedPrompt, Token, ToolDialect,
 };
 
 pub trait Tokenizer: Send + Sync {
@@ -84,6 +84,15 @@ pub trait PromptFormat<C: PromptContext>: Send + Sync {
 
     fn tool_format(&self) -> ToolFormat {
         ToolFormat::Json
+    }
+
+    /// The model's own dialect, for a call syntax [`Self::tool_format`] has
+    /// no built-in format for (`TextModelRunner::ToolDialectId`, which
+    /// NemoChonk's runner overrides with its registered dialect's identity):
+    /// the runner hands it to the server
+    /// ([`TextModelRunner::tool_dialect`](gufo_core::text::TextModelRunner::tool_dialect)).
+    fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+        None
     }
 
     fn tool_grammar_syntax(&self, _request: &ChatRequest) -> Option<ToolSyntax> {

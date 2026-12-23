@@ -801,6 +801,7 @@ fn raw_syntax() -> ToolSyntax {
             bare_keys: true,
             whitespace: false,
             sorted_keys: true,
+            any_order_root: false,
             keyword_root: false,
         },
         ..ToolSyntax::default()

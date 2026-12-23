@@ -228,6 +228,10 @@ pub struct ValueSyntax {
     pub whitespace: bool,
     /// Object members in sorted key order instead of schema order.
     pub sorted_keys: bool,
+    /// The root object of a closed schema (a tool's parameters) with its
+    /// members in any order, each at most once, instead of schema order:
+    /// for models that write arguments in their own order (Gufo #2176).
+    pub any_order_root: bool,
     /// The root object as keyword arguments, `k='v', n=3`, without braces.
     /// Root strings, booleans and null may also use Python's spelling;
     /// nested values stay JSON. Property names must be identifiers.
@@ -242,6 +246,7 @@ impl Default for ValueSyntax {
             bare_keys: false,
             whitespace: true,
             sorted_keys: false,
+            any_order_root: false,
             keyword_root: false,
         }
     }
@@ -382,6 +387,7 @@ impl ToolFormat {
                     bare_keys: true,
                     whitespace: false,
                     sorted_keys: true,
+                    any_order_root: false,
                     keyword_root: false,
                 },
                 ..ToolSyntax::default()

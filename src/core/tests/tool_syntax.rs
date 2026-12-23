@@ -1,8 +1,8 @@
 //! Provider-described call syntaxes (upstream's `TestProviderToolSyntax`,
 //! `TestProviderReasoningMarkup`, `TestProviderTaggedSyntax`, Gufo #1303's
-//! `TestProviderCallListAndKeywordSyntax` and Gufo #2141's
-//! `TestToolSyntaxWithoutClose` in
-//! `tests/core/json_constraint_test.cpp`).
+//! `TestProviderCallListAndKeywordSyntax`, Gufo #2141's
+//! `TestToolSyntaxWithoutClose` and Gufo #2176's `TestAnyOrderRootArguments`
+//! in `tests/core/json_constraint_test.cpp`).
 
 #![allow(clippy::unwrap_used)]
 
@@ -66,11 +66,85 @@ fn ledger_syntax() -> ToolSyntax {
             bare_keys: true,
             whitespace: false,
             sorted_keys: true,
+            any_order_root: false,
             keyword_root: false,
         },
         reasoning_header: true,
         ..ToolSyntax::default()
     }
+}
+
+/// `any_order_root`: a closed root object's members in any order, each
+/// once, with its required members; nested objects keep schema order.
+/// Narrow (subset rules) and wide (argument sets, more than 10 members)
+/// objects (Gufo #2176's `TestAnyOrderRootArguments`).
+#[test]
+fn any_order_root_arguments() {
+    let _serial = serial();
+    let mut syntax = ToolSyntax {
+        open: "[TOOL_CALLS]".into(),
+        name_suffix: "[ARGS]".into(),
+        name_delimiters: "<".into(),
+        ..ToolSyntax::default()
+    };
+    syntax.values.any_order_root = true;
+    let narrow = parse(
+        r#"{"type":"object","properties":{
+        "action":{"type":"string","enum":["update"]},
+        "status":{"type":"string","enum":["pending","completed"]},
+        "id":{"type":"integer"},
+        "meta":{"type":"object","properties":{"a":{"type":"integer"},
+          "b":{"type":"integer"}},"additionalProperties":false}},
+        "required":["action","id"],"additionalProperties":false}"#,
+    );
+    let p = parameters(&narrow, false, &syntax);
+    assert!(accepts(&p, r#"{"action": "update", "id": 1}"#));
+    assert!(accepts(&p, r#"{"id": 1, "action": "update"}"#));
+    assert!(accepts(&p, r#"{"action": "update", "id": 1, "status": "completed"}"#));
+    assert!(accepts(&p, r#"{"status": "pending", "id": 2, "action": "update"}"#));
+    assert!(accepts(&p, r#"{"meta": {"a": 1, "b": 2}, "id": 1, "action": "update"}"#));
+    assert!(!accepts(&p, r#"{"meta": {"b": 2, "a": 1}, "id": 1, "action": "update"}"#));
+    assert!(!accepts(&p, r#"{"action": "update"}"#));
+    assert!(!accepts(&p, r#"{"action": "update", "id": 1, "id": 2}"#));
+    assert!(!accepts(&p, r#"{"action": "update", "id": 1,}"#));
+    assert!(!accepts(&p, r#"{, "action": "update", "id": 1}"#));
+    assert!(!accepts(&p, r#"{"action": "update", "id": 1, "x": 0}"#));
+    // 12 members (as #641's todo tool): argument sets.
+    let names = [
+        "action",
+        "subject",
+        "description",
+        "activeForm",
+        "status",
+        "blockedBy",
+        "addBlockedBy",
+        "removeBlockedBy",
+        "owner",
+        "metadata",
+        "id",
+        "includeDeleted",
+    ];
+    let properties: Vec<String> =
+        names.iter().map(|name| format!(r#""{name}":{{"type":"integer"}}"#)).collect();
+    let wide = parse(&format!(
+        r#"{{"type":"object","properties":{{{}}},
+        "required":["action"],"additionalProperties":false}}"#,
+        properties.join(",")
+    ));
+    let w = parameters(&wide, false, &syntax);
+    assert!(accepts(&w, r#"{"action": 1, "id": 1, "status": 2}"#));
+    assert!(accepts(&w, r#"{"status": 2, "action": 1}"#));
+    assert!(accepts(&w, r#"{"includeDeleted": 0, "subject": 3, "action": 1}"#));
+    assert!(!accepts(&w, r#"{"id": 1, "status": 2}"#));
+    assert!(!accepts(&w, r#"{"action": 1, "id": 1, "id": 1}"#));
+    assert!(!accepts(&w, r#"{}"#));
+    // Without the flag, optional members in schema order, as before: id
+    // (declared after status) cannot precede it.
+    let mut ordered = syntax.clone();
+    ordered.values.any_order_root = false;
+    let o = parameters(&wide, false, &ordered);
+    assert!(accepts(&o, r#"{"action": 1, "status": 2, "id": 1}"#));
+    assert!(!accepts(&o, r#"{"action": 1, "id": 1, "status": 2}"#));
 }
 
 #[test]

@@ -564,6 +564,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn mxfp4_tensors_open() {
+        // GGML type 39 (Gufo #2176): 32 values per 17-byte block, so a
+        // reader sizes the tensor and accepts its data; a partial block along
+        // the first dimension is still refused.
+        let bytes = image(&[], &[("w", &[64, 3], 39, 0)], 6 * 17);
+        let g = Gguf::parse(&bytes).unwrap();
+        let w = g.tensor("w").unwrap();
+        assert_eq!((w.ty, w.ty.name(), w.bytes), (GgmlType::Mxfp4, "MXFP4", 102));
+        let partial = image(&[], &[("w", &[48, 2], 39, 0)], 64);
+        assert!(Gguf::parse(&partial).unwrap_err().contains("shape"));
+    }
+
+    #[test]
     fn tensorless_shards_may_end_unpadded() {
         // A metadata-only first split shard (Unsloth's engram repack) ends
         // right after its header, without padding to the data alignment.

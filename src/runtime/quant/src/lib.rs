@@ -38,6 +38,9 @@ pub enum GgmlType {
     I32,
     Iq1M,
     Bf16,
+    /// OCP MXFP4: 32 E2M1 values sharing one E8M0 scale (17 bytes), which
+    /// the C++ core sizes since Gufo #2176.
+    Mxfp4,
     /// llama.cpp's NVFP4 (64 E2M1 values with four E4M3 scales per block),
     /// which the C++ core leaves unsized and the Nemotron extension sizes.
     Nvfp4,
@@ -71,6 +74,7 @@ impl GgmlType {
             26 => Self::I32,
             29 => Self::Iq1M,
             30 => Self::Bf16,
+            39 => Self::Mxfp4,
             40 => Self::Nvfp4,
             _ => return None,
         })
@@ -103,6 +107,7 @@ impl GgmlType {
             Self::I32 => 26,
             Self::Iq1M => 29,
             Self::Bf16 => 30,
+            Self::Mxfp4 => 39,
             Self::Nvfp4 => 40,
         }
     }
@@ -134,6 +139,7 @@ impl GgmlType {
             Self::I32 => "I32",
             Self::Iq1M => "IQ1_M",
             Self::Bf16 => "BF16",
+            Self::Mxfp4 => "MXFP4",
             Self::Nvfp4 => "NVFP4",
         }
     }
@@ -155,6 +161,7 @@ impl GgmlType {
             Self::Q8_0 => (32, 34),
             Self::Q8_1 => (32, 36),
             Self::Iq4Nl => (32, 18),
+            Self::Mxfp4 => (32, 17),
             Self::Q2K => (256, 84),
             Self::Q3K => (256, 110),
             Self::Q4K => (256, 144),
@@ -210,6 +217,12 @@ mod tests {
             assert_eq!((ty.name(), ty.block()), (name, (256, bytes)));
         }
         assert_eq!(GgmlType::Nvfp4.encoded_bytes(128), Some(72));
+        // MXFP4 (Gufo #2176): 32 values per 17-byte block.
+        assert_eq!(GgmlType::from_id(39), Some(GgmlType::Mxfp4));
+        assert_eq!(GgmlType::from_name("MXFP4"), Some(GgmlType::Mxfp4));
+        assert_eq!(GgmlType::Mxfp4.block(), (32, 17));
+        assert_eq!(GgmlType::Mxfp4.encoded_bytes(2880), Some(90 * 17));
+        assert_eq!(GgmlType::Mxfp4.encoded_bytes(48), None);
         assert_eq!(GgmlType::Q4K.encoded_bytes(5120), Some(20 * 144));
         assert_eq!(GgmlType::Q8_0.encoded_bytes(64), Some(68));
         assert_eq!(GgmlType::Q4K.encoded_bytes(100), None);

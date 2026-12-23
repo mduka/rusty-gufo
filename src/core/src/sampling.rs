@@ -1938,31 +1938,7 @@ impl SamplerState {
                     finite += 1;
                 })?;
             } else {
-                // The maximum of the finite entries does not depend on the
-                // order they are compared in, so eight independent chains
-                // take it.
-                const CHAINS: usize = 8;
-                let mut best = [f32::NEG_INFINITY; CHAINS];
-                let mut count = [0usize; CHAINS];
-                let (blocks, rest) = logits.as_chunks::<CHAINS>();
-                for block in blocks {
-                    for chain in 0..CHAINS {
-                        let ok = block[chain].is_finite();
-                        let value = if ok { block[chain] } else { f32::NEG_INFINITY };
-                        best[chain] = if value > best[chain] { value } else { best[chain] };
-                        count[chain] += usize::from(ok);
-                    }
-                }
-                for &logit in rest {
-                    if logit.is_finite() {
-                        best[0] = if logit > best[0] { logit } else { best[0] };
-                        count[0] += 1;
-                    }
-                }
-                for chain in 0..CHAINS {
-                    maximum = maximum.max(f64::from(best[chain]));
-                    finite += count[chain];
-                }
+                (maximum, finite) = finite_maximum(logits);
                 weight.extend(
                     logits.iter().map(
                         |&logit| {
@@ -2124,27 +2100,27 @@ impl SamplerState {
     }
 
     /// Full-vocabulary softmax with the min-p threshold, in token order
-    /// (`LinearDistribution`).
+    /// (`LinearDistribution`, Gufo #2176's `linear_weights`). The first pass
+    /// finds the maximum; the second forms each weight from the same
+    /// operands and keeps the nonzero ones. A zero weight (below the min-p
+    /// threshold, or an exp that underflows) adds nothing to the sum and
+    /// [`SamplingDistribution::with_total`] drops it anyway, so the
+    /// distribution is the same while large vocabularies under min-p keep a
+    /// few entries instead of one per token.
     fn linear_distribution(&self, logits: &[f32]) -> Result<SamplingDistribution> {
-        let mut candidates = Vec::with_capacity(logits.len());
-        let mut maximum = f64::NEG_INFINITY;
-        if self.penalty_counts.is_empty() {
-            for (index, &logit) in logits.iter().enumerate() {
-                if logit.is_finite() {
-                    let value = f64::from(logit);
-                    if maximum < value {
-                        maximum = value;
-                    }
-                    candidates.push(Probability { token: index as TokenId, value });
-                }
-            }
-        } else {
-            self.for_each_adjusted(logits, |index, value| {
+        let penalized = !self.penalty_counts.is_empty();
+        let (maximum, finite) = if penalized {
+            let mut maximum = f64::NEG_INFINITY;
+            let mut finite = 0usize;
+            self.for_each_adjusted(logits, |_, value| {
                 maximum = maximum.max(value);
-                candidates.push(Probability { token: index as TokenId, value });
+                finite += 1;
             })?;
-        }
-        if candidates.is_empty() {
+            (maximum, finite)
+        } else {
+            finite_maximum(logits)
+        };
+        if finite == 0 {
             return Err(Error::runtime("logit distribution contains no finite values"));
         }
         let temperature = f64::from(self.config.temperature);
@@ -2153,14 +2129,24 @@ impl SamplerState {
         } else {
             f64::NEG_INFINITY
         };
+        let mut candidates = Vec::with_capacity(logits.len());
         let mut total = 0.0;
-        for candidate in &mut candidates {
-            candidate.value = if candidate.value >= threshold {
-                ((candidate.value - maximum) / temperature).exp()
-            } else {
-                0.0
-            };
-            total += candidate.value;
+        let mut keep = |index: usize, value: f64| {
+            let weight =
+                if value >= threshold { ((value - maximum) / temperature).exp() } else { 0.0 };
+            if weight != 0.0 {
+                total += weight;
+                candidates.push(Probability { token: index as TokenId, value: weight });
+            }
+        };
+        if penalized {
+            self.for_each_adjusted(logits, &mut keep)?;
+        } else {
+            for (index, &logit) in logits.iter().enumerate() {
+                if logit.is_finite() {
+                    keep(index, f64::from(logit));
+                }
+            }
         }
         SamplingDistribution::with_total(candidates, total)
     }
@@ -2228,6 +2214,39 @@ impl SamplerState {
         }
         candidates.truncate(keep);
     }
+}
+
+/// The maximum of the finite logits, widened, and their count; minus
+/// infinity and zero without any. Without penalties every value is its logit
+/// widened, and the maximum does not depend on the order the entries are
+/// compared in, so eight independent chains take it (Gufo's `sample_weights`
+/// and, since #2176, `linear_weights`).
+fn finite_maximum(logits: &[f32]) -> (f64, usize) {
+    const CHAINS: usize = 8;
+    let mut best = [f32::NEG_INFINITY; CHAINS];
+    let mut count = [0usize; CHAINS];
+    let (blocks, rest) = logits.as_chunks::<CHAINS>();
+    for block in blocks {
+        for chain in 0..CHAINS {
+            let ok = block[chain].is_finite();
+            let value = if ok { block[chain] } else { f32::NEG_INFINITY };
+            best[chain] = if value > best[chain] { value } else { best[chain] };
+            count[chain] += usize::from(ok);
+        }
+    }
+    for &logit in rest {
+        if logit.is_finite() {
+            best[0] = if logit > best[0] { logit } else { best[0] };
+            count[0] += 1;
+        }
+    }
+    let mut maximum = f64::NEG_INFINITY;
+    let mut finite = 0;
+    for chain in 0..CHAINS {
+        maximum = maximum.max(f64::from(best[chain]));
+        finite += count[chain];
+    }
+    (maximum, finite)
 }
 
 /// The first index of the largest finite logit, as the scan `logit > best &&

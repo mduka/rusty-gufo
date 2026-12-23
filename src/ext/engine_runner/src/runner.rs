@@ -15,7 +15,7 @@ use gufo_core::text::{
     ReasoningTags, Result, TextDecodeSelection, TextDecodeStep, TextExecutionPlan, TextModelRunner,
     TextPrefillPass, TextPrefillProgress, TextPrefillStep, TextPreparedPrompt, TextRunnerAdvance,
     TextRunnerCapabilities, TextRunnerDecode, TextRunnerDescriptor, TextRunnerResourceClaim,
-    TextSchedulingProfile, Token,
+    TextSchedulingProfile, Token, ToolDialect,
 };
 use gufo_ext_llm::{
     Concurrency, DecodeLane, Encode, Engine, EngineState, ImageInput, ImagePrompt, ImagesPrompt,
@@ -1069,6 +1069,10 @@ impl<E: Engine> TextModelRunner for EngineRunner<E> {
         self.engine.prompt_format().tool_format()
     }
 
+    fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+        self.engine.prompt_format().tool_dialect()
+    }
+
     fn tool_grammar_syntax(&self, request: &ChatRequest) -> Option<ToolSyntax> {
         self.engine.prompt_format().tool_grammar_syntax(request)
     }
@@ -1433,10 +1437,14 @@ mod tests {
     /// steps one token at a time, through the engine's own selection when
     /// it decodes in rounds.
     mod single_token_steps {
-        use std::sync::Mutex;
+        use std::sync::{LazyLock, Mutex};
 
+        use gufo_core::json_constraint::ToolSyntax;
         use gufo_core::sampling::{SamplerState, SamplingConfig};
-        use gufo_core::text::{Result, TextModelRunner, TextRunnerAdvance, Token};
+        use gufo_core::text::{
+            ChatRequest, DialectScan, Result, TextModelRunner, TextRunnerAdvance, Token,
+            ToolDialect,
+        };
         use gufo_ext_llm::{
             Concurrency, DecodeLane, Embedding, Engine, EngineInfo, EngineResources, EngineState,
             FrontierRow, ImagesPrompt, Inventory, NO_HEAD, NoImages, PassInput, PassProgress,
@@ -1548,7 +1556,7 @@ mod tests {
             }
 
             fn prompt_format(&self) -> &dyn PromptFormat<ImagesPrompt<Self>> {
-                unreachable!("no prompts")
+                &OwnPrompt
             }
 
             fn inventory(&self) -> &Inventory {
@@ -1600,6 +1608,46 @@ mod tests {
 
             fn with_stream<T>(&self, _: impl FnOnce(&Stream) -> T) -> T {
                 unreachable!("no device work")
+            }
+        }
+
+        /// A dialect of the model's own, as NemoChonk's.
+        struct Own;
+
+        impl ToolDialect for Own {
+            fn id(&self) -> &str {
+                "own"
+            }
+
+            fn markers(&self) -> &'static [&'static str] {
+                &["<[CALL]>"]
+            }
+
+            fn syntax(&self) -> &ToolSyntax {
+                static SYNTAX: LazyLock<ToolSyntax> = LazyLock::new(|| ToolSyntax {
+                    open: "<[CALL]>".into(),
+                    name_suffix: "<[ARGS]>".into(),
+                    ..ToolSyntax::default()
+                });
+                &SYNTAX
+            }
+
+            fn scan(&self, _: &[u8], _: &[&[u8]], _: bool) -> DialectScan {
+                DialectScan::default()
+            }
+        }
+
+        /// No template; tool calls in [`Own`].
+        struct OwnPrompt;
+
+        impl PromptFormat<ImagesPrompt<Fake>> for OwnPrompt {
+            fn render_and_tokenize(&self, _: &ChatRequest) -> Result<Option<Vec<Token>>> {
+                Ok(None)
+            }
+
+            fn tool_dialect(&self) -> Option<&'static dyn ToolDialect> {
+                static OWN: Own = Own;
+                Some(&OWN)
             }
         }
 
@@ -1706,6 +1754,16 @@ mod tests {
             // Nemotron 3.5 Bolt advances the final token, drafting or not.
             assert_eq!(decoding(None, false, false, 8), (false, false, 0, true));
             assert_eq!(decoding(Some(5), false, false, 8), (true, true, 8, true));
+        }
+
+        /// The prompt format's own dialect is the runner's, which the
+        /// server parses and constrains calls with (`ToolDialectId`).
+        #[test]
+        fn the_runner_publishes_the_prompt_formats_tool_dialect() {
+            let runner = runner(None, false, false, 8);
+            let dialect = runner.tool_dialect().expect("the prompt format's dialect");
+            assert_eq!(dialect.id(), "own");
+            assert_eq!(dialect.syntax().name_suffix, "<[ARGS]>");
         }
 
         #[test]
