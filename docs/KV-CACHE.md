@@ -175,12 +175,12 @@ frontiers, a prompt whose text repeats an idle live frontier or a retained
 generated checkpoint that way is rewritten to the frontier's tokens, so the
 frontier is still continued (Gufo #1158, #1183). A prompt with images is
 rewritten only when its model moves the images with the rewritten tokens
-(Qwen3.8 27B and the dense Qwen3.5 models, Flash-Next, Qwen4 35B-A3B and
-Inkling 2; Gufo #1610) and the frontier ran the same images; other models keep
-its rendered tokens. An unchanged retry of such a prompt is rewritten to the
-same tokens when a checkpoint retains them, so an identical request samples
-identical output. A prompt whose own tokens already begin a frontier is never
-rewritten.
+(Qwen3.8 27B and the dense Qwen3.5 models, Flash-Next, Qwen4 35B-A3B,
+Inkling 2 and NemoChonk Nano; Gufo #1610, #2176) and the frontier ran the
+same images; other models keep its rendered tokens. An unchanged retry of
+such a prompt is rewritten to the same tokens when a checkpoint retains them,
+so an identical request samples identical output. A prompt whose own tokens
+already begin a frontier is never rewritten.
 
 ### Worked example
 

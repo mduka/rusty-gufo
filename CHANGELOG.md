@@ -5,6 +5,18 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* NemoChonk Nano 95B-A7B, also called Mistral 5, as in Gufo 0.44.0 (#2176):
+  Unsloth's two-shard UD-Q4_K_XL GGUF in `prompt`, `chat`, `bench` and
+  `serve llm` (`gufo model install nemochonk-nano-95b-a7b-q4`), with a
+  native context of 1,048,576 tokens; speculative decoding from its MTP
+  layer and from repeated passages with `--speculative mtp --mtp-model`,
+  and images in user messages and tool results with `--mmproj` (#2242).
+  `serve` samples at the model card's temperature 1 and min-p 0.005.
+  Tokens, drafts, encoder rows and answers equal the C++ build's
+  ([NemoChonk Nano](docs/models/nemochonk-nano/README.md)).
+* Sampling takes less host time per token under `min_p` without top-k and
+  top-p, with penalties, and in requests with `logprobs`; tokens and log
+  probabilities do not change.
 * **Breaking:** Qwen4 35B-A3B and Qwen3.8 Flash-Next pool the indexer blocks
   each pass completes, also before the indexer's token budget, as in Gufo
   0.44.0 (#2151), so a cache checkpoint keeps at most the three raw indexer
@@ -102,14 +114,10 @@ Notable user-facing changes are recorded here. Versions follow
 * A Qwen3.8 GGUF carrying Qwen's official template of 2026-11-07
   (Qwen3.8-27B at `37561816`, Flash-Next at `812d96e1`), which only adds
   `{% generation %}` markers, loads with the compiled Qwen3.8 formatter, as
-  in Gufo 0.44.0 (#2183). For NemoChonk-Nano-95B-A7B, which follows in a
-  step of its own, GGUF files with MXFP4 tensors (type 39) open, where they
-  were refused as an unsupported storage type, a tool syntax may end a call
-  with its JSON arguments (#2141) and take the members of its root object in
-  any order, and an engine may name its own tool dialect (#2176); a
-  registered dialect whose tagged values carry no type has them typed by
-  the tool's schema, as llama.cpp's MiniMax-M3 parser does (#2185). No
-  model here uses these yet, so no tool call changes.
+  in Gufo 0.44.0 (#2183). A registered tool dialect whose tagged values
+  carry no type has them typed by the tool's schema, as llama.cpp's
+  MiniMax-M3 parser does (#2185); no model here uses it yet, so no tool
+  call changes.
 * Sampling a whole-row distribution (temperature and min-p only, as sampled
   verification takes it) finds its maximum in eight chains and skips zero
   weights, in 13% of the time under min-p over a 262,144-token vocabulary
@@ -122,13 +130,12 @@ Notable user-facing changes are recorded here. Versions follow
 * Qwen4 35B-A3B, Qwen3.8 Flash-Next and Loom packages follow Gufo 0.44.0's
   C++ build where it changed them, and the speech recognition servers its
   transcription API ([relation to Gufo](docs/development/PARITY.md)). Not
-  ported: NemoChonk-Nano-95B-A7B (a step of its own after this one; the
-  prerequisites above are in), Gufo 0.44.0's changes to DeepSeek V4.1
-  Flash, TP=2 and the extension system, its benchmark tooling
-  (gufo-benchmarks/2, `bench-model.py`), the end of reasoning at a runner's
-  compact tool-call header (#2184, MiMo's) and the `xml_item` values of
-  #2185, which build on the keyed tag closers left out with 0.43.0, nor
-  #2226's names of gfx1150 devices.
+  ported: Gufo 0.44.0's changes to DeepSeek V4.1 Flash, TP=2 and the
+  extension system, its benchmark tooling (gufo-benchmarks/2,
+  `bench-model.py`), the end of reasoning at a runner's compact tool-call
+  header (#2184, MiMo's) and the `xml_item` values of #2185, which build on
+  the keyed tag closers left out with 0.43.0, nor #2226's names of gfx1150
+  devices.
 * **Breaking:** text LoRA adapters and control vectors, as in Gufo 0.43.0
   (#1535 to #1538, #1681, #1945, #1957, #1958, #1960, #1962, #1964, #1968,
   #1978, #2036 to #2040, #2070), on Qwen3.8 27B and the dense Qwen3.5

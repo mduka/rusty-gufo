@@ -381,7 +381,7 @@ def chat_as_adapter(path, body):
                 "model": body["model"], "content": anthropic_content(reasoning, text),
                 "stop_reason": "max_tokens" if limited else "end_turn",
                 "stop_sequence": None,
-                "usage": {"input_tokens": usage["prompt_tokens"],
+                "usage": {"input_tokens": usage["prompt_tokens"] - cached,
                           "output_tokens": usage["completion_tokens"],
                           "cache_creation_input_tokens": 0,
                           "cache_read_input_tokens": cached},
@@ -399,7 +399,7 @@ def chat_as_adapter(path, body):
                           "output_tokens_details": {"reasoning_tokens": reasoning_tokens}},
                 "output": responses_output(reasoning, text, limited),
                 "store": False, "parallel_tool_calls": False, "tool_choice": "none",
-                "tools": [], "timings": "<masked>"}
+                "tools": [], "timings": "<masked>", "cache_persist": True}
     if not limited:
         response["completed_at"] = "<masked>"
     return response

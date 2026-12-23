@@ -271,6 +271,17 @@ responsible for the terms governing their location and use.
   ships nor automatically downloads these weights.
 - **Reference implementation**: Gufo v0.40.0's C++ build; development-only.
 
+### NemoChonk Nano 95B-A7B (Mistral 5)
+
+- **Artifact**: Unsloth's two-shard `UD-Q4_K_XL` GGUF, the MTP layer
+  `mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` and the vision projector
+  `mmproj-BF16.gguf`
+  ([unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF)
+  at `25d0e9572ce7fec24a70273d1b1e745f5f052290`).
+- **License**: the model's license as published with the files. rusty-gufo
+  neither ships nor automatically downloads these weights.
+- **Reference implementation**: Gufo v0.44.0's C++ build; development-only.
+
 ### OmniVoice
 
 - **Artifact**: [k2-fsa/OmniVoice](https://huggingface.co/k2-fsa/OmniVoice)

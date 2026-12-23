@@ -38,6 +38,7 @@ gufo-gemma4 = { path = "../models/gemma4" }
 gufo-inkling2 = { path = "../models/inkling2" }
 gufo-loom = { path = "../models/loom" }
 gufo-minimax-h3 = { path = "../models/minimax_h3" }
+gufo-nemochonk-nano = { path = "../models/nemochonk_nano" }
 gufo-nemotron = { path = "../models/nemotron" }
 gufo-nemotron-asr = { path = "../models/nemotron_asr" }
 gufo-omnivoice = { path = "../models/omnivoice" }

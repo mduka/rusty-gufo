@@ -57,7 +57,7 @@ Text serving defaults match llama.cpp for context and generation length:
 | `--enable-yarn` | Off; Flash-Next requires it for `--context` above 262144 |
 | `--max-tokens` | `-1`: until EOS or remaining context is exhausted |
 | `--sessions` | `1` |
-| Thinking / reasoning effort | On for Qwen (`xhigh`), DeepSeek (`high`) and Nemotron; off for Gemma 4, whose template makes it opt-in |
+| Thinking / reasoning effort | On for Qwen (`xhigh`), DeepSeek (`high`), Nemotron and NemoChonk Nano (`high`; it has no off switch); off for Gemma 4, whose template makes it opt-in |
 
 Qwen chat prompts are bounded by the session context, not a fixed size: the
 rendered template may use up to 128 bytes per context token (at least 1 MiB).
@@ -83,14 +83,16 @@ setting independently, including when changing thinking mode.
 | Qwen3.5, Qwen3.8 27B / Flash-Next, thinking off | 0.7 | 0.8 | 20 | 1.5 |
 | Gemma 4 (Google's generation config) | 1.0 | 0.95 | 64 | 0 |
 | Nemotron 3.5 Bolt (NVIDIA's recommendation) | 1.0 | 0.95 | 0 | 0 |
+| NemoChonk Nano (the model card's, with min-p 0.005) | 1.0 | 1.0 | 0 | 0 |
 
 Qwen3.6 35B-A3B has no defaults, as in its extension: without sampling
-settings it decodes greedily. Inkling 2 Mini's defaults (temperature 1, no
-truncation) apply to `serve` alone: its `prompt` and `chat` keep the command
-line's sampling, greedy unless `--temperature` is given, with or without
-adapters, as in Gufo: these commands take the defaults of the model's
-provider, and Inkling's provider registers none.
-Min-p and frequency penalty default to zero; repetition penalty is 1.0.
+settings it decodes greedily. The defaults of Inkling 2 Mini (temperature 1,
+no truncation) and of NemoChonk Nano apply to `serve` alone: their `prompt`
+and `chat` keep the command line's sampling, greedy unless `--temperature`
+is given, with or without adapters, as in Gufo: these commands take the
+defaults of the model's provider, and theirs register none.
+Min-p, but for NemoChonk Nano, and frequency penalty default to zero;
+repetition penalty is 1.0.
 AR and DFlash2/MTP/DSpark use the same target defaults.
 Use `--temperature 0` or request `"temperature": 0` for greedy
 output; `bench` remains greedy by default. Audio and image generation retain
@@ -175,9 +177,10 @@ Each model chooses its prefill chunk and declares a scheduling profile: the
 prompt tokens one pass covers beside decoding requests, how many layer groups
 such a pass may be split into, and how many requests one decode step between
 groups may batch. A model that splits prompt passes by layers (Qwen3.8 27B,
-dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt)
-keeps its full pass width and runs a decode round of the other requests
-between layer groups, so they keep decoding while a long prompt prefills; the
+dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Nemotron 3.5 Bolt,
+Inkling 2 Mini and NemoChonk Nano) keeps its full pass width and runs a decode
+round of the other requests between layer groups, so they keep decoding while
+a long prompt prefills; the
 groups take about 250 ms each, from the measured prefill rate, and a prompt
 within 512 tokens runs unsplit unless its context is deep: once passes of a
 few tokens have been timed at their depth, such a pass splits into groups of
@@ -1564,8 +1567,9 @@ requirements. Union and untyped arguments keep the native syntax, as in
 llama.cpp: when the union admits strings the value is raw text, and its typed
 alternatives (such as `null` or an object) are tried before the string, so Qwen
 cannot return the literal string `"null"` for a string/null union.
-A model with a native call syntax (Qwen, DeepSeek, Gemma 4, Nemotron) never switches to a JSON
-envelope, whatever the schema, strict flag or tool choice: as in llama.cpp
+A model with a native call syntax (Qwen, DeepSeek, Gemma 4, Nemotron,
+NemoChonk Nano) never switches to a JSON envelope, whatever the schema, strict
+flag or tool choice: as in llama.cpp
 `common/parsers/qwen3-coder.cpp` and `deepseek.cpp`, every call uses the chat
 template's syntax and no instruction is added to the prompt. Native tags enforce
 what they can carry. A string parameter whose `pattern` cannot be enforced is

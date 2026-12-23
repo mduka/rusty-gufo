@@ -28,7 +28,9 @@
     "deepseek4/dspark": {"model": "deepseek4", "mode": "dspark", "vision": false},
     "qwen4-35b-a3b-q4/off": {"model": "qwen4-35b-a3b-q4", "mode": "off", "vision": true},
     "qwen4-35b-a3b-q4/mtp": {"model": "qwen4-35b-a3b-q4", "mode": "mtp", "vision": true},
-    "qwen4-35b-a3b-q4/dflash2": {"model": "qwen4-35b-a3b-q4", "mode": "dflash2", "vision": true}
+    "qwen4-35b-a3b-q4/dflash2": {"model": "qwen4-35b-a3b-q4", "mode": "dflash2", "vision": true},
+    "nemochonk-nano/off": {"model": "nemochonk-nano", "mode": "off", "vision": false},
+    "nemochonk-nano/mtp": {"model": "nemochonk-nano", "mode": "mtp", "vision": false}
   },
   "suites": {
     "logprobs": {"covers": ["sampling", "streaming"], "uses": ["tokenization", "framing", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
@@ -248,6 +250,22 @@
         "qwen4-35b-a3b-q4/off",
         "qwen4-35b-a3b-q4/mtp",
         "qwen4-35b-a3b-q4/dflash2"
+      ],
+      "affects": [
+        "*"
+      ],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "nemochonk-nano-runtime",
+      "paths": [
+        "src/models/nemochonk_nano/**"
+      ],
+      "priority": 10,
+      "profiles": [
+        "nemochonk-nano/off",
+        "nemochonk-nano/mtp"
       ],
       "affects": [
         "*"

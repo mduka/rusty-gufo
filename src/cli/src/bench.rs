@@ -474,6 +474,12 @@ fn run_model(mut cli: CliOptions) -> ExitCode {
         }
         return inkling2::run(&cli, model_load_start);
     }
+    if nemochonk::supports(&cli) {
+        if let Some(code) = refuse_runner_concurrency(&cli, "nemochonk-nano") {
+            return code;
+        }
+        return nemochonk::run(&cli, model_load_start);
+    }
     // A driver refuses simultaneous requests with the failed load time once
     // the GGUF opens (Gufo opens it first); a file that does not open as one
     // is left to the driver's load error.
@@ -1216,6 +1222,7 @@ mod deepseek;
 mod gemma4;
 mod inkling2;
 mod loom;
+mod nemochonk;
 mod nemotron;
 mod qwen35moe;
 mod qwen4;

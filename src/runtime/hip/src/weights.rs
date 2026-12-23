@@ -855,6 +855,16 @@ impl FileShared {
     }
 }
 
+/// One range of [`FileUpload::copy_ranges`]: `size` bytes at byte `offset` of
+/// `file`, to byte `at` of the destination.
+#[derive(Clone, Copy)]
+pub struct FileRange<'f> {
+    pub file: &'f Arc<MappedFile>,
+    pub offset: usize,
+    pub size: usize,
+    pub at: usize,
+}
+
 /// A bounded disk-to-device pipeline into device memory the caller hands
 /// over (upstream's `WeightUpload`): [`UPLOADERS`] readers, each with a
 /// pinned staging buffer and a stream of its own, read the queued file
@@ -919,9 +929,25 @@ impl FileUpload {
         file: &Arc<MappedFile>,
         offset: usize,
         size: usize,
+        destination: DeviceBuffer<u8>,
+    ) -> Result<(), HipError> {
+        self.copy_ranges(&[FileRange { file, offset, size, at: 0 }], destination)
+    }
+
+    /// [`FileUpload::copy`] of several file ranges into one destination, each
+    /// at its own byte offset: a staging buffer that takes many tensors. The
+    /// ranges' bytes in the destination may not overlap; the readers write
+    /// them in no particular order.
+    pub fn copy_ranges(
+        &mut self,
+        ranges: &[FileRange<'_>],
         mut destination: DeviceBuffer<u8>,
     ) -> Result<(), HipError> {
-        if offset.checked_add(size).is_none_or(|end| end > file.len()) || size > destination.len() {
+        let inside = |range: &FileRange<'_>| {
+            range.offset.checked_add(range.size).is_some_and(|end| end <= range.file.len())
+                && range.at.checked_add(range.size).is_some_and(|end| end <= destination.len())
+        };
+        if !ranges.iter().all(inside) {
             let mut queue = self.shared.lock()?;
             queue.fail(HipError::refused("weight upload range is outside its file"));
             return queue.status();
@@ -931,26 +957,29 @@ impl FileUpload {
             queue.fail(error);
             return queue.status();
         }
-        let address = destination.as_mut_slice().address();
+        let base = destination.as_mut_slice().address();
         // Owned here until `finish` has seen every chunk complete.
         self.destinations.push(destination);
         let mut queue = self.shared.lock()?;
-        let mut done = 0;
-        while done < size {
-            while queue.failure.is_none() && queue.tasks.len() >= QUEUED_PER_READER * UPLOADERS {
-                queue = self.shared.wait(queue)?;
+        for range in ranges {
+            let mut done = 0;
+            while done < range.size {
+                while queue.failure.is_none() && queue.tasks.len() >= QUEUED_PER_READER * UPLOADERS
+                {
+                    queue = self.shared.wait(queue)?;
+                }
+                queue.status()?;
+                let count = CHUNK.min(range.size - done);
+                queue.tasks.push_back(FileTask {
+                    file: Arc::clone(range.file),
+                    offset: range.offset + done,
+                    size: count,
+                    address: base + range.at + done,
+                });
+                queue.pending += 1;
+                done += count;
+                self.shared.changed.notify_all();
             }
-            queue.status()?;
-            let count = CHUNK.min(size - done);
-            queue.tasks.push_back(FileTask {
-                file: Arc::clone(file),
-                offset: offset + done,
-                size: count,
-                address: address + done,
-            });
-            queue.pending += 1;
-            done += count;
-            self.shared.changed.notify_all();
         }
         queue.status()
     }

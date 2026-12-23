@@ -322,10 +322,11 @@ Qwen27 Q4/Q8 can omit the requested line or call a tool instead, so these parser
 checks must not depend on a model following a request to copy tool markup.
 
 No hosted workflow runs these suites: they need the gfx1151 and local weights.
-`cluster.py` executes a Flash-Next or Qwen4 35B-A3B plan locally, with the Q4
-shards and vision projector under `--weights` in the Hugging Face repository
-layout, and the DFlash2 drafter (`dflash2` profiles) or the MTP sidecar
-(`mtp`) beside them:
+`cluster.py` executes a Flash-Next, Qwen4 35B-A3B or NemoChonk Nano plan
+locally, with the Q4 shards and vision projector under `--weights` in the
+Hugging Face repository layout, and the DFlash2 drafter (`dflash2` profiles)
+or the MTP sidecar (`mtp`) beside them. NemoChonk Nano runs the suites Gufo
+qualifies it with, and skips the others a plan selects:
 
 ```sh
 python3 tests/functional/impact.py --model flash-next-q4/dflash2 \
@@ -585,8 +586,8 @@ writes, so the budget must hold what the suite publishes before the restart: abo
 checkpoints on Qwen27, which takes `--cache-disk-bytes` 24 GiB.
 Staging bounds queued captures, writes and each read; it allocates nothing
 upfront, and a checkpoint is staged whole.
-A model that can't switch thinking off (Gufo's Inkling 2 Mini: its lowest
-effort still thinks) runs with `--thinking-off-reasons`. Suites then bound a
+A model that can't switch thinking off (Inkling 2 Mini, whose lowest effort
+still thinks, and NemoChonk Nano) runs with `--thinking-off-reasons`. Suites then bound a
 thinking-off request's thought with a reasoning budget, give replies that must
 finish room for it, accept a thought where they asserted none, and replay it
 where they check reuse of the generated frontier (`thinking.py`).

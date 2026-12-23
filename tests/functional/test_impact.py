@@ -160,6 +160,21 @@ class ImpactTest(unittest.TestCase):
             cluster.command({**group, "profile": "qwen27-q4/dflash2"},
                             Path("/binary"), Path("/weights"), Path("/out"))
 
+    def test_executor_limits_a_model_to_its_own_suites_and_settings(self):
+        group = {"profile": "nemochonk-nano/mtp", "configuration": "cache-pressure",
+                 "suites": ["cache-bridge", "conversation"],
+                 "settings": self.manifest["configurations"]["cache-pressure"]}
+        servers = cluster.servers(group, self.manifest)
+        self.assertEqual([server["suites"] for server in servers], [["cache-bridge"]])
+        self.assertEqual(cluster.servers({**group, "suites": ["conversation"]}, self.manifest), [])
+        args = cluster.command(servers[0], Path("/binary"), Path("/weights"), Path("/out"))
+        self.assertIn("--thinking-off-reasons", args[:args.index("--")])
+        self.assertEqual(args[args.index("--cache-ram-bytes") + 1], str(1024**3))
+        self.assertIn("/weights/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf", args)
+        with self.assertRaises(ValueError):
+            cluster.command({**servers[0], "profile": "nemochonk-nano/dflash2"},
+                            Path("/binary"), Path("/weights"), Path("/out"))
+
     def test_executor_reports_the_plan_tier(self):
         plan = impact.plan(self.manifest, ["src/serving/src/openai_chat/mod.rs"],
                            ["flash-next-q4/dflash2"], "pr")

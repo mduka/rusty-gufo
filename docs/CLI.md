@@ -63,8 +63,9 @@ of text, images, video and audio.
   follow the model's recommended preset for the thinking mode (Qwen3.8:
   1.0 / top-p 0.95 / top-k 20 with thinking, 0.7 / 0.8 / 20 with presence
   penalty 1.5 without); `bench` stays greedy, and so do `prompt` and `chat`
-  on Inkling 2 Mini, whose temperature 1 applies to `serve` alone, as in
-  Gufo ([sampling](models/inkling-2-mini/README.md#sampling-and-thinking)).
+  on Inkling 2 Mini and NemoChonk Nano, whose temperature 1 applies to
+  `serve` alone, as in Gufo
+  ([sampling](models/inkling-2-mini/README.md#sampling-and-thinking)).
 - `--top-p` — only consider the smallest set of tokens whose probabilities add
   up to P (nucleus sampling). In practice: a "keep only plausible tokens"
   filter; lower means safer output.
@@ -141,7 +142,7 @@ seed. Speed depends on acceptance and verification cost.
 - `--speculative` — `dflash2` for Qwen3.8 27B, Qwen3.8 Flash-Next, Qwen4
   35B-A3B, Inkling 2 Mini and for Nemotron 3.5 Bolt with its LiLiCorr drafter,
   `dspark` for DeepSeek V4 Flash, `mtp` for Flash-Next (DFlash2 is faster),
-  Qwen4 35B-A3B and Gemma 4, or
+  Qwen4 35B-A3B, Gemma 4 and NemoChonk Nano, or
   `off`. Every mode works in `prompt`, `chat`, `bench` and
   HTTP serving. A Loom package drafts with its own drafter, so it needs no
   draft model option, and refuses `--speculative` without one.
@@ -160,7 +161,8 @@ seed. Speed depends on acceptance and verification cost.
   Qwen3.8 27B, Flash-Next and Qwen4 35B-A3B draft adaptive DFlash2 blocks of
   up to 7 tokens, Flash-Next MTP
   and DeepSeek DSpark up to 7, Gemma 4 MTP up to 15 under its calibrated
-  policy, and Nemotron 3.5 Bolt fixed DFlash2 blocks of up to 7.
+  policy, Nemotron 3.5 Bolt fixed DFlash2 blocks of up to 7, and NemoChonk
+  Nano up to 3 tokens from its MTP layer or 7 copied from the context.
 
 **Text adapters**
 
@@ -401,9 +403,10 @@ These apply to every modality, before or after the subcommand:
 | `gufo model` | Downloads, lists, updates, verifies and removes [model weights](#model-files) |
 
 `gufo prompt` and `gufo chat` take `-c`/`--context` for the models without a
-driver of their own, Inkling 2 Mini and Loom packages: the session's context
-in tokens, the model's native context with 0 (the default). The other models
-size their context themselves and refuse a non-zero value with status 2.
+driver of their own, Inkling 2 Mini, NemoChonk Nano and Loom packages: the
+session's context in tokens, the model's native context with 0 (the
+default). The other models size their context themselves and refuse a
+non-zero value with status 2.
 `--image` files go with the prompt, or in `chat` with the first user turn; a
 raw prompt (`--raw`) takes no images.
 

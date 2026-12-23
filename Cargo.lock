@@ -303,6 +303,7 @@ dependencies = [
  "gufo-mem",
  "gufo-minimax-h3",
  "gufo-model",
+ "gufo-nemochonk-nano",
  "gufo-nemotron",
  "gufo-nemotron-asr",
  "gufo-omnivoice",
@@ -810,6 +811,32 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "gufo-nemochonk-nano"
+version = "0.1.0"
+dependencies = [
+ "gufo-cache",
+ "gufo-core",
+ "gufo-engine-runner",
+ "gufo-ext-llm",
+ "gufo-formats",
+ "gufo-hip",
+ "gufo-json",
+ "gufo-kernel-build",
+ "gufo-mem",
+ "gufo-nemochonk-nano-kernels",
+ "memchr",
+ "sha2",
+]
+
+[[package]]
+name = "gufo-nemochonk-nano-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
 ]
 
 [[package]]

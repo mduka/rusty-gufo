@@ -712,7 +712,7 @@ fn start_backend<R: TextModelRunner>(
 
 /// Starts the runner of the text model at `options.model`: Gemma 4,
 /// Flash-Next, DeepSeek V4 Flash, Nemotron 3.5 Bolt, Inkling 2 Mini,
-/// Qwen3.6 35B-A3B
+/// NemoChonk Nano (Mistral 5), Qwen3.6 35B-A3B
 /// (`qwen35moe`), or else dense Qwen (`qwen35`, with the 27B's vision
 /// sidecar), autoregressive or with DFlash2, whose loader reports any other
 /// artifact.
@@ -762,6 +762,9 @@ fn start_text(
     }
     if gufo_inkling2::runner::supports(model) {
         return start_inkling2(options, session_count);
+    }
+    if gufo_nemochonk_nano::runner::supports(model) {
+        return start_nemochonk(options, session_count);
     }
     if gufo_qwen35moe::runner::is_qwen35moe(model) {
         return start_qwen35moe(options, session_count);
@@ -1315,6 +1318,57 @@ pub(crate) fn inkling2_options(
         },
         max_draft_tokens,
         vision_model_path: vision_model.into(),
+    })
+}
+
+/// NemoChonk Nano (Mistral 5) text serving, autoregressive or with its MTP
+/// head, and with `--mmproj` image input, with the checks of the extension's
+/// `CreateNemoChonkTextRunner`.
+fn start_nemochonk(
+    options: &LlmOptions,
+    session_count: usize,
+) -> Result<Arc<dyn TextGenerationBackend>> {
+    let persistence = !options.cache_disk_directory.as_os_str().is_empty();
+    let runner = gufo_nemochonk_nano::runner::load(&nemochonk_options(
+        &options.model,
+        options.max_context,
+        persistence,
+        options.speculative,
+        &options.draft_model_path,
+        options.max_draft_tokens,
+        &options.vision_model,
+    )?)?;
+    let disk_cache = persistence.then(|| options.disk_cache());
+    Ok(Arc::new(start_backend(runner, disk_cache, options, session_count)?))
+}
+
+/// The runner options of NemoChonk Nano (`CreateNemoChonkTextRunner`'s
+/// checks): the MTP head (`--speculative mtp --mtp-model`) drafting, nothing
+/// else; and the vision projector of `--mmproj`.
+pub(crate) fn nemochonk_options(
+    model: &str,
+    max_context: u32,
+    persistence: bool,
+    speculative: serve_cli::SpeculativeBackend,
+    draft_model: &str,
+    max_draft_tokens: u32,
+    vision_model: &str,
+) -> Result<gufo_nemochonk_nano::runner::RunnerOptions> {
+    let mtp_model_path = match speculative {
+        serve_cli::SpeculativeBackend::Disabled => None,
+        serve_cli::SpeculativeBackend::Mtp if draft_model.is_empty() => {
+            return Err(Error::invalid("nemochonk: MTP needs the sidecar GGUF (--mtp-model)"));
+        }
+        serve_cli::SpeculativeBackend::Mtp => Some(draft_model.into()),
+        _ => return Err(Error::invalid("nemochonk: the speculative backend is mtp")),
+    };
+    Ok(gufo_nemochonk_nano::runner::RunnerOptions {
+        model_path: model.into(),
+        max_context,
+        persistence,
+        mtp_model_path,
+        vision_model_path: (!vision_model.is_empty()).then(|| vision_model.into()),
+        max_draft_tokens,
     })
 }
 

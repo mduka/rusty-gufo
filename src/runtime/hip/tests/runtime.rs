@@ -1117,7 +1117,7 @@ mod weights {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
-    use gufo_hip::{Bf16, FileUpload, MappedFile, Placement, Stream, WeightLoader};
+    use gufo_hip::{Bf16, FileRange, FileUpload, MappedFile, Placement, Stream, WeightLoader};
 
     const FILE_BYTES: usize = 40 << 20;
 
@@ -1222,6 +1222,38 @@ mod weights {
         let mut fresh = FileUpload::new().unwrap();
         assert!(fresh.copy(&file, 0, 16, small).is_err());
         drop(Arc::clone(&file));
+    }
+
+    /// `copy_ranges` puts each range at its own place of one buffer and
+    /// leaves the bytes between them; a range past either end is refused.
+    #[test]
+    fn one_buffer_takes_several_file_ranges() {
+        let test_file = TestFile::create(Path::new(env!("CARGO_TARGET_TMPDIR")), "ranges");
+        let file = MappedFile::open(&test_file.0).unwrap();
+        let stream = Stream::new().unwrap();
+        // (file offset, bytes, destination offset)
+        let parts = [(4099, 17 << 20, 256), (0, 34, (17 << 20) + 512), (99, 1, 0)];
+        let ranges = parts.map(|(offset, size, at)| FileRange { file: &file, offset, size, at });
+        let len = 18 << 20;
+        let mut buffer = stream.alloc::<u8>(len).unwrap();
+        stream.fill_bytes(buffer.as_mut_slice(), 0xA5).unwrap();
+        let mut upload = FileUpload::new().unwrap();
+        upload.copy_ranges(&ranges, buffer).unwrap();
+        let buffers = upload.finish().unwrap();
+        assert_eq!(buffers.len(), 1);
+        let mut got = vec![0u8; len];
+        stream.download(buffers[0].as_slice(), &mut got).unwrap();
+        let mut expected = vec![0xA5u8; len];
+        for (offset, size, at) in parts {
+            expected[at..at + size].copy_from_slice(&file.bytes()[offset..offset + size]);
+        }
+        assert!(got == expected);
+        for (offset, at) in [(FILE_BYTES - 8, 0), (0, 8)] {
+            let small = stream.alloc::<u8>(16).unwrap();
+            let mut fresh = FileUpload::new().unwrap();
+            let range = FileRange { file: &file, offset, size: 16, at };
+            assert!(fresh.copy_ranges(&[range], small).is_err());
+        }
     }
 
     #[test]

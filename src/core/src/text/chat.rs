@@ -199,6 +199,12 @@ pub struct ChatRequest {
     /// `response_format` (`text.format` in Responses) as a grammar.
     pub response_format: Option<OutputGrammar>,
     pub response_format_description: String,
+    /// The JSON text `response_format` was parsed from, for models whose
+    /// template takes the format itself; empty without one.
+    pub response_format_json: String,
+    /// `response_format_json` is a Responses `text.format`, which holds the
+    /// schema itself.
+    pub response_format_responses: bool,
     /// The Responses `namespace` of each function flattened out of one,
     /// echoed on its calls.
     pub tool_namespaces: BTreeMap<String, String>,
@@ -226,6 +232,8 @@ impl Default for ChatRequest {
             stop_sequences: Vec::new(),
             response_format: None,
             response_format_description: String::new(),
+            response_format_json: String::new(),
+            response_format_responses: false,
             tool_namespaces: BTreeMap::new(),
             lora: Vec::new(),
         }

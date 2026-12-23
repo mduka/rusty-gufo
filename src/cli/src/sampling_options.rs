@@ -57,12 +57,13 @@ pub fn text_preset_of(path: &Path) -> TextModelPreset {
 /// `path` (`TextProvider::sampling_defaults`), which `prompt` and `chat`
 /// resolve on a model's own driver and with text adapters
 /// (`ResolvePromptSampling`): the model's preset, but none for Inkling 2
-/// Mini. Its provider registers no defaults; its runner's, the preset,
-/// reach only `serve`'s requests, so its `prompt` and `chat` keep the
-/// command line's sampling, greedy unless `--temperature` is given.
+/// Mini and NemoChonk Nano. Their providers register no defaults; their
+/// runners', the presets, reach only `serve`'s requests, so their `prompt`
+/// and `chat` keep the command line's sampling, greedy unless
+/// `--temperature` is given.
 pub fn provider_preset_of(path: &Path) -> TextModelPreset {
     match text_preset_of(path) {
-        TextModelPreset::Inkling2 => TextModelPreset::Unspecified,
+        TextModelPreset::Inkling2 | TextModelPreset::NemoChonk => TextModelPreset::Unspecified,
         preset => preset,
     }
 }

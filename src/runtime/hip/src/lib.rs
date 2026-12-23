@@ -125,4 +125,4 @@ pub use stream::{
     device_memory, device_memory_raw, heap_fits_above_reserve, runtime_version,
 };
 pub use table::RowTable;
-pub use weights::{FileUpload, LoadedWeights, Pending, Placement, WeightLoader};
+pub use weights::{FileRange, FileUpload, LoadedWeights, Pending, Placement, WeightLoader};

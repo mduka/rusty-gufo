@@ -128,9 +128,10 @@ then splits into groups of about 250 ms of the time such a pass spends on a
 context as deep (Gufo #1299). Prompts prefill shortest remaining first
 (`Policy::next_prefill`, Gufo #1861): one that a unit finishes goes first, then
 one that waited while others prefilled twice its remaining tokens
-(`PREFILL_AGING`), then the shortest; ties go to the earlier arrival. Qwen3.8 27B, dense
-Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash and Nemotron 3.5 Bolt split
-their passes; Gemma 4 and Qwen3.6 35B-A3B declare one group of 512 tokens. A
+(`PREFILL_AGING`), then the shortest; ties go to the earlier arrival. Qwen3.8
+27B, dense Qwen3.5, Qwen3.8 Flash-Next, DeepSeek V4 Flash, Nemotron 3.5 Bolt,
+Inkling 2 Mini and NemoChonk Nano split their passes; Gemma 4 and Qwen3.6
+35B-A3B declare one group of 512 tokens. A
 lone prompt keeps the profile's pass width while a free session could admit
 an arrival (`WorkQueues::admission_open`), so the arrival waits for one such
 pass; with every session taken it runs whole. It stops after each unit while

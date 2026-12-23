@@ -128,6 +128,9 @@ pub enum TextModelPreset {
     /// without truncation in every thinking mode, the Unsloth and OpenAI
     /// defaults Gufo 0.39.0's runner publishes (`sampling_defaults`).
     Inkling2,
+    /// NemoChonk Nano (Mistral 5, `nemochonk`): its model card's defaults,
+    /// temperature 1.0 and min-p 0.005, in every thinking mode.
+    NemoChonk,
 }
 
 /// Which sampling fields the caller set explicitly: presence, not value,
@@ -163,8 +166,8 @@ impl SamplingOverrides {
 }
 
 /// The preset of a text model artifact (`TextPreset`): DeepSeek V4 Flash,
-/// Nemotron 3.5 Bolt, Gemma 4, Inkling 2 Mini, Qwen3.8 Flash-Next and the
-/// 27B.
+/// Nemotron 3.5 Bolt, Gemma 4, Inkling 2 Mini, NemoChonk Nano, Qwen3.8
+/// Flash-Next and the 27B.
 pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
     let architecture = gguf.string("general.architecture").unwrap_or_default();
     if architecture == b"deepseek4" {
@@ -178,6 +181,9 @@ pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
     }
     if architecture == b"inkling2_loop" {
         return TextModelPreset::Inkling2;
+    }
+    if architecture == b"nemochonk" {
+        return TextModelPreset::NemoChonk;
     }
     let key = |name: &str| format!("{}.{name}", String::from_utf8_lossy(architecture));
     // Embedded MTP layers count towards block_count but not to the stack.
@@ -200,7 +206,7 @@ pub fn text_preset(gguf: &crate::gguf::Gguf<'_>) -> TextModelPreset {
 /// top-p 0.95 and top-k 20, answers directly at 0.7, 0.8, 20 with presence
 /// penalty 1.5; DeepSeek V4 Flash and Nemotron 3.5 Bolt sample at 1.0 and
 /// 0.95, Gemma 4 at 1.0, 0.95 and top-k 64, Inkling 2 Mini at 1.0 without
-/// truncation.
+/// truncation, NemoChonk Nano at 1.0 and min-p 0.005.
 pub fn resolve_text_sampling(
     model: TextModelPreset,
     thinking: Option<bool>,
@@ -216,6 +222,10 @@ pub fn resolve_text_sampling(
     }
     if model == TextModelPreset::Inkling2 {
         result.top_p = 1.0;
+    }
+    if model == TextModelPreset::NemoChonk {
+        result.top_p = 1.0;
+        result.min_p = 0.005;
     }
     if model == TextModelPreset::Qwen38 {
         result.top_k = 20;
@@ -381,48 +391,46 @@ pub fn collect_logprobs(
     if count > MAX_LOGPROBS || selected as usize >= logits.len() {
         return Err(Error::invalid("invalid logprob selection"));
     }
-    let mut maximum = f64::NEG_INFINITY;
-    for &value in logits {
-        if value.is_nan() || value == f32::INFINITY {
-            return Err(Error::runtime("non-finite target logits"));
-        }
-        maximum = maximum.max(f64::from(value));
+    // Without an early exit both passes vectorize.
+    let invalid = |value: f32| value.is_nan() | (value == f32::INFINITY);
+    if logits.iter().fold(false, |found, &value| found | invalid(value)) {
+        return Err(Error::runtime("non-finite target logits"));
     }
+    let maximum = logits.chunks(SKIP_BLOCK).map(block_maximum).fold(f32::NEG_INFINITY, f32::max);
+    let maximum = f64::from(maximum);
     if !maximum.is_finite() {
         return Err(Error::runtime("target logits contain no finite values"));
     }
+    // Four terms a step, added in token order: the sum's bits are those of
+    // one term a step, while it stays in a register across the calls.
+    let term = |value: f32| (f64::from(value) - maximum).exp();
+    let (fours, rest) = logits.as_chunks::<4>();
     let mut sum = 0.0f64;
-    for &value in logits {
-        sum += (f64::from(value) - maximum).exp();
+    for four in fours {
+        let (a, b, c, d) = (term(four[0]), term(four[1]), term(four[2]), term(four[3]));
+        sum = sum + a + b + c + d;
+    }
+    for &value in rest {
+        sum += term(value);
     }
     let log_sum = sum.ln();
     let entry = |token: TokenId| TokenLogprob {
         token,
         logprob: (f64::from(logits[token as usize]) - maximum) - log_sum,
     };
-    let mut result = TokenLogprobs { selected: entry(selected), top: Vec::new() };
-    if count > 0 {
-        // `std::partial_sort` under a strict total order: the same prefix.
-        let better = |a: &TokenId, b: &TokenId| {
-            let (left, right) = (logits[*a as usize], logits[*b as usize]);
-            if left == right {
-                a.cmp(b)
-            } else if left > right {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        };
-        let mut ids: Vec<TokenId> = (0..logits.len() as TokenId).collect();
-        let size = (count as usize).min(ids.len());
-        if size < ids.len() {
-            ids.select_nth_unstable_by(size, better);
+    // The best tokens so far, best first. Tokens come in ascending order, so
+    // one goes after those of its value and replaces only a worse last one.
+    let size = (count as usize).min(logits.len());
+    let mut best: Vec<(f32, TokenId)> = Vec::with_capacity(size + 1);
+    for (token, &value) in (0..).zip(logits) {
+        if best.len() == size && best.last().is_none_or(|&(worst, _)| value <= worst) {
+            continue;
         }
-        ids.truncate(size);
-        ids.sort_unstable_by(better);
-        result.top = ids.into_iter().map(entry).collect();
+        best.insert(best.partition_point(|&(kept, _)| kept >= value), (value, token));
+        best.truncate(size);
     }
-    Ok(Some(result))
+    let top = best.into_iter().map(|(_, token)| entry(token)).collect();
+    Ok(Some(TokenLogprobs { selected: entry(selected), top }))
 }
 
 /// Per-token penalty counts: the repetition window flag and the count over
@@ -605,6 +613,12 @@ fn adjusted_logit(
         return Ok(f64::from(logit));
     };
     finite_penalized(penalize(f64::from(logit), config, penalty))
+}
+
+/// A stretch of a logit row; see `SamplerState::for_each_run`.
+enum Run<'a> {
+    Plain(&'a [f32]),
+    Penalized(f64),
 }
 
 /// The vocabulary block the samplers test as a whole before visiting its
@@ -1903,10 +1917,10 @@ impl SamplerState {
             }
             return self.sample_greedy(logits);
         }
-        // The distribution's linear case (the whole row, temperature and
-        // min-p only), drawn without materializing the distribution.
-        let needs_floor = self.config.min_p > 0.0 && self.config.min_keep > 1;
-        if self.config.top_k == 0 && self.config.top_p == 1.0 && !needs_floor {
+        // The distribution's linear case without min-p (the whole row and the
+        // temperature only), drawn without materializing the distribution.
+        // Under min-p the distribution keeps few tokens and is the faster way.
+        if self.config.top_k == 0 && self.config.top_p == 1.0 && self.config.min_p <= 0.0 {
             return self.sample_linear_row(logits);
         }
         let distribution = self.distribution(logits)?;
@@ -1919,7 +1933,7 @@ impl SamplerState {
     /// quotients subtracted from the same uniform in token order, and no
     /// draw when a single token keeps a non-zero probability.
     fn sample_linear_row(&mut self, logits: &[f32]) -> Result<TokenId> {
-        /// Not a candidate: below every threshold, and exp(-inf) = 0.
+        /// Not a candidate: exp(-inf) = 0.
         const SKIPPED: f64 = f64::NEG_INFINITY;
         thread_local! {
             static WEIGHTS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1951,18 +1965,9 @@ impl SamplerState {
                 return Err(Error::runtime("logit distribution contains no finite values"));
             }
             let temperature = f64::from(self.config.temperature);
-            let threshold = if self.config.min_p > 0.0 {
-                maximum + temperature * f64::from(self.config.min_p).ln()
-            } else {
-                f64::NEG_INFINITY
-            };
             let exps = |part: &mut [f64]| {
                 for value in part {
-                    *value = if *value >= threshold {
-                        ((*value - maximum) / temperature).exp()
-                    } else {
-                        0.0
-                    };
+                    *value = ((*value - maximum) / temperature).exp();
                 }
             };
             let threads = *ROW_THREADS.get_or_init(row_threads);
@@ -2075,6 +2080,27 @@ impl SamplerState {
         Ok(())
     }
 
+    /// Visits the row in token order as runs with their first token: the
+    /// logits between penalized tokens as they are, and each finite penalized
+    /// logit's value.
+    fn for_each_run(&self, logits: &[f32], mut visit: impl FnMut(usize, Run<'_>)) -> Result<()> {
+        let mut begin = 0;
+        for penalty in &self.penalty_counts {
+            let token = penalty.token as usize;
+            let Some(&logit) = logits.get(token) else {
+                break;
+            };
+            visit(begin, Run::Plain(&logits[begin..token]));
+            begin = token + 1;
+            if logit.is_finite() {
+                let value = finite_penalized(penalize(f64::from(logit), &self.config, penalty))?;
+                visit(token, Run::Penalized(value));
+            }
+        }
+        visit(begin, Run::Plain(&logits[begin..]));
+        Ok(())
+    }
+
     /// The greedy token among those the grammar admits, reading the mask
     /// directly rather than masking a copy of the logits; ties keep the
     /// lowest token ID (`SampleConstrainedGreedy`).
@@ -2108,47 +2134,40 @@ impl SamplerState {
     /// distribution is the same while large vocabularies under min-p keep a
     /// few entries instead of one per token.
     fn linear_distribution(&self, logits: &[f32]) -> Result<SamplingDistribution> {
-        let penalized = !self.penalty_counts.is_empty();
-        let (maximum, finite) = if penalized {
-            let mut maximum = f64::NEG_INFINITY;
-            let mut finite = 0usize;
-            self.for_each_adjusted(logits, |_, value| {
-                maximum = maximum.max(value);
-                finite += 1;
-            })?;
-            (maximum, finite)
-        } else {
-            finite_maximum(logits)
-        };
+        let mut maximum = f64::NEG_INFINITY;
+        let mut finite = 0usize;
+        self.for_each_run(logits, |_, run| {
+            let (best, count) = match run {
+                Run::Plain(logits) => finite_maximum(logits),
+                Run::Penalized(value) => (value, 1),
+            };
+            maximum = maximum.max(best);
+            finite += count;
+        })?;
         if finite == 0 {
             return Err(Error::runtime("logit distribution contains no finite values"));
         }
         let temperature = f64::from(self.config.temperature);
-        let threshold = if self.config.min_p > 0.0 {
-            maximum + temperature * f64::from(self.config.min_p).ln()
-        } else {
-            f64::NEG_INFINITY
+        let min_p = f64::from(self.config.min_p);
+        let threshold =
+            if min_p > 0.0 { maximum + temperature * min_p.ln() } else { f64::NEG_INFINITY };
+        let weigh = move |value: f64| {
+            if value >= threshold { ((value - maximum) / temperature).exp() } else { 0.0 }
         };
-        let mut candidates = Vec::with_capacity(logits.len());
-        let mut total = 0.0;
-        let mut keep = |index: usize, value: f64| {
-            let weight =
-                if value >= threshold { ((value - maximum) / temperature).exp() } else { 0.0 };
-            if weight != 0.0 {
-                total += weight;
-                candidates.push(Probability { token: index as TokenId, value: weight });
-            }
-        };
-        if penalized {
-            self.for_each_adjusted(logits, &mut keep)?;
-        } else {
-            for (index, &logit) in logits.iter().enumerate() {
-                if logit.is_finite() {
-                    keep(index, f64::from(logit));
+        let mut weights = Weights { entries: Vec::with_capacity(logits.len()), total: 0.0 };
+        self.for_each_run(logits, |begin, run| match run {
+            Run::Plain(logits) if min_p > 0.0 => {
+                // Almost every block lies below the threshold.
+                for (index, block) in logits.chunks(SKIP_BLOCK).enumerate() {
+                    if f64::from(block_maximum(block)) >= threshold {
+                        weights.extend(begin + index * SKIP_BLOCK, block, weigh);
+                    }
                 }
             }
-        }
-        SamplingDistribution::with_total(candidates, total)
+            Run::Plain(logits) => weights.extend(begin, logits, weigh),
+            Run::Penalized(value) => weights.push(begin, weigh(value)),
+        })?;
+        SamplingDistribution::with_total(weights.entries, weights.total)
     }
 
     /// The filtered candidates better-first, their values still penalized
@@ -2247,6 +2266,38 @@ fn finite_maximum(logits: &[f32]) -> (f64, usize) {
         finite += count[chain];
     }
     (maximum, finite)
+}
+
+/// The nonzero weights of a distribution in token order, and their sum.
+struct Weights {
+    entries: Vec<Probability>,
+    total: f64,
+}
+
+impl Weights {
+    fn push(&mut self, token: usize, weight: f64) {
+        if weight != 0.0 {
+            self.total += weight;
+            self.entries.push(Probability { token: token as TokenId, value: weight });
+        }
+    }
+
+    /// The weights of the finite logits from token `begin` on.
+    fn extend(&mut self, begin: usize, logits: &[f32], weigh: impl Fn(f64) -> f64) {
+        // A local sum stays in a register across the calls of exp.
+        let mut total = self.total;
+        for (offset, &logit) in logits.iter().enumerate() {
+            if logit.is_finite() {
+                let weight = weigh(f64::from(logit));
+                if weight != 0.0 {
+                    total += weight;
+                    let token = (begin + offset) as TokenId;
+                    self.entries.push(Probability { token, value: weight });
+                }
+            }
+        }
+        self.total = total;
+    }
 }
 
 /// The first index of the largest finite logit, as the scan `logit > best &&
@@ -2427,6 +2478,12 @@ mod tests {
             assert_eq!(
                 (inkling.temperature, inkling.top_p, inkling.top_k, inkling.min_p),
                 (1.0, 1.0, 0, 0.0)
+            );
+            let nemochonk =
+                resolve_text_sampling(TextModelPreset::NemoChonk, thinking, &configured, &none);
+            assert_eq!(
+                (nemochonk.temperature, nemochonk.top_p, nemochonk.top_k, nemochonk.min_p),
+                (1.0, 1.0, 0, 0.005)
             );
         }
         // An explicit zero overrides the preset; unset fields follow it.

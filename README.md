@@ -25,8 +25,9 @@ speed, load time and memory are measured against that build
 
 - **Models:** Qwen3.8 27B and the dense Qwen3.5 0.8B to 9B, Qwen3.6 35B-A3B,
   Qwen3.8 Flash-Next, Qwen4 35B-A3B, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5
-  Bolt, Qwen3-ASR, Nemotron 3.5 ASR, Qwen3-TTS, OmniVoice, VoxCPM2,
-  EmbeddingGemma 2, Qwen3-Reranker-0.6B, Qwen-Image-2.1 and MiniMax H3.
+  Bolt, NemoChonk Nano 95B-A7B (Mistral 5), Qwen3-ASR, Nemotron 3.5 ASR,
+  Qwen3-TTS, OmniVoice, VoxCPM2, EmbeddingGemma 2, Qwen3-Reranker-0.6B,
+  Qwen-Image-2.1 and MiniMax H3.
 - **Speculative decoding:** DFlash2, MTP, DSpark and LiLiCorr drafters, with
   greedy output identical to decoding without them.
 - **APIs:** OpenAI Chat Completions, Responses, embeddings, audio, images and
@@ -67,6 +68,7 @@ about 88% of its speed. Rules, interfaces and the measurements:
 | DeepSeek V4 Flash | Text → text | Autoregressive, DSpark | [DeepSeek V4 Flash](docs/models/deepseek-v4-flash/README.md) |
 | Gemma 4 (26B-A4B; 31B and 31B QAT unchecked) | Text, images → text | Autoregressive, MTP | [Gemma 4](docs/models/gemma-4/README.md) |
 | Nemotron 3.5 Bolt 74B-A9B | Text, images → text | Autoregressive, LiLiCorr | [Nemotron 3.5 Bolt](docs/models/nemotron-3.5-bolt/README.md) |
+| NemoChonk Nano 95B-A7B (Mistral 5) | Text, images → text | Autoregressive, MTP | [NemoChonk Nano](docs/models/nemochonk-nano/README.md) |
 | Qwen3-ASR 1.7B | Audio → text | Batch and streaming transcription | [Qwen3-ASR](docs/models/qwen3-asr/README.md) |
 | Nemotron 3.5 ASR Streaming 0.6B | Audio → text in 40 languages | Batch and streaming transcription, language detection | [Nemotron 3.5 ASR](docs/models/nemotron-3.5-asr/README.md) |
 | Qwen3-TTS 12Hz 1.7B | Text, reference audio → speech | Custom voices, voice design, cloning | [Qwen3-TTS](docs/models/qwen3-tts/README.md) |

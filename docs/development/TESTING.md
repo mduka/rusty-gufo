@@ -143,6 +143,9 @@ directory), `GUFO_VOXCPM_MODEL`, `GUFO_VOXCPM_GGUF` and
 (the Nemotron 3.5 ASR Hugging Face directory) and `GUFO_QWEN3_RERANKER_MODEL`
 (the Qwen3-Reranker-0.6B Hugging Face directory, as Gufo's devlab names it). Unset, the
 variable's name stands in for the path, so the failure says what to set.
+The NemoChonk Nano tests read `GUFO_NEMOCHONK_NANO_MODEL` (the first of the
+two UD-Q4_K_XL shards), `GUFO_NEMOCHONK_NANO_MTP_MODEL` and
+`GUFO_NEMOCHONK_NANO_MMPROJ`, and have no default either.
 The Qwen4 35B-A3B tests read `GUFO_QWEN4_MODEL` (the first of the two
 UD-Q4_K_XL shards), `GUFO_QWEN4_MTP_MODEL` (the Q8_0 MTP file),
 `GUFO_QWEN4_MMPROJ` and `GUFO_QWEN4_DFLASH_MODEL` (RadixArk's DFlash2
@@ -170,13 +173,14 @@ Gufo's test exits 77.
 
 ## Local fixtures
 
-Most fixtures are in the repository. Five sets are too large and are
+Most fixtures are in the repository. Six sets are too large and are
 recorded locally; the tests that read them fail with the path they expect:
 
 | Set | Variable (default) | Read by | Recorded by |
 | --- | --- | --- | --- |
 | Flash-Next C++ dumps (2.3 GB) | `GUFO_FLASH_NEXT_FIXTURES` (`target/flash-next`) | The Flash-Next forward and session tests | The prompts from `tests/prompt_fixtures.rs` (the first tokens of `docs/development/DESIGN.md`), then `src/models/qwen38_flash_next/tests/reference/cpp_*.cpp`, built against Gufo v0.44.0 with the same ROCm as the Rust build (`tests/reference/build.sh`; each file's header gives the arguments): the kernels are Gufo's, but another compiler orders their arithmetic differently. The DFlash2 sessions are `cpp_session_dump`'s with `dflash2=DRAFTER` in place of the MTP file (the `cpp-dflash2-*` directories, as Qwen4's [checks](models/qwen4-35b-a3b/CHECKS.md#on-the-device) list them) |
 | Qwen4 35B-A3B C++ dumps | `GUFO_QWEN4_FIXTURES` (`target/qwen4-35b-a3b`) | The Qwen4 35B-A3B forward and session tests | As the Flash-Next dumps, with `src/models/qwen4_35b_a3b/tests/reference/cpp_*.cpp` built against Gufo v0.44.0 on Unsloth's upload `400b9113`; the commands, with the 50-token prompt also in passes of 32 and 16 rows, are in its [checks](models/qwen4-35b-a3b/CHECKS.md#on-the-device) |
+| NemoChonk Nano C++ dumps | `GUFO_NEMOCHONK_NANO_FIXTURES` (no default) | The NemoChonk Nano tokenizer, engine, rounds and vision tests | `src/models/nemochonk_nano/tests/reference/*_dump.cpp` and Gufo's `nemochonk_tokenize_tool`, built against Gufo v0.44.0 by `tests/reference/build.sh`; the commands are in its [checks](models/nemochonk-nano/CHECKS.md#recording-the-fixtures) |
 | Dense Qwen MTP test head | `GUFO_QWEN27B_MTP` (`target/qwen-mtp/qwen36-mtp-head.gguf`) | `gufo-qwen35`'s MTP test | `src/models/qwen35/tests/reference/mtp_test_head.py` from the Qwen3.6 27B MTP GGUF |
 | Qwen-Image C++ dumps and PNG corpus | `QWEN_IMAGE_CPP_DUMPS`, `QWEN_IMAGE_PNG_CORPUS` (`target/image-ref/cpp`, `/png`) | Only the ignored recording and comparison tests of `gufo-qwen-image-21` | `src/models/qwen_image_21/tests/reference/cpp_reference.cpp` and the ignored `write_png_corpus` test |
 | MiniMax H3 C++ dumps (about 5 GB) | `GUFO_MINIMAX_H3_FIXTURES` (`target/minimax-h3`) | Every `gufo-minimax-h3` test that compares with the C++ build: the host dump's (`--features models`), the model and the end-to-end tests | `src/models/minimax_h3/tests/reference/cpp_*_dump.cpp`, built against Gufo v0.40.0 by `tests/reference/build.sh`, and Gufo's C++ `gufo video` for the `cli/` cases; one directory per stage with an `index.json` of SHA-256s, written last. The stages: `host`; `prompt/{p6,p60,p1k}-L50`, `-L4` and `-no-prefetch-L4`; `block/{0,49}-{528,1872,7136}-{row_parallel,scalar}`, and `block/{0,49}-37716-row_parallel` for the ignored tests (to be recorded); `denoiser/{dev,exact-3,fast,dev-keyframe}`; `vae/{dev,dev-cli,exact-3,dev-keyframe}`; `keyframe/{dev-first-last,exact-first-last,exact-last-1664}`; `cli/{dev,dev-keyframe,exact,fast}`. The commands are in its [checks](models/minimax-h3/CHECKS.md#recording-the-c-dumps) |

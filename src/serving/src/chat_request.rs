@@ -315,7 +315,13 @@ impl Host for Decoder<'_, '_> {
                     Ok(format) => {
                         let chat = &mut self.pending.chat;
                         chat.response_format = format.map(gufo_core::text::OutputGrammar);
+                        chat.response_format_json.clear();
+                        chat.response_format_responses = false;
                         if chat.response_format.is_some() {
+                            chat.response_format_json = json
+                                .map(|json| String::from_utf8_lossy(json).into_owned())
+                                .unwrap_or_default();
+                            chat.response_format_responses = text_format;
                             let source = if text_format {
                                 found
                             } else {

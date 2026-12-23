@@ -15,6 +15,7 @@ to make it faster. How to use a model is on its page under
 | Gemma 4 | `src/models/gemma4` | gemma4-gufo-extension `4de6bc4` (engine of `a31ce42`) | [checks](gemma-4/CHECKS.md) | [experiments](gemma-4/EXPERIMENTS.md) |
 | Nemotron 3.5 Bolt | `src/models/nemotron` | gufo-extensions/nemotron `62f85dc` | [checks](nemotron-3.5-bolt/CHECKS.md) | [experiments](nemotron-3.5-bolt/EXPERIMENTS.md) |
 | Inkling 2 Mini | `src/models/inkling2` | Gufo v0.43.0 | [checks](inkling-2-mini/CHECKS.md) | |
+| NemoChonk Nano 95B-A7B (Mistral 5) | `src/models/nemochonk_nano` | Gufo v0.44.0 | [checks](nemochonk-nano/CHECKS.md) | |
 | Qwen3-ASR 1.7B | `src/models/qwen3_asr` | Gufo v0.42.0 (timed results of v0.43.0) | [checks](qwen3-asr/CHECKS.md) | [experiments](qwen3-asr/EXPERIMENTS.md) |
 | Qwen3-TTS 1.7B | `src/models/qwen3_tts` | Gufo v0.43.0 | [checks](qwen3-tts/CHECKS.md) | [experiments](qwen3-tts/EXPERIMENTS.md) |
 | OmniVoice | `src/models/omnivoice` | gufo-extensions/omnivoice `4bf376c` | [checks](omnivoice/CHECKS.md) | [experiments](omnivoice/EXPERIMENTS.md) |

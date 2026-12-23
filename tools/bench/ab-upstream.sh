@@ -50,6 +50,7 @@
 #   GUFO_QWEN4_MODEL (the first shard; its own MTP head), GUFO_QWEN4_DFLASH_MODEL
 #   GUFO_DEEPSEEK_V4_FLASH_MODEL, GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL
 #   GUFO_INKLING2_MODEL, GUFO_INKLING2_DFLASH_MODEL
+#   GUFO_NEMOCHONK_NANO_MODEL (the first shard), GUFO_NEMOCHONK_NANO_MTP_MODEL
 #   GUFO_QWEN3_ASR_MODEL, GUFO_QWEN3_ASR_AUDIO (an English recording, WAV)
 #   GUFO_QWEN3_TTS_CUSTOMVOICE, GUFO_QWEN3_TTS_VOICEDESIGN (checkpoint dirs)
 #   GUFO_QWEN_IMAGE_MODEL, GUFO_EMBEDDING_GEMMA2_MODEL (checkpoint dirs)
@@ -215,6 +216,7 @@ FND=${GUFO_FLASH_NEXT_DFLASH_MODEL:-} QW4=${GUFO_QWEN4_MODEL:-}
 QW4D=${GUFO_QWEN4_DFLASH_MODEL:-}
 DS=${GUFO_DEEPSEEK_V4_FLASH_MODEL:-} DSP=${GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL:-}
 IK=${GUFO_INKLING2_MODEL:-} IKD=${GUFO_INKLING2_DFLASH_MODEL:-}
+NC=${GUFO_NEMOCHONK_NANO_MODEL:-} NCM=${GUFO_NEMOCHONK_NANO_MTP_MODEL:-}
 
 # Text: prompt processing and generation, autoregressive and speculative.
 ab q27-q4-ar 8 3 GUFO_QWEN27B_MODEL -- \
@@ -271,6 +273,12 @@ ab serve-inkling-ar 6 1 GUFO_INKLING2_MODEL -- \
 ab serve-inkling-dflash2 6 1 GUFO_INKLING2_MODEL GUFO_INKLING2_DFLASH_MODEL -- \
   serve --model "$IK" --name dflash2 \
   --server-args "--speculative dflash2 --dflash-model $IKD" --concurrency 1,4
+# So is NemoChonk Nano, whose provider has no bench driver either.
+ab serve-nemochonk-ar 6 1 GUFO_NEMOCHONK_NANO_MODEL -- \
+  serve --model "$NC" --name ar --concurrency 1,4
+ab serve-nemochonk-mtp 6 1 GUFO_NEMOCHONK_NANO_MODEL GUFO_NEMOCHONK_NANO_MTP_MODEL -- \
+  serve --model "$NC" --name mtp \
+  --server-args "--speculative mtp --mtp-model $NCM" --concurrency 1,4
 # Sampled without top-k: verification takes a target distribution over the
 # whole vocabulary per drafted token, on the host for Flash-Next and DeepSeek.
 ab serve-q27-dflash2-t08 6 1 GUFO_QWEN27B_MODEL GUFO_QWEN27B_DFLASH -- \
@@ -285,6 +293,9 @@ ab serve-q4-mtp-t08 6 1 GUFO_QWEN4_MODEL -- \
 ab serve-ds-dspark-t08 4 1 GUFO_DEEPSEEK_V4_FLASH_MODEL GUFO_DEEPSEEK_V4_FLASH_DSPARK_MODEL -- \
   serve --model "$DS" --name dspark-t08 --temperature 0.8 \
   --server-args "--speculative dspark --dspark-model $DSP --seed 42" --concurrency 1,4
+ab serve-nemochonk-mtp-t08 6 1 GUFO_NEMOCHONK_NANO_MODEL GUFO_NEMOCHONK_NANO_MTP_MODEL -- \
+  serve --model "$NC" --name mtp-t08 --temperature 0.8 \
+  --server-args "--speculative mtp --mtp-model $NCM --seed 42" --concurrency 1,4
 # Constrained: a greedy routing reply under a JSON schema whose keys and
 # enum strings the grammar forces, drafted after the drafter's tokens (Gufo
 # #1780) and, without a drafter, verified up to 8 per pass while the

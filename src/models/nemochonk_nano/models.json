@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "name": "nemochonk_nano",
+  "version": "0.1.0",
+  "models": [
+    {
+      "id": "nemochonk-nano-95b-a7b-q4",
+      "provider": "nemochonk-nano",
+      "license": "other",
+      "description": "NemoChonk Nano 95B-A7B Preview, Unsloth UD-Q4_K_XL GGUF with its MTP layer and vision projector",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--model",
+          "install": "required",
+          "source": {
+            "hf": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290"
+          },
+          "include": [
+            "UD-Q4_K_XL/*"
+          ],
+          "entry": "UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+        },
+        {
+          "role": "mtp",
+          "option": "--mtp-model",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290"
+          },
+          "include": [
+            "mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+          ]
+        },
+        {
+          "role": "mmproj",
+          "option": "--mmproj",
+          "install": "default",
+          "source": {
+            "hf": "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            "revision": "25d0e9572ce7fec24a70273d1b1e745f5f052290"
+          },
+          "include": [
+            "mmproj-BF16.gguf"
+          ]
+        }
+      ]
+    }
+  ]
+}

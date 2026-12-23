@@ -66,6 +66,8 @@ members = [
   "src/models/loom/embed",
   "src/models/minimax_h3",
   "src/models/minimax_h3/kernels",
+  "src/models/nemochonk_nano",
+  "src/models/nemochonk_nano/kernels",
   "src/models/nemotron",
   "src/models/nemotron/kernels",
   "src/models/nemotron_asr",

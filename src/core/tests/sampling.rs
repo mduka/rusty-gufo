@@ -1020,11 +1020,8 @@ fn top_p_over_a_large_vocabulary_matches_the_definition() {
     }
 }
 
-/// Top-p, then min-p, by definition over a sampler's penalty counts: the
-/// shortest prefix of the sorted finite penalized logits, at least
-/// `min_keep`, whose softmax mass reaches top-p times the token-order sum
-/// over every token; normalized in that order.
-fn top_p_by_definition(
+/// The finite logits in token order, penalized by definition.
+fn penalized_values(
     logits: &[f32],
     config: &SamplingConfig,
     penalties: &[TokenPenalty],
@@ -1049,6 +1046,19 @@ fn top_p_by_definition(
         }
         values.push(Probability { token, value });
     }
+    values
+}
+
+/// Top-p, then min-p, by definition over a sampler's penalty counts: the
+/// shortest prefix of the sorted finite penalized logits, at least
+/// `min_keep`, whose softmax mass reaches top-p times the token-order sum
+/// over every token; normalized in that order.
+fn top_p_by_definition(
+    logits: &[f32],
+    config: &SamplingConfig,
+    penalties: &[TokenPenalty],
+) -> Vec<Probability> {
+    let values = penalized_values(logits, config, penalties);
     let mut sorted = values.clone();
     sorted.sort_by(better);
     let maximum = sorted[0].value;
@@ -1119,6 +1129,62 @@ fn top_p_rows(size: usize) -> Vec<(&'static str, Vec<f32>)> {
         ("flat", vec![0.5; size]),
         ("odd", odd),
     ]
+}
+
+/// Temperature and min-p alone keep the tokens at or above the threshold in
+/// token order with the definition's weights bit for bit, and `sample` draws
+/// from exactly that distribution, on every row and with penalties.
+#[test]
+fn min_p_matches_the_definition_on_adversarial_rows() {
+    let configs = [
+        config(1.0),
+        SamplingConfig { min_p: 0.005, ..config(1.0) },
+        SamplingConfig { min_p: 0.3, ..config(0.05) },
+        SamplingConfig { min_p: 1.0, ..config(0.8) },
+        SamplingConfig {
+            min_p: 0.02,
+            repeat_penalty: 0.8,
+            frequency_penalty: 0.37,
+            presence_penalty: -4.0,
+            ..config(1.5)
+        },
+    ];
+    for size in [300usize, 4099, 40_000] {
+        for (name, logits) in top_p_rows(size) {
+            for config in &configs {
+                let history = [0, 13, 64, 201, size as TokenId - 1];
+                let mut sampler = SamplerState::new(config.clone(), &history).unwrap();
+                for token in [13, 13, 63, 130, 200, 299] {
+                    sampler.accept(token).unwrap();
+                }
+                let values = penalized_values(&logits, config, sampler.penalties());
+                let maximum = values.iter().fold(f64::NEG_INFINITY, |a, v| a.max(v.value));
+                let temperature = f64::from(config.temperature);
+                let threshold = maximum + temperature * f64::from(config.min_p).ln();
+                let mut expected: Vec<_> = values
+                    .iter()
+                    .filter(|v| v.value >= threshold)
+                    .map(|v| (v.token, ((v.value - maximum) / temperature).exp()))
+                    .collect();
+                let total = expected.iter().fold(0.0, |sum, &(_, weight)| sum + weight);
+                expected.iter_mut().for_each(|(_, weight)| *weight /= total);
+                expected.retain(|&(_, weight)| weight != 0.0);
+
+                let actual = sampler.distribution(&logits).unwrap();
+                let bits: Vec<_> =
+                    actual.entries().iter().map(|e| (e.token, e.value.to_bits())).collect();
+                let expected: Vec<_> =
+                    expected.into_iter().map(|(token, weight)| (token, weight.to_bits())).collect();
+                assert_eq!(bits, expected, "{name}, {size} tokens, min-p {}", config.min_p);
+                for _ in 0..8 {
+                    let mut state = sampler.rng_state();
+                    let drawn = actual.sample(&mut state).unwrap();
+                    assert_eq!(sampler.sample(&logits).unwrap(), drawn, "{name}, {size} tokens");
+                    assert_eq!(sampler.rng_state(), state);
+                }
+            }
+        }
+    }
 }
 
 /// The full-row top-p path, whichever way its keep count is decided (the
@@ -1317,6 +1383,38 @@ fn compact_target_contract() {
             refused.is_err_and(|e| e.kind() == ErrorKind::InvalidArgument),
             "compact target refuses unsupported selection semantics"
         );
+    }
+}
+
+/// The sum in steps of four and the kept best tokens have the bits and the
+/// order of one term a token and a sort of the whole row, ties and missing
+/// logits included.
+#[test]
+fn logprobs_equal_a_plain_log_softmax_and_a_full_sort() {
+    let mut state = 7u64;
+    for size in [1usize, 3, 4, 21, 1023, 5000] {
+        let logits: Vec<f32> = (0..size)
+            .map(|i| match next_random(&mut state) % 64 {
+                0 if i > 0 => f32::NEG_INFINITY,
+                // Few values, so that the best ones are tied.
+                1..32 => (next_random(&mut state) % 9) as f32,
+                _ => (next_random(&mut state) % 100_000) as f32 / 8192.0 - 4.0,
+            })
+            .collect();
+        let maximum = f64::from(logits.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+        let sum = logits.iter().fold(0.0, |sum, &v| sum + (f64::from(v) - maximum).exp());
+        let bits =
+            |token: TokenId| ((f64::from(logits[token as usize]) - maximum) - sum.ln()).to_bits();
+        let mut sorted: Vec<TokenId> = (0..size as TokenId).collect();
+        sorted.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+        for count in [0, 1, 3, 20] {
+            let selected = (next_random(&mut state) % size as u64) as TokenId;
+            let result = collect_logprobs(&logits, selected, Some(count)).unwrap().unwrap();
+            assert_eq!(result.selected.logprob.to_bits(), bits(selected));
+            let top: Vec<_> = result.top.iter().map(|t| (t.token, t.logprob.to_bits())).collect();
+            let best = &sorted[..size.min(count as usize)];
+            assert_eq!(top, best.iter().map(|&t| (t, bits(t))).collect::<Vec<_>>());
+        }
     }
 }
 

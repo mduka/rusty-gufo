@@ -35,6 +35,7 @@ mod deepseek;
 mod gemma4;
 pub(crate) mod inkling2;
 pub(crate) mod loom;
+pub(crate) mod nemochonk;
 mod nemotron;
 mod qwen35moe;
 mod qwen4;
@@ -192,7 +193,8 @@ fn parse_effort(value: &str) -> Option<ReasoningEffort> {
 
 /// `ResolvePromptSampling`: the sampling the model's provider recommends
 /// for the thinking mode under the options given on the command line; a
-/// provider without defaults (Inkling 2 Mini's) keeps the command line's.
+/// provider without defaults (Inkling 2 Mini's, NemoChonk Nano's) keeps the
+/// command line's.
 fn resolve_sampling(options: &mut PromptOptions) {
     options.sampling = resolve_text_sampling(
         provider_preset_of(Path::new(&options.model_path)),
@@ -818,7 +820,7 @@ fn respond(
 }
 
 /// The ID of the provider whose driver runs `options`' model, after Gemma 4,
-/// Inkling 2 and Loom: Gufo's provider IDs, and for the models Gufo runs
+/// Inkling 2, NemoChonk and Loom: Gufo's provider IDs, and for the models Gufo runs
 /// as extensions ours (Nemotron 3.5 Bolt's model ID, the Qwen3.6
 /// extension's provider ID).
 fn driver_id(options: &PromptOptions) -> &'static str {
@@ -893,11 +895,14 @@ fn run_prompt(mut o: PromptOptions) -> ExitCode {
     if let Some(code) = refuse_gemma4_options(&o) {
         return code;
     }
-    // Inkling 2 Mini has no driver of its own: the server's backend runs it
-    // (`RunRunnerPrompt`) with the command line's sampling, which Gufo
-    // resolves only for a driver or adapters.
+    // Inkling 2 Mini and NemoChonk Nano have no driver of their own: the
+    // server's backend runs them (`RunRunnerPrompt`) with the command line's
+    // sampling, which Gufo resolves only for a driver or adapters.
     if inkling2::supports(&o) {
         return inkling2::run_prompt(&o, model_load_start);
+    }
+    if nemochonk::supports(&o) {
+        return nemochonk::run_prompt(&o, model_load_start);
     }
     if let Some(code) = o.refuse_driver_options(driver_id, model_load_start) {
         return code;
@@ -1092,10 +1097,14 @@ fn run_chat(mut o: PromptOptions) -> ExitCode {
     if let Some(code) = refuse_gemma4_options(&o) {
         return code;
     }
-    // Inkling 2 Mini has no driver of its own: the server's backend runs it
-    // (`RunRunnerChat`) with the command line's sampling.
+    // Inkling 2 Mini and NemoChonk Nano have no driver of their own: the
+    // server's backend runs them (`RunRunnerChat`) with the command line's
+    // sampling.
     if inkling2::supports(&o) {
         return inkling2::run_chat(&o, model_load_start);
+    }
+    if nemochonk::supports(&o) {
+        return nemochonk::run_chat(&o, model_load_start);
     }
     if let Some(code) = o.refuse_driver_options(driver_id, model_load_start) {
         return code;
@@ -1441,7 +1450,8 @@ mod tests {
     /// the defaults of the model's provider under the options given, for
     /// its driver and, with adapters, its runner. Inkling 2 Mini's provider
     /// has none, so `-s 42` alone stays greedy, with or without adapters, as
-    /// in Gufo; `serve` keeps its runner's defaults (temperature 1).
+    /// in Gufo; `serve` keeps its runner's defaults (temperature 1). NemoChonk
+    /// Nano's has none either.
     #[test]
     fn sampling_follows_the_providers_defaults() {
         let dir = tempfile::tempdir().unwrap();
@@ -1470,6 +1480,7 @@ mod tests {
             gufo_core::sampling::TextModelPreset::Inkling2
         );
         assert_eq!(resolved("inkling2_loop", &["-s", "42"]), sampled(0.0, 0, 1.0));
+        assert_eq!(resolved("nemochonk", &["-s", "42"]), sampled(0.0, 0, 1.0));
         assert_eq!(
             resolved("inkling2_loop", &["--think", "off", "-s", "42"]),
             sampled(0.0, 0, 1.0)
