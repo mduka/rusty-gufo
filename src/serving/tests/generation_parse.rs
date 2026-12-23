@@ -13,24 +13,26 @@
 //!
 //! The `ledger` cases register an invented provider dialect through Gufo's
 //! extension dialect registry, which rusty-gufo does not have; they are
-//! skipped and counted. The ignored `exhaustive` test splits and truncates
-//! long responses at every byte too, not only at a stride, and does not
-//! check the split-dependence counts.
+//! skipped and counted. The `tagged` cases (Gufo #2185) run with Gufo's
+//! test scanner as a runner dialect ([`Tagged`]). The ignored `exhaustive`
+//! test splits and truncates long responses at every byte too, not only at
+//! a stride, and does not check the split-dependence counts.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use gufo_core::json;
-use gufo_core::json_constraint::{JsonConstraint, ToolFormat};
+use gufo_core::json_constraint::{JsonConstraint, TaggedArguments, ToolFormat, ToolSyntax};
 use gufo_core::text::{
-    ChatRequest, ChatTool, Error, GenerationErrorCode, InitialOutputState, OutputGrammar,
-    ReasoningMarkup, ToolChoice,
+    ChatRequest, ChatTool, DialectScan, Error, GenerationErrorCode, InitialOutputState,
+    OutputGrammar, ReasoningMarkup, ScannedArgument, ScannedCall, ToolChoice, ToolDialect,
 };
 use gufo_generation_parse::Event as ParseEvent;
 use gufo_json::{Limits, Number, Numbers, Object, Value};
 use gufo_serve::generation_parse::{
-    GenerationMarkup, GenerationSetup, GenerationStream, parse_generated_text,
-    select_generation_markup,
+    GenerationMarkup, GenerationSetup, GenerationStream, dialect_generation_markup,
+    parse_generated_text, select_generation_markup,
 };
 
 /// The dialect of Gufo's extension registry that rusty-gufo cannot register.
@@ -285,8 +287,173 @@ fn markup(dialect: Option<&str>) -> GenerationMarkup {
         Some("qwen") => select_generation_markup(Some(ToolFormat::Qwen)),
         Some("deepseek") => select_generation_markup(Some(ToolFormat::DeepSeek)),
         Some("inkling2-json") => select_generation_markup(Some(ToolFormat::Inkling2)),
+        Some("tagged") => dialect_generation_markup(&Tagged),
         // A dialect nobody registered has no markup (`SelectToolMarkup`).
         Some(_) => GenerationMarkup::default(),
+    }
+}
+
+const TAG_OPEN: &[u8] = b"<<tag:";
+const TAG_CLOSE: &[u8] = b"<</tag>>";
+
+/// Gufo #2185's tagged test dialect, whose values carry no type, as
+/// MiniMax-M3.1's `<days>3</days>`: `<<tag:NAME>><KEY>VALUE</KEY>...<</tag>>`,
+/// with nested values as elements (`<item>`). Its scanner guesses as such an
+/// extension does: nested elements and a value that parses whole as JSON are
+/// JSON, anything else a string. The declared schema then decides
+/// (`RegisterTaggedToolDialect`, `ScanTaggedToolCalls`).
+struct Tagged;
+
+impl ToolDialect for Tagged {
+    fn id(&self) -> &str {
+        "tagged"
+    }
+
+    fn markers(&self) -> &'static [&'static str] {
+        &["<<tag:"]
+    }
+
+    fn closers(&self) -> &'static [&'static str] {
+        &["<</tag>>"]
+    }
+
+    /// Gufo's syntax closes each value with `</KEY>` (`value_close_prefix`
+    /// and `value_close_suffix`, Gufo #2016) and spells nested values with
+    /// `xml_item`; neither is carried over, and the parser reads only that
+    /// both value openers are equal.
+    fn syntax(&self) -> &ToolSyntax {
+        static SYNTAX: LazyLock<ToolSyntax> = LazyLock::new(|| ToolSyntax {
+            open: "<<tag:".into(),
+            name_suffix: ">>".into(),
+            close: "<</tag>>".into(),
+            name_delimiters: ">".into(),
+            tagged: Some(TaggedArguments {
+                parameter_open: "<".into(),
+                raw_value_open: ">".into(),
+                typed_value_open: ">".into(),
+                ..TaggedArguments::default()
+            }),
+            ..ToolSyntax::default()
+        });
+        &SYNTAX
+    }
+
+    fn scan(&self, text: &[u8], markers: &[&[u8]], partial: bool) -> DialectScan {
+        assert_eq!(markers, [TAG_OPEN], "the scanner receives its own markers");
+        let mut scan = DialectScan::default();
+        let mut cursor = 0;
+        while let Some(begin) = find_from(text, TAG_OPEN, cursor) {
+            let Some(name_end) = find_from(text, b">>", begin + TAG_OPEN.len()) else {
+                return scan;
+            };
+            let mut call = ScannedCall {
+                name: text[begin + TAG_OPEN.len()..name_end].to_vec(),
+                ..ScannedCall::default()
+            };
+            let mut at = name_end + 2;
+            loop {
+                let rest = &text[at..];
+                if rest.starts_with(TAG_CLOSE) {
+                    call.valid = true;
+                    call.complete = true;
+                    cursor = at + TAG_CLOSE.len();
+                    scan.spans.push((begin, cursor));
+                    scan.calls.push(call);
+                    break;
+                }
+                let opens_key = !TAG_CLOSE.starts_with(rest) && rest.first() == Some(&b'<');
+                let Some(key_end) = find(rest, b">").filter(|_| opens_key) else {
+                    // A call later text could still complete is reported
+                    // unfinished.
+                    if partial && rest.first().is_none_or(|&byte| byte == b'<') {
+                        scan.calls.push(call);
+                    }
+                    return scan;
+                };
+                let key = &rest[1..key_end];
+                let closer = [b"</", key, b">"].concat();
+                let Some(value_end) = find_from(rest, &closer, key_end + 1) else {
+                    if partial {
+                        // Hold back a closer that may be arriving, so the
+                        // value only grows.
+                        let value = &rest[key_end + 1..];
+                        let value = &value[..find(value, b"<").unwrap_or(value.len())];
+                        call.unfinished = Some(ScannedArgument {
+                            name: key.to_vec(),
+                            value: value.to_vec(),
+                            is_string: true,
+                        });
+                        scan.calls.push(call);
+                    }
+                    return scan;
+                };
+                call.arguments.push(guess(key, &rest[key_end + 1..value_end]));
+                at += value_end + closer.len();
+            }
+        }
+        scan
+    }
+}
+
+/// `text` as JSON, when it parses whole (`ParsesAsJson`).
+fn tagged_json(text: &[u8]) -> Option<Value> {
+    gufo_json::parse_value(text, Limits::NONE).ok()
+}
+
+/// Nested elements, `<KEY>VALUE</KEY>` separated by whitespace, read back as
+/// JSON: `<item>` children are an array, others an object's members, and a
+/// leaf is JSON when it parses as JSON. Repeated tags of one name do not
+/// nest (`ReadTaggedElements`).
+fn read_tagged_elements(text: &[u8]) -> Option<Value> {
+    let skip = |mut at: usize| {
+        while text.get(at).is_some_and(|byte| b" \t\r\n".contains(byte)) {
+            at += 1;
+        }
+        at
+    };
+    let mut elements = Vec::new();
+    let mut at = skip(0);
+    while at < text.len() {
+        let key_end = find_from(text, b">", at)?;
+        if text[at] != b'<' || text[at + 1] == b'/' {
+            return None;
+        }
+        let key = &text[at + 1..key_end];
+        let closer = [b"</", key, b">"].concat();
+        let end = find_from(text, &closer, key_end + 1)?;
+        let inner = &text[key_end + 1..end];
+        let value = read_tagged_elements(inner)
+            .or_else(|| tagged_json(inner))
+            .unwrap_or_else(|| Value::String(String::from_utf8_lossy(inner).into_owned()));
+        elements.push((String::from_utf8_lossy(key).into_owned(), value));
+        at = skip(end + closer.len());
+    }
+    if elements.is_empty() {
+        return None;
+    }
+    if elements.iter().all(|(key, _)| key == "item") {
+        return Some(Value::Array(elements.into_iter().map(|(_, value)| value).collect()));
+    }
+    let mut members = Object::new();
+    for (key, value) in elements {
+        members.push(key, value).expect("member");
+    }
+    Some(Value::Object(members))
+}
+
+/// The scanner's reading of one argument.
+fn guess(name: &[u8], value: &[u8]) -> ScannedArgument {
+    if let Some(nested) = read_tagged_elements(value) {
+        return ScannedArgument {
+            name: name.to_vec(),
+            value: dump(&nested).into_bytes(),
+            is_string: false,
+        };
+    }
+    ScannedArgument {
+        name: name.to_vec(),
+        value: value.to_vec(),
+        is_string: tagged_json(value).is_none(),
     }
 }
 
@@ -462,6 +629,10 @@ impl Totals {
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn find_from(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    find(haystack.get(from..)?, needle).map(|at| at + from)
 }
 
 /// Why a stream assembles differently from the whole response, when that
@@ -819,7 +990,7 @@ fn fake_backend() {
 
 #[test]
 fn mutations_corpus() {
-    assert_eq!(check_corpus("mutations.json", false), 0);
+    assert_eq!(check_corpus("mutations.json", false), 2, "the ledger cases");
 }
 
 #[test]

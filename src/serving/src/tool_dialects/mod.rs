@@ -6,6 +6,7 @@
 //! Each scanner reports calls exactly as written; the generation parser
 //! (gufo-generation-parse) applies the declared schemas.
 
+use gufo_core::json_constraint::{ToolFormat, ToolSyntax};
 use gufo_core::text::ToolDialect;
 use gufo_generation_parse::config::DialectScan;
 
@@ -43,6 +44,16 @@ impl Dialect {
             Self::Gemma4 => &[],
             Self::Inkling2 => &inkling2::REASONING_MARKERS,
             Self::Runner(dialect) => dialect.reasoning_markers(),
+        }
+    }
+
+    /// The native call syntax the dialect registers (`ToolDialect::syntax`).
+    pub fn syntax(self) -> Option<&'static ToolSyntax> {
+        match self {
+            Self::DeepSeek => ToolFormat::DeepSeek.syntax(),
+            Self::Gemma4 => ToolFormat::Gemma4.syntax(),
+            Self::Inkling2 => ToolFormat::Inkling2.syntax(),
+            Self::Runner(dialect) => Some(dialect.syntax()),
         }
     }
 

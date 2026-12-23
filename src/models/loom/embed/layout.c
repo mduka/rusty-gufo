@@ -113,6 +113,7 @@ FUNCTION(loom_text_embed_output_feed,
          int (*)(R*, const char*, size_t, int, char*, size_t, size_t*));
 FUNCTION(loom_text_embed_output_tools,
          int (*)(R*, int, char*, size_t, size_t*));
+FUNCTION(loom_text_embed_output_withheld, int (*)(R*, char*, size_t, size_t*));
 FUNCTION(loom_text_embed_query_gpu,
          int (*)(loom_text_embed_gpu_t*, char*, size_t));
 FUNCTION(loom_text_embed_request_free, void (*)(R*));

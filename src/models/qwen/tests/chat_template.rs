@@ -15,9 +15,9 @@ use gufo_core::text::{
     ReasoningEffort, ReasoningOptions, ToolArgument, ToolCall,
 };
 use gufo_qwen::chat_template::{
-    self, ChatTemplate, ChatTemplateOptions, Dialect, OFFICIAL_TEMPLATE_SHA256, Profile,
-    QwenReasoningEffort, encode_rendered, is_qwen38_named, prepare_prompt, render,
-    render_and_tokenize, resolve_options,
+    self, ChatTemplate, ChatTemplateOptions, Dialect, OFFICIAL_GENERATION_TEMPLATE_SHA256,
+    OFFICIAL_TEMPLATE_SHA256, Profile, QwenReasoningEffort, encode_rendered, is_qwen38_named,
+    prepare_prompt, render, render_and_tokenize, resolve_options,
 };
 use gufo_qwen::vision;
 use serde_json::Value;
@@ -25,6 +25,8 @@ use sha2::{Digest, Sha256};
 
 const GOLDENS: &str = include_str!("../../../../tests/fixtures/chat_template_hf_goldens.json");
 const REFERENCE_TEMPLATE: &str = include_str!("../reference/chat_template.jinja");
+const GENERATION_REFERENCE_TEMPLATE: &str =
+    include_str!("../reference/chat_template-37561816.jinja");
 
 fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
@@ -193,6 +195,27 @@ fn gguf_template_extraction() {
     assert_eq!(template.id(), "qwen38-reasoning-compiled-v3");
     assert_eq!(template.sha256(), OFFICIAL_TEMPLATE_SHA256);
     assert!(ChatTemplate::validate_gguf(&gguf, is_qwen38_named(&gguf)).is_ok());
+
+    // Qwen's 2026-11-07 official template (Gufo #2179) adds only
+    // `{% generation %}` markers; it selects the same compiled formatter.
+    let generation =
+        GENERATION_REFERENCE_TEMPLATE.strip_suffix('\n').unwrap_or(GENERATION_REFERENCE_TEMPLATE);
+    assert_eq!(
+        sha256(generation.as_bytes()),
+        OFFICIAL_GENERATION_TEMPLATE_SHA256,
+        "the generation-marker template fixture matches its pinned hash"
+    );
+    let bytes = gguf_image(
+        &[("general.name", b"Qwen3.8-27B"), ("tokenizer.chat_template", generation.as_bytes())],
+        &[],
+    );
+    let gguf = Gguf::parse(&bytes).unwrap();
+    let template = ChatTemplate::from_gguf(&gguf, is_qwen38_named(&gguf))
+        .expect("Qwen's generation-marker template is accepted");
+    assert_eq!(template.profile(), Profile::Qwen38Reasoning);
+    assert_eq!(template.id(), "qwen38-reasoning-compiled-v3");
+    assert_eq!(ChatTemplate::from_raw(generation.as_bytes()).profile(), Profile::Qwen38Reasoning);
+    assert_eq!(Dialect::of_gguf(&gguf), Dialect::Qwen38);
 
     let lookalike = gguf_image(
         &[

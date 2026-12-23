@@ -73,7 +73,9 @@ cargo test --profile gpu-test -p gufo-loom         # no GPU, no Loom runtime
   #2087); a span count the compiler rejects widened once (#2086); extra
   stops (#2106);
   `tool_choice: "none"` without tools in the prompt (#2111); checkpoints
-  released least recently used first (#2113).
+  released least recently used first (#2113). From Gufo v0.44.0: parsed
+  calls of any size, and withheld text no call took returned as content
+  (#2208).
 - `tool_scan::tests` (upstream `TestScannedGemma4`, `TestScannedInkling2`):
   the scanned dialects read every prefix of a call as one growing call,
   refuse malformed calls and write the package reader's calls back
@@ -126,13 +128,13 @@ image and the cache reuse.
 - Reasoning tokens are counted from token sequences, Gufo v0.36.0 counts
   them in the emitted text (`piece_ends`); equal on every comparison above.
 - Loom SDK 0.3.0 (Gufo #1588): the runtime refuses packages of the 0.2
-  series. `loom_text_embed.h` is Gufo v0.43.0's: ABI 2, with
-  `loom_text_embed_verify_batch_drafts` (#2079), which the runtime must
-  export, and `options_ex.span_capacity` (#2086), both asserted by
-  `layout.c`. The comparison above ran on SDK 0.2.0; a run with a 0.3
-  package (`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705`, Gufo's
-  functional pin) and a runtime built from Gufo v0.43.0's embed sources is
-  still to do. Since v0.42.0 those sources keep the whole sampling record
+  series. `loom_text_embed.h` is Gufo v0.44.0's: ABI 2, with
+  `loom_text_embed_verify_batch_drafts` (#2079) and
+  `loom_text_embed_output_withheld` (#2208), which the runtime must export,
+  and `options_ex.span_capacity` (#2086), all asserted by `layout.c`. The
+  comparison above ran on SDK 0.2.0; a run with a 0.3 package
+  (`loom-fun/unsloth-Qwen3.5-2B-loom` at `0cda9705`, Gufo's functional pin)
+  and a runtime built from Gufo v0.44.0's embed sources is still to do. Since v0.42.0 those sources keep the whole sampling record
   when a request needs logits (#1606): a runtime built from earlier ones
   keeps 16 bytes of it, so a 32-byte record's penalties and min-p are
   lost.
@@ -140,4 +142,5 @@ image and the cache reuse.
   (#2106), the mixed host and device epoch (#2084), the shared prefix
   (#2080), grid captures on pass ends (#2089, `gufo-cache`'s planning
   tests) and the raw streaming of Gemma 4 and Inkling 2 calls (#2107,
-  #2112) are checked against fakes only.
+  #2112), and Gufo v0.44.0's withheld text and calls of any size (#2208),
+  are checked against fakes only.

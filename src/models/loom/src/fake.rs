@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use gufo_loom_embed::{
     CheckpointInfo, DRAFT_SLOTS, Error, Gpu, ImageLayout, Info, LogitsInfo, MemoryInfo,
-    OpenOptions, Prepared, Result, Runtime, TextEmbed, Verified,
+    OpenOptions, Prepared, Result, Runtime, SizedText, TextEmbed, Verified,
 };
 
 pub const BYTES: i32 = 256;
@@ -45,6 +45,10 @@ pub struct FakeState {
     /// packages' readers do.
     pub withhold_calls: bool,
     pub call_marker: String,
+    /// What the package's parser returns for the withheld calls: their JSON
+    /// array, or, when `tools_error` is nonempty, a failure with that error.
+    pub tools_json: String,
+    pub tools_error: String,
     /// The document a request naming Q7copy9 renders in its prompt.
     pub copy_text: String,
     /// Opening with fewer epoch spans fails as Loom's compiler rejects a
@@ -66,11 +70,22 @@ impl Default for FakeState {
             decode_error: String::new(),
             withhold_calls: false,
             call_marker: "<tool_call>".into(),
+            tools_json: String::new(),
+            tools_error: String::new(),
             copy_text: String::new(),
             reject_spans_below: 0,
             opened_spans: 0,
             released: Vec::new(),
         }
+    }
+}
+
+/// A size query's answer for `text` into `capacity` bytes.
+fn sized(text: &[u8], capacity: usize) -> SizedText {
+    if text.len() <= capacity {
+        SizedText::Fits(text.to_vec())
+    } else {
+        SizedText::Needs(text.len())
     }
 }
 
@@ -368,13 +383,26 @@ impl TextEmbed for FakeEmbed {
         Ok(Vec::new())
     }
 
+    /// The scripted parse: `tools_json` as the calls, or `tools_error` as
+    /// the package's parser rejecting the withheld text. Size queries as the
+    /// library's.
     fn output_tools(
         &mut self,
         _request: &FakeRequest,
         _truncated: bool,
-        _capacity: usize,
-    ) -> Result<Vec<u8>> {
-        Ok(Vec::new())
+        capacity: usize,
+    ) -> Result<SizedText> {
+        let state = self.state();
+        if !state.tools_error.is_empty() {
+            return Err(Error::new(state.tools_error.clone()));
+        }
+        Ok(sized(state.tools_json.as_bytes(), capacity))
+    }
+
+    fn output_withheld(&mut self, request: &FakeRequest, capacity: usize) -> Result<SizedText> {
+        let output = request.output.lock().unwrap_or_else(PoisonError::into_inner);
+        let (response, released) = &*output;
+        Ok(sized(&response[*released..], capacity))
     }
 
     fn tokenize(&mut self, text: &[u8], _special: bool, capacity: usize) -> Result<Vec<i32>> {

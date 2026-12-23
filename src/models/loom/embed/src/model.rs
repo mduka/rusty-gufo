@@ -17,7 +17,7 @@ use crate::library::Library;
 use crate::sys::{self, Api};
 use crate::{
     CheckpointInfo, DRAFT_SLOTS, Error, Gpu, ImageLayout, Info, LogitsInfo, MemoryInfo,
-    OpenOptions, Prepared, Result, Runtime, TextEmbed, Verified,
+    OpenOptions, Prepared, Result, Runtime, SizedText, TextEmbed, Verified,
 };
 
 /// The loaded library and its functions.
@@ -387,6 +387,23 @@ impl Model {
         buffer.truncate(size.min(capacity));
         Ok(buffer)
     }
+
+    /// Runs a size query into `capacity` bytes: the text when it fit, else
+    /// the size it needs (the call copied nothing then).
+    fn sized(
+        &self,
+        capacity: usize,
+        call: impl FnOnce(*mut c_char, usize, &mut usize) -> c_int,
+    ) -> Result<SizedText> {
+        let mut buffer = vec![0u8; capacity];
+        let mut size = 0;
+        self.status(call(buffer.as_mut_ptr().cast(), capacity, &mut size))?;
+        if size > capacity {
+            return Ok(SizedText::Needs(size));
+        }
+        buffer.truncate(size);
+        Ok(SizedText::Fits(buffer))
+    }
 }
 
 impl Drop for Model {
@@ -606,11 +623,11 @@ impl TextEmbed for Model {
         request: &Request,
         truncated: bool,
         capacity: usize,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<SizedText> {
         self.drain();
         self.owns(&request.owner)?;
         let api = self.api;
-        self.text(capacity, |out, capacity, size| {
+        self.sized(capacity, |out, capacity, size| {
             // SAFETY: a live request; the buffer holds `capacity` bytes.
             unsafe {
                 (api.output_tools)(
@@ -621,6 +638,16 @@ impl TextEmbed for Model {
                     size,
                 )
             }
+        })
+    }
+
+    fn output_withheld(&mut self, request: &Request, capacity: usize) -> Result<SizedText> {
+        self.drain();
+        self.owns(&request.owner)?;
+        let api = self.api;
+        self.sized(capacity, |out, capacity, size| {
+            // SAFETY: a live request; the buffer holds `capacity` bytes.
+            unsafe { (api.output_withheld)(request.raw.as_ptr(), out, capacity, size) }
         })
     }
 

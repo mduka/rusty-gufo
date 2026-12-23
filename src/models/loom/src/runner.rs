@@ -46,7 +46,7 @@ use gufo_core::text::{
     TextRunnerDescriptor, TextRunnerResourceClaim, TextSchedulingProfile, Token, ToolChoice,
     ToolDialect,
 };
-use gufo_loom_embed::{DRAFT_SLOTS, MemoryInfo, TextEmbed};
+use gufo_loom_embed::{DRAFT_SLOTS, MemoryInfo, SizedText, TextEmbed};
 use sha2::{Digest as _, Sha256};
 
 use crate::cache::{ImageLayout, cache_resources};
@@ -60,7 +60,8 @@ use crate::tool_scan::{ScannedDialect, write_calls};
 const EXTENT_SLACK: u64 = 1024;
 /// Marker blocks plus the cache's per-slot metadata.
 const HOST_CACHE_BYTES: usize = 8 << 20;
-/// Bytes of text one output call may return beyond its input.
+/// Bytes of text one output call may return beyond its input, and the first
+/// read of a size query.
 const TEXT_BUFFER: usize = 1 << 16;
 /// Recently prepared prompts whose reasoning state is remembered.
 const RECENT_PROMPTS: usize = 32;
@@ -1041,13 +1042,30 @@ impl<E: TextEmbed> LoomRunner<E> {
             return Ok(());
         }
         let mut tail = output_locked(inner, state, b"", true)?;
-        if let Ok(json) = inner.embed.output_tools(&context.request, !eos, TEXT_BUFFER) {
-            let json = String::from_utf8_lossy(&json);
+        let (embed, request) = (&mut inner.embed, &context.request);
+        let parsed = sized(|capacity| embed.output_tools(request, !eos, capacity));
+        if let Ok(json) = &parsed
+            && !json.is_empty()
+        {
+            let json = String::from_utf8_lossy(json);
             let markup = match self.dialect {
                 Some(dialect) => write_calls(dialect.syntax(), &json),
                 None => tool_markup(&json, self.qwen_calls),
             };
             tail.extend_from_slice(markup.as_bytes());
+        } else if parsed.is_err() || eos {
+            // The package's reader withheld call syntax its parser rejected
+            // or found no call in (a marker spelled in prose, a malformed
+            // call): the text stays content, as Gufo's own parsers keep an
+            // unparsable block. A call cut by the token limit is dropped, as
+            // the package drops it.
+            let why = parsed.as_ref().err().map_or("no tool call", |error| error.message());
+            if let Ok(withheld) = sized(|capacity| embed.output_withheld(request, capacity))
+                && !withheld.is_empty()
+            {
+                warn(&format!("withheld tool syntax did not parse ({why}); returned as content"));
+                tail.extend_from_slice(&withheld);
+            }
         }
         state.flushed = true;
         if let Some(last) = step.selections.last_mut() {
@@ -1362,6 +1380,24 @@ fn remember_reasoning<E: TextEmbed>(inner: &mut Inner<E>, key: [u8; 32], opens: 
         inner.recent_reasoning.remove(0);
     }
     inner.recent_reasoning.push((key, opens));
+}
+
+/// Reads a size query's text: `call(capacity)` reports the full size and
+/// copies only when it fits, so a first read of [`TEXT_BUFFER`] bytes is
+/// followed by one at the size it reported.
+fn sized(
+    mut call: impl FnMut(usize) -> gufo_loom_embed::Result<SizedText>,
+) -> gufo_loom_embed::Result<Vec<u8>> {
+    let size = match call(TEXT_BUFFER)? {
+        SizedText::Fits(text) => return Ok(text),
+        SizedText::Needs(size) => size,
+    };
+    match call(size)? {
+        SizedText::Fits(text) => Ok(text),
+        SizedText::Needs(grown) => Err(gufo_loom_embed::Error::new(format!(
+            "the text grew from {size} to {grown} bytes between two reads"
+        ))),
+    }
 }
 
 /// Raw output through the request's output reader, unless it was flushed.

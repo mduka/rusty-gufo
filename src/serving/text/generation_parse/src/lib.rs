@@ -1,6 +1,6 @@
 //! Generated text parsed into reasoning, content and tool calls, streamed
 //! piece by piece or whole, as the OpenAI-compatible and Messages endpoints
-//! report them: Gufo 0.43.0's `src/serving/text/generation_parse`, whose
+//! report them: Gufo 0.44.0's `src/serving/text/generation_parse`, whose
 //! modules are taken verbatim, without its C ABI (`abi.rs`). Every marker comes from the
 //! [`Host`], which the server implements in Rust and which also keeps the
 //! Qwen call scanner, the registered dialect scanners and the tool grammar.

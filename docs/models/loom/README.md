@@ -66,14 +66,15 @@ they lose.
 ## The Loom runtime
 
 The runtime library is not built by Cargo. Build it from hrx-system v0.3.0
-(`e2c41a72`, the release loom-fun packages target, with Gufo v0.43.0's
+(`e2c41a72`, the release loom-fun packages target, with Gufo v0.44.0's
 `src/models/loom/embed` sources and `-DLOOM_IMPORT_CXX=ON`, which packages
 with C++ program sources need), then let rusty-gufo find it. A runtime built
-from earlier embed sources lacks `loom_text_embed_verify_batch_drafts`
-(Gufo #2079) and does not load: build it again. When the hrx-system
-revision or the embed sources change, build it again in an empty build
-directory: objects of the previous revision would otherwise pass as up to
-date, or stay behind (Gufo #1675). It is looked for, in order:
+from earlier embed sources lacks `loom_text_embed_output_withheld` (Gufo
+#2208) or `loom_text_embed_verify_batch_drafts` (Gufo #2079) and does not
+load: build it again. When the hrx-system revision or the embed sources
+change, build it again in an empty build directory: objects of the previous
+revision would otherwise pass as up to date, or stay behind (Gufo #1675).
+It is looked for, in order:
 
 1. `GUFO_LOOM_LIBRARY`, a path to `libloom_text_embed.so`: tried alone when
    set (for development against a runtime outside the install layout).
@@ -119,7 +120,10 @@ first one it lists that is not another GPU's `chat-` preset, with a warning.
 - Tool calls in Qwen XML, hermes, Gemma 4 and Inkling 2 syntax stream as
   the model writes them (argument deltas), read by rusty-gufo's parsers;
   calls in other formats arrive whole at the end of the response, as the
-  package's output parser reads them.
+  package's output parser reads them, at any size. Text the package's
+  reader held back as a call but its parser rejects or finds no call in (a
+  call marker in prose, a malformed call) is returned as content, with a
+  warning in the log; an unfinished call at the token limit is dropped.
 - Greedy output can differ from loom-serve at near-ties, because Loom's
   results depend on batch shape.
 

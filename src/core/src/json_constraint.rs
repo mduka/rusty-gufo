@@ -973,7 +973,9 @@ impl JsonConstraint {
 
     /// Tool choice for a provider-described call syntax (`WithTools` with a
     /// `ToolSyntax`); argument grammars normally come from
-    /// [`Self::tool_parameters_syntax`] with the same syntax.
+    /// [`Self::tool_parameters_syntax`] with the same syntax. `close` may be
+    /// empty only when JSON arguments follow a name suffix, which then end
+    /// the call (`NAME[ARGS]{...}`).
     pub fn with_tools_syntax(
         answer: Option<Arc<Self>>,
         tools: Vec<Tool>,
@@ -981,7 +983,10 @@ impl JsonConstraint {
         parallel: bool,
         syntax: &ToolSyntax,
     ) -> std::result::Result<Option<Arc<Self>>, SchemaError> {
-        if syntax.open.is_empty() || syntax.close.is_empty() {
+        let ends_itself = !syntax.name_suffix.is_empty()
+            && syntax.tagged.is_none()
+            && !syntax.values.keyword_root; // NAME[ARGS]{...}
+        if syntax.open.is_empty() || (syntax.close.is_empty() && !ends_itself) {
             return Err(SchemaError::invalid("a tool syntax needs open and close literals"));
         }
         Self::cached_tools(answer, tools, required, parallel, Some(syntax), false, "")

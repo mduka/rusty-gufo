@@ -170,6 +170,15 @@ pub struct Prepared<R> {
     pub request: Option<R>,
 }
 
+/// A size query's answer (`*out_size` of the output calls that report the
+/// whole size): the text when it fit the capacity, else the bytes it needs;
+/// nothing was copied then, and a call with that much room returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SizedText {
+    Fits(Vec<u8>),
+    Needs(usize),
+}
+
 /// One row of a drafted epoch: the accepted continuation, ending in the
 /// row's new pending selection, and the tokens that entered state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -234,12 +243,21 @@ pub trait TextEmbed: Send + 'static {
         capacity: usize,
     ) -> Result<Vec<u8>>;
     fn output_close(&mut self, request: &Self::Request, capacity: usize) -> Result<Vec<u8>>;
+    /// Parses the withheld tool calls into a JSON array of
+    /// `{"id","type":"function","function":{"name","arguments"}}`
+    /// (`truncated`: the output hit its token limit; an unfinished call is
+    /// dropped). The parse runs once: a call with too little room gets the
+    /// size, and one with room the same array. A parse the package's
+    /// program rejects fails (the error says why) and returns no calls.
     fn output_tools(
         &mut self,
         request: &Self::Request,
         truncated: bool,
         capacity: usize,
-    ) -> Result<Vec<u8>>;
+    ) -> Result<SizedText>;
+    /// The text the output reader kept back for the tool-call parser, as a
+    /// size query.
+    fn output_withheld(&mut self, request: &Self::Request, capacity: usize) -> Result<SizedText>;
 
     fn tokenize(&mut self, text: &[u8], match_special: bool, capacity: usize) -> Result<Vec<i32>>;
     fn detokenize(&mut self, tokens: &[i32], capacity: usize) -> Result<Vec<u8>>;

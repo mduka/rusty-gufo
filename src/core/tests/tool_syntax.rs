@@ -1,6 +1,7 @@
 //! Provider-described call syntaxes (upstream's `TestProviderToolSyntax`,
-//! `TestProviderReasoningMarkup`, `TestProviderTaggedSyntax` and Gufo #1303's
-//! `TestProviderCallListAndKeywordSyntax` in
+//! `TestProviderReasoningMarkup`, `TestProviderTaggedSyntax`, Gufo #1303's
+//! `TestProviderCallListAndKeywordSyntax` and Gufo #2141's
+//! `TestToolSyntaxWithoutClose` in
 //! `tests/core/json_constraint_test.cpp`).
 
 #![allow(clippy::unwrap_used)]
@@ -532,4 +533,45 @@ fn provider_call_list_and_keyword_syntax() {
         " to=f<|msg|><call name=\"f\"><p a>x</p></call> to=g<|msg|><call name=\"g\"><p a>y</p></call>"
     ));
     assert!(!accepts(&calls, " to=h<|msg|><call name=\"h\"><p a>x</p></call>"));
+}
+
+/// Mistral's calls have no close literal: `[TOOL_CALLS]NAME[ARGS]{...}` ends
+/// with its JSON object. A syntax may omit `close` only when JSON arguments
+/// follow a name suffix; tagged and keyword arguments have no such end
+/// (Gufo #2141's `TestToolSyntaxWithoutClose`).
+#[test]
+fn tool_syntax_without_close() {
+    let _serial = serial();
+    let syntax = ToolSyntax {
+        open: "<[TOOL_CALLS]>".into(),
+        name_suffix: "<[ARGS]>".into(),
+        name_delimiters: "<".into(),
+        ..ToolSyntax::default()
+    };
+    let schema = parse(
+        r#"{"type":"object","properties":{
+        "part":{"type":"string"}},"required":["part"],"additionalProperties":false}"#,
+    );
+    let tools: Vec<Tool> = vec![("lookup_bin".into(), parameters(&schema, false, &syntax))];
+    let call = r#"<[TOOL_CALLS]>lookup_bin<[ARGS]>{"part": "XK-71"}"#;
+    let required = with_tools(None, &tools, true, false, &syntax);
+    assert!(accepts(&required, call));
+    assert!(!accepts(&required, r#"<[TOOL_CALLS]>lookup_bin<[ARGS]>{"part": "XK-71""#));
+    assert!(!accepts(&required, r#"<[TOOL_CALLS]>lookup_bin<[ARGS]>{}"#));
+    assert!(!accepts(&required, r#"<[TOOL_CALLS]>find_bin<[ARGS]>{"part": "XK-71"}"#));
+    let parallel = with_tools(None, &tools, true, true, &syntax);
+    assert!(accepts(&parallel, format!("{call}{call}")));
+    let automatic = with_tools(None, &tools, false, false, &syntax);
+    assert!(accepts(&automatic, "The bin is A3."));
+    assert!(accepts(&automatic, call));
+    // Without a name suffix, or with keyword arguments, nothing ends the call.
+    let refused = |broken: &ToolSyntax| {
+        JsonConstraint::with_tools_syntax(None, tools.clone(), true, false, broken).is_err()
+    };
+    let mut unnamed = syntax.clone();
+    unnamed.name_suffix.clear();
+    assert!(refused(&unnamed));
+    let mut keywords = syntax.clone();
+    keywords.values.keyword_root = true;
+    assert!(refused(&keywords));
 }

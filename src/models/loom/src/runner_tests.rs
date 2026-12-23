@@ -525,6 +525,57 @@ fn a_span_count_loom_cannot_compile_is_widened_once() {
     assert_eq!(fits.state().opened_spans, 2, "a span count that compiles stays");
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Parse {
+    Call,
+    None,
+    Rejected,
+    Truncated,
+}
+
+/// Parsed calls of any size reach the server; withheld text no call took
+/// stays content (upstream's `TestParsedCallsWhole`).
+#[test]
+fn parsed_calls_whole_and_unparsed_text_as_content() {
+    let plan = "ok <tool_call> spelled in prose.";
+    // Larger than the 64 KiB first read.
+    let big = "a".repeat(200_000);
+    for parse in [Parse::Call, Parse::None, Parse::Rejected, Parse::Truncated] {
+        let runtime = runtime(Arc::new(peak));
+        runtime.state().withhold_calls = true;
+        match parse {
+            Parse::Rejected => {
+                runtime.state().tools_error = "INVALID_ARGUMENT; no function name".into();
+            }
+            Parse::Call => {
+                runtime.state().tools_json = format!(
+                    r#"[{{"id":"c0","type":"function","function":{{"name":"write","arguments":"{{\"text\":\"{big}\"}}"}}}}]"#
+                );
+            }
+            Parse::None | Parse::Truncated => {}
+        }
+        let f = Fixture::new(&runtime, false, 2, Some(HERMES_CHAT));
+        let request = default_request();
+        let base = f.runner.prepare_prompt(&request).unwrap().unwrap().tokens.len() as i32;
+        runtime.state().script = scripted(base, plan);
+        let max_tokens = if matches!(parse, Parse::Truncated) { 20 } else { 200 };
+        let run = f.generate(0, greedy(), max_tokens, &request);
+        match parse {
+            Parse::Call => {
+                assert!(run.stopped, "the response ends at EOS");
+                assert!(run.text.starts_with("ok "), "the content first");
+                assert!(run.text.contains(&big), "the whole call: {} bytes", run.text.len());
+                assert!(!run.text.contains("spelled"), "the parsed text stays out");
+            }
+            Parse::None | Parse::Rejected => {
+                assert_eq!(run.text, plan, "{parse:?}: the withheld text as content");
+            }
+            // An unfinished call at the token limit is dropped, as before.
+            Parse::Truncated => assert_eq!(run.text, "ok ", "a cut call stays out"),
+        }
+    }
+}
+
 /// llm_config's `extra_eos_ids` end a response, on the device and on the
 /// host (upstream's `TestExtraStops`).
 #[test]
@@ -780,6 +831,13 @@ fn streamed_at(run: &Run, needle: &str) -> usize {
     run.pieces.len()
 }
 
+/// The streamed text before the last piece, which carries what the end of
+/// the response released.
+fn before_last_piece(run: &Run) -> &str {
+    let last = run.pieces.last().expect("a response");
+    &run.text[..run.text.len() - last.len()]
+}
+
 /// The server's parser reads Hermes and Qwen calls as they stream
 /// (upstream's `TestRawCalls`; the end-of-response markup is
 /// `chat::tests::tool_markup_spells_qwen_where_its_tags_can`).
@@ -798,9 +856,9 @@ fn raw_calls_stream_to_the_parser() {
         runtime.state().script = scripted(base, &format!("ok {call}"));
         let run = f.generate(0, greedy(), 200, &request);
         if !tools {
-            // Without tools the package's reader keeps its say: calls
-            // withheld.
-            assert_eq!(run.text, "ok ", "no tools, no raw calls");
+            // Without tools the package's reader keeps its say: the call is
+            // withheld to the end, where it stays text when no call parsed.
+            assert_eq!(before_last_piece(&run), "ok ", "no tools, no raw calls: {}", run.text);
             continue;
         }
         assert_eq!(run.text, format!("ok {call}"), "the call once, raw");
@@ -863,7 +921,7 @@ fn inkling2_calls_stream_from_their_header() {
         runtime.state().script = scripted(base, &format!("ok {thought}{call}{call}"));
         let run = f.generate(0, greedy(), 400, &request);
         if !tools {
-            assert_eq!(run.text, "ok ", "no tools, no raw calls");
+            assert_eq!(before_last_piece(&run), "ok ", "no tools, no raw calls: {}", run.text);
             continue;
         }
         assert_eq!(

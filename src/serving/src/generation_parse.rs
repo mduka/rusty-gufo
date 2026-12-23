@@ -256,6 +256,12 @@ impl GenerationSetup<'_> {
                 qwen_calls: markup.qwen_calls,
                 native: markup.native,
                 dialect: markup.dialect.is_some(),
+                // Equal openers carry no type, so the schema settles each
+                // value.
+                untyped_values: markup
+                    .dialect
+                    .and_then(|dialect| dialect.syntax()?.tagged.as_ref())
+                    .is_some_and(|tags| tags.raw_value_open == tags.typed_value_open),
                 reasoning_separator: markup.reasoning_separator.as_bytes().to_vec(),
                 qwen_open: qwen::CALL_OPEN.as_bytes().to_vec(),
                 envelope: Envelope {

@@ -219,6 +219,8 @@ api! {
         fn(*mut Request, *const c_char, usize, c_int, *mut c_char, usize, *mut usize) -> c_int;
     output_tools = c"loom_text_embed_output_tools":
         fn(*mut Request, c_int, *mut c_char, usize, *mut usize) -> c_int;
+    output_withheld = c"loom_text_embed_output_withheld":
+        fn(*mut Request, *mut c_char, usize, *mut usize) -> c_int;
     query_gpu = c"loom_text_embed_query_gpu": fn(*mut Gpu, *mut c_char, usize) -> c_int;
     request_free = c"loom_text_embed_request_free": fn(*mut Request);
     request_logits = c"loom_text_embed_request_logits": fn(*const Request) -> c_int;
