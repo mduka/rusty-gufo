@@ -78,7 +78,8 @@ pub fn evaluate(inventory: &SystemInventory, section: &str) -> CompatibilityRepo
             "gfx1151",
             &inventory.gpu.source,
             format!(
-                "gufo requires AMD Strix Halo gfx1151 GPU (Radeon 8060S / 8050S). Detected: {}",
+                "gufo requires an AMD RDNA 3.5 integrated GPU: gfx1151 (Strix Halo, Radeon \
+                 8060S/8050S; Gorgon Halo, Radeon 8065S). Detected: {}",
                 inventory.gpu.architecture
             ),
         ));

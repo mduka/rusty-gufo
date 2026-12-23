@@ -6,7 +6,8 @@
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt as _;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use gufo_cli::provider::Declared;
 use gufo_cli::{Registry, bench, decide, diagnose, prompt, rusty_gufo, serve, speak, transcribe};
@@ -16,10 +17,80 @@ use crate::{RELEASE_VERSION, REVISION};
 
 /// Where `gufo eval` finds the pinned suite: the source tree's copy while it
 /// exists, else the installed one (Gufo's `GUFO_EVAL_SOURCE_DATA` and
-/// `GUFO_EVAL_INSTALLED_DATA`).
+/// `GUFO_EVAL_INSTALLED_DATA`), which [`eval_installed_data`] looks for
+/// beside the executable first.
 const EVAL_SOURCE_DATA: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/fixtures/eval/antirez-ds4.json");
 const EVAL_INSTALLED_DATA: &str = "/usr/local/share/gufo/eval/antirez-ds4.json";
+
+/// The installed suite beside the running executable, so a relocated
+/// install finds it; else the configured install prefix's
+/// (`EvalInstalledData`, Gufo #2215).
+fn eval_installed_data() -> &'static [u8] {
+    static DATA: OnceLock<Vec<u8>> = OnceLock::new();
+    DATA.get_or_init(|| {
+        executable_path()
+            .and_then(|executable| installed_data(&executable, "eval/antirez-ds4.json"))
+            .map_or_else(
+                || EVAL_INSTALLED_DATA.as_bytes().to_vec(),
+                |path| path.into_os_string().into_vec(),
+            )
+    })
+}
+
+/// The absolute path of the running program (`ExecutablePath`): started
+/// through an ELF loader, the program the loader runs, not the loader;
+/// `None` when the system cannot report it.
+fn executable_path() -> Option<PathBuf> {
+    let image = std::env::current_exe().ok()?;
+    // glibc's `program_invocation_name`: argv[0], which a directly run
+    // loader points at the program it starts.
+    let invocation = std::env::args_os().next().unwrap_or_default();
+    Some(program_path(&image, Path::new(&invocation)))
+}
+
+/// The program a process image runs (`ProgramPath`): `image` itself, or
+/// `invocation` (the program's argv[0], which the loader sets to the program
+/// it starts) when `image` is an ELF loader run directly
+/// (`ld-linux-x86-64.so.2 --library-path ... program`). A relative
+/// invocation resolves against the working directory.
+fn program_path(image: &Path, invocation: &Path) -> PathBuf {
+    let name = image.file_name().unwrap_or_default().to_string_lossy();
+    let loader = name.starts_with("ld-linux") || name.starts_with("ld-musl") || name == "ld.so";
+    if !loader || invocation.as_os_str().is_empty() {
+        return image.to_path_buf();
+    }
+    std::path::absolute(invocation).map_or_else(|_| image.to_path_buf(), |p| lexically_normal(&p))
+}
+
+/// `path` without `.` components and with each `..` taking out the
+/// component before it (`std::filesystem::path::lexically_normal`).
+fn lexically_normal(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normal.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normal.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => normal.push(".."),
+            },
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
+/// `<prefix>/share/gufo/<relative>` when it is a regular file, for the
+/// prefix two levels above `executable` (`InstalledData`):
+/// `<prefix>/bin/gufo` in an install.
+fn installed_data(executable: &Path, relative: &str) -> Option<PathBuf> {
+    let prefix = executable.parent()?.parent()?;
+    let path = prefix.join("share").join("gufo").join(relative);
+    path.is_file().then_some(path)
+}
 
 /// A command-line value as text; invalid UTF-8 is replaced.
 pub fn text(bytes: &[u8]) -> String {
@@ -124,7 +195,7 @@ impl gufo_cli::Host for Cli {
     }
 
     fn eval_installed_data(&self) -> &[u8] {
-        EVAL_INSTALLED_DATA.as_bytes()
+        eval_installed_data()
     }
 
     fn print_banner(&self, options: &[&[u8]]) {
@@ -344,5 +415,51 @@ pub mod record {
             std::iter::once(&b"gufo"[..]).chain(args.iter().map(|arg| arg.as_bytes())).collect();
         let code = gufo_cli::dispatch(&argv, &recorded);
         (code, recorded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ordinary image is the program; a directly run loader runs argv[0],
+    /// made absolute; installed data sits in `share/gufo` two levels above
+    /// the executable (upstream's `platform_executable_path_test.cpp`, Gufo
+    /// #2215).
+    #[test]
+    fn installed_data_is_found_beside_the_program() {
+        let absolute = |path: &str| lexically_normal(&std::path::absolute(path).unwrap());
+        let program =
+            |image: &str, invocation: &str| program_path(image.as_ref(), invocation.as_ref());
+        assert_eq!(program("/opt/gufo/bin/gufo", "gufo"), Path::new("/opt/gufo/bin/gufo"));
+        assert_eq!(
+            program(
+                "/opt/gufo/runtime/x-glibc-2.44/lib/ld-linux-x86-64.so.2",
+                "/opt/gufo/bin/libexec/gufo"
+            ),
+            absolute("/opt/gufo/bin/libexec/gufo")
+        );
+        assert_eq!(program("/lib/ld-musl-x86_64.so.1", "/a/./b/gufo"), Path::new("/a/b/gufo"));
+        assert_eq!(program("/lib/ld.so", "/a/b/../c/gufo"), Path::new("/a/c/gufo"));
+        assert_eq!(
+            program("/lib64/ld-linux-x86-64.so.2", ""),
+            Path::new("/lib64/ld-linux-x86-64.so.2")
+        );
+        assert_eq!(program("/lib64/ld-linux-x86-64.so.2", "bin/gufo"), absolute("bin/gufo"));
+        assert!(absolute("bin/gufo").is_absolute());
+
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("bin/share/gufo/eval/suite.json");
+        std::fs::create_dir_all(data.parent().unwrap()).unwrap();
+        std::fs::write(&data, "{}").unwrap();
+        let executable = root.path().join("bin/libexec/gufo");
+        assert_eq!(installed_data(&executable, "eval/suite.json"), Some(data));
+        assert_eq!(installed_data(&executable, "eval/missing.json"), None);
+        assert_eq!(installed_data(&executable, "eval"), None, "not a file");
+        assert_eq!(installed_data(&root.path().join("gufo"), "eval/suite.json"), None);
+
+        let this = executable_path().unwrap();
+        assert!(this.is_absolute());
+        assert_eq!(this, std::env::current_exe().unwrap());
     }
 }

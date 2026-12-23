@@ -58,10 +58,30 @@ fn bench_session<B: TextGenerationBackend>(
 ) -> gufo_core::text::Result<()> {
     // A prompt of exactly `tokens` tokens, from repeated text.
     let prompt_of = |tokens: usize| {
-        let mut text = String::new();
-        while backend.count_tokens(&text) < tokens {
-            text.push_str(" the quick brown fox jumps over the lazy dog");
+        if backend.count_tokens("") >= tokens {
+            return String::new();
         }
+        // Each count re-tokenizes the entire prefix. Bracket the number of
+        // complete phrases by doubling, then trim just the last phrase as
+        // before. A tokenizer can merge tokens as a word grows, so search at
+        // phrase boundaries, not at arbitrary byte offsets (Gufo #2195).
+        const PHRASE: &str = " the quick brown fox jumps over the lazy dog";
+        let mut text = PHRASE.to_owned();
+        let (mut low, mut high) = (0usize, 1usize);
+        while backend.count_tokens(&text) < tokens {
+            low = high;
+            text = text.repeat(2);
+            high *= 2;
+        }
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if backend.count_tokens(&text[..mid * PHRASE.len()]) < tokens {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        text.truncate(high * PHRASE.len());
         while !text.is_empty() && backend.count_tokens(&text) > tokens {
             text.pop();
         }
@@ -150,6 +170,7 @@ fn bench_session<B: TextGenerationBackend>(
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gufo_core::sampling::SamplingConfig;
     use gufo_core::text::{CancellationCheck, ChatRequest, Result};
@@ -162,6 +183,8 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         calls: Mutex<Vec<(usize, usize)>>,
+        prompts: Mutex<Vec<String>>,
+        token_counts: AtomicUsize,
     }
 
     impl TextGenerationBackend for Recorder {
@@ -174,6 +197,7 @@ mod tests {
         }
 
         fn count_tokens(&self, text: &str) -> usize {
+            self.token_counts.fetch_add(1, Ordering::Relaxed);
             text.len()
         }
 
@@ -211,6 +235,7 @@ mod tests {
             _: bool,
         ) -> Result<GenerationResult> {
             self.calls.lock().unwrap().push((prompt.len(), max_tokens));
+            self.prompts.lock().unwrap().push(prompt.to_owned());
             Ok(GenerationResult {
                 prompt_tokens: prompt.len(),
                 completion_tokens: max_tokens,
@@ -259,5 +284,27 @@ mod tests {
             assert_eq!(rows.contains("| pp"), !prompts.is_empty(), "{rows}");
             assert_eq!(rows.contains("| tg"), !generations.is_empty(), "{rows}");
         }
+    }
+
+    /// A long prompt is the same prefix of the repeated phrase, found with
+    /// a bounded number of tokenizer calls; the byte-count backend makes the
+    /// expected prefix unambiguous (`CheckBenchSession`, Gufo #2195).
+    #[test]
+    fn long_prompts_take_few_token_counts() {
+        let backend = Recorder::default();
+        let o = CliOptions {
+            n_prompts: vec![32768],
+            n_gens: vec![1],
+            repetitions: 1,
+            ..CliOptions::default()
+        };
+        bench_session(&backend, &o, &mut Vec::new()).unwrap();
+        let mut expected = String::new();
+        while expected.len() < 32768 {
+            expected.push_str(" the quick brown fox jumps over the lazy dog");
+        }
+        expected.truncate(32768);
+        assert_eq!(backend.prompts.into_inner().unwrap(), [expected]);
+        assert!(backend.token_counts.into_inner() <= 80);
     }
 }

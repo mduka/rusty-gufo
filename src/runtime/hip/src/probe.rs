@@ -9,7 +9,8 @@ use crate::error::{HipError, check};
 use crate::stream::require_build_runtime;
 use crate::sys;
 
-const PROBE_BYTES: usize = size_of::<u32>();
+/// One word of the probe buffer: the probe copies the first into the second.
+const WORD_BYTES: usize = size_of::<u32>();
 
 /// One [`DeviceProbe::poll`] result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,9 +23,10 @@ pub enum DeviceProbeStatus {
     Lost,
 }
 
-/// A four-byte device buffer and a private stream, allocated with the model
-/// so probing a lost context needs no allocation. Context loss is sticky:
-/// after a reset even this memset fails with a hard error.
+/// An eight-byte device buffer and a private stream, allocated with the
+/// model so probing a lost context needs no allocation. Context loss is
+/// sticky: after a reset even this four-byte device-to-device copy fails with
+/// a hard error.
 pub struct DeviceProbe {
     probe: Mutex<Probe>,
 }
@@ -32,7 +34,7 @@ pub struct DeviceProbe {
 struct Probe {
     stream: sys::HipStream,
     buffer: *mut c_void,
-    /// A memset was submitted and has not completed yet.
+    /// A copy was submitted and has not completed yet.
     pending: bool,
 }
 
@@ -49,10 +51,10 @@ impl DeviceProbe {
             unsafe { sys::hipStreamCreateWithFlags(&mut stream, sys::HIP_STREAM_NON_BLOCKING) };
         check(status, "hipStreamCreateWithFlags")?;
         // A plain allocation, as Gufo's probe: `hipMallocAsync` would map a
-        // chunk of the stream-ordered pool for these four bytes.
+        // chunk of the stream-ordered pool for these eight bytes.
         let mut buffer = std::ptr::null_mut();
         // SAFETY: valid out-pointer.
-        let status = unsafe { sys::hipMalloc(&mut buffer, PROBE_BYTES) };
+        let status = unsafe { sys::hipMalloc(&mut buffer, 2 * WORD_BYTES) };
         if let Err(error) = check(status, "hipMalloc") {
             // SAFETY: the stream was created above and holds no work.
             unsafe { sys::hipStreamDestroy(stream) };
@@ -61,18 +63,30 @@ impl DeviceProbe {
         Ok(Self { probe: Mutex::new(Probe { stream, buffer, pending: false }) })
     }
 
-    /// Submits a memset unless one is outstanding, then reports its state
+    /// Submits a copy unless one is outstanding, then reports its state
     /// without waiting.
     pub fn poll(&self) -> DeviceProbeStatus {
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
         if !probe.pending {
+            // A device-to-device copy, not a memset: on Windows, HIP stages
+            // every memset pattern through a CPU map of a transfer buffer and
+            // writes through the result unchecked, so a failed map (after a
+            // GPU reset or resume) crashes the process instead of returning
+            // an error (Gufo #2130, #2131).
+            //
             // SAFETY: plain runtime calls on live handles; the buffer holds
-            // `PROBE_BYTES` bytes of this stream. A failed work unit leaves
-            // its error on the thread, cleared first so it is not read as the
-            // probe's.
+            // two words, the copy's source and destination, which only this
+            // stream uses. A failed work unit leaves its error on the thread,
+            // cleared first so it is not read as the probe's.
             let submitted = unsafe {
                 sys::hipGetLastError();
-                sys::hipMemsetAsync(probe.buffer, 0, PROBE_BYTES, probe.stream) == sys::HIP_SUCCESS
+                sys::hipMemcpyAsync(
+                    probe.buffer.cast::<u8>().add(WORD_BYTES).cast(),
+                    probe.buffer,
+                    WORD_BYTES,
+                    sys::HIP_MEMCPY_DEVICE_TO_DEVICE,
+                    probe.stream,
+                ) == sys::HIP_SUCCESS
                     && sys::hipGetLastError() == sys::HIP_SUCCESS
             };
             if !submitted {
@@ -129,7 +143,7 @@ mod tests {
             }
         };
         assert_eq!(status, DeviceProbeStatus::Usable);
-        // A completed probe submits a fresh memset on the next poll.
+        // A completed probe submits a fresh copy on the next poll.
         assert_ne!(probe.poll(), DeviceProbeStatus::Lost);
     }
 }

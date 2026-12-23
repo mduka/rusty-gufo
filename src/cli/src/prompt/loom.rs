@@ -95,15 +95,6 @@ pub(crate) fn loaded_backend<B>(loaded: Result<B>, model: &str, start: Instant) 
     }
 }
 
-/// `--reasoning` as the request's thinking switch (`thinking_mode`).
-fn thinking(options: &PromptOptions) -> Option<bool> {
-    match options.reasoning_mode.as_str() {
-        "on" => Some(true),
-        "off" => Some(false),
-        _ => None,
-    }
-}
-
 fn print_stats(result: &GenerationResult) {
     let prefill = if result.prefill_ms > 0.0 {
         result.prompt_tokens as f64 / (result.prefill_ms / 1000.0)
@@ -216,7 +207,7 @@ pub(super) fn prompt_on<R: TextModelRunner>(
         }
         request.messages.push(user);
         request.add_vision_id = options.add_vision_id;
-        request.reasoning.enabled = thinking(options);
+        request.reasoning = super::reasoning(options);
         backend.chat(&request, options.max_tokens, &options.sampling, None, Some(&mut print))
     } else {
         backend.complete(
@@ -266,9 +257,11 @@ pub(super) fn chat_on<R: TextModelRunner>(
     backend: &ScheduledBackend<R>,
     options: &PromptOptions,
 ) -> ExitCode {
-    let mut request = ChatRequest::default();
-    request.reasoning.enabled = thinking(options);
-    request.add_vision_id = options.add_vision_id;
+    let mut request = ChatRequest {
+        reasoning: super::reasoning(options),
+        add_vision_id: options.add_vision_id,
+        ..Default::default()
+    };
     if !options.system_prompt.is_empty() {
         request.messages.push(ChatMessage::new(ChatRole::System, options.system_prompt.as_str()));
     }

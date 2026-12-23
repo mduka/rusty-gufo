@@ -9,7 +9,7 @@ package `gufo-cli-kernels`).
 
 1. **One Binary**: All user-facing capabilities (`serve`, `arbiter`, `prompt`, `chat`, `bench`, `eval`, `transcribe`, `diagnose`, `probe`, `model`) live under the single `gufo` executable.
 2. **Subcommands Over Flag Soup**: Model-specific or modality-specific options belong under explicit subcommands (e.g. `gufo serve ... llm ...`, `gufo serve ... tts ...`), keeping global options clean and self-documenting.
-3. **Declarative Parsing**: gufo-cli (`dispatch/`) parses every command line with clap into typed requests, Gufo 0.43.0's modules verbatim but for the lines marked `rusty-gufo:`; the binary is its host (`src/host.rs`) and turns each request into the command's options. Never parse raw arguments manually.
+3. **Declarative Parsing**: gufo-cli (`dispatch/`) parses every command line with clap into typed requests, Gufo 0.44.0's modules verbatim but for the lines marked `rusty-gufo:`; the binary is its host (`src/host.rs`) and turns each request into the command's options. Never parse raw arguments manually.
 4. **CLI Layer vs Engine Core**: The CLI handles argument parsing, terminal output and the server lifecycle. Model computation and kernel dispatch belong in `src/models/` and `src/core/`.
 
 ## Organization

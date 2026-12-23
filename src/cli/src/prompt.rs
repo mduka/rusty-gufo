@@ -106,13 +106,15 @@ impl PromptOptions {
     /// so it needs one, and sizes its context itself, so it refuses
     /// `--context` (`PrepareForProvider` with `driver`, Gufo #1690). A
     /// checkpoint with its own MTP block drafts from itself, as under `gufo
-    /// serve` (`DefaultMtpModelPath`, Gufo #1853). `id` names the model in
-    /// the refusal (its provider's ID).
+    /// serve` (`DefaultMtpModelPath`, Gufo #1853). The driver decodes
+    /// autoregressively with an empty backend, so `off` becomes one (Gufo
+    /// #2191). `id` names the model in the refusal (its provider's ID).
     fn refuse_driver_options(
         &mut self,
         id: impl FnOnce(&Self) -> &'static str,
         start: Instant,
     ) -> Option<ExitCode> {
+        crate::speculative::clear_off_for_driver(&mut self.speculative_backend);
         self.mtp_model_path = default_mtp_model_path(
             &self.speculative_backend,
             &self.model_path,
@@ -200,7 +202,9 @@ fn resolve_sampling(options: &mut PromptOptions) {
     );
 }
 
-/// `PromptReasoningOptions`.
+/// `PromptReasoningOptions`: the reasoning options of a request, for the
+/// drivers and the runners on the server's backend alike (Gufo #2190); the
+/// automatic choices stay unset, so the model supplies its defaults.
 fn reasoning(options: &PromptOptions) -> ReasoningOptions {
     let mut reasoning = ReasoningOptions::default();
     match options.reasoning_mode.as_str() {
@@ -257,15 +261,13 @@ fn options_of(request: &Request) -> Result<PromptOptions, String> {
         // never echoed.
         use_chat_template: !request.raw,
         verbose: request.verbose,
-        // Without `--speculative`, the draft model given implies it.
-        speculative_backend: match &draft.speculative {
-            Some(backend) => text(backend),
-            None => crate::speculative::implied_backend(
-                &text(&draft.dflash_model),
-                &text(&draft.dspark_model),
-            )
-            .into(),
-        },
+        // `off` for `none` and `off`; without `--speculative`, the draft
+        // model given implies it.
+        speculative_backend: crate::speculative::command_line_backend(
+            draft.speculative.as_deref(),
+            &text(&draft.dflash_model),
+            &text(&draft.dspark_model),
+        ),
         mtp_model_path: text(&draft.mtp_model),
         dflash_model_path: text(&draft.dflash_model),
         dspark_model_path: text(&draft.dspark_model),
@@ -278,7 +280,7 @@ fn options_of(request: &Request) -> Result<PromptOptions, String> {
         ..defaults
     };
     o.sampling.validate().map_err(|e| e.message().to_owned())?;
-    if request.cpu && !o.speculative_backend.is_empty() {
+    if request.cpu && !o.speculative_backend.is_empty() && o.speculative_backend != "off" {
         return Err("speculative decoding requires the ROCm backend; remove --cpu".into());
     }
     // The selected model decides whether the backend needs its draft model.
@@ -820,15 +822,21 @@ fn respond(
 /// as extensions ours (Nemotron 3.5 Bolt's model ID, the Qwen3.6
 /// extension's provider ID).
 fn driver_id(options: &PromptOptions) -> &'static str {
-    if deepseek::supports(options) {
+    driver_id_of(Path::new(&options.model_path))
+}
+
+/// The ID of the provider whose own driver runs the model at `model`, but
+/// for Gemma 4's: dense Qwen's takes every artifact the others do not.
+pub(crate) fn driver_id_of(model: &Path) -> &'static str {
+    if gufo_deepseek_v4_flash::runner::supports(model) {
         "deepseek4"
-    } else if nemotron::supports(options) {
+    } else if gufo_nemotron::runner::supports(model) {
         "nemotron-3.5-bolt"
-    } else if qwen4::supports(options) {
+    } else if gufo_qwen4_35b_a3b::runner::supports(model) {
         "qwen4-35b-a3b-q4"
-    } else if qwen35moe::supports(options) {
+    } else if gufo_qwen35moe::runner::is_qwen35moe(model) {
         "qwen35moe"
-    } else if flash_next_engine(options) {
+    } else if gufo_qwen38_flash_next::runner::supports(model) {
         "flash-next-q4"
     } else {
         "qwen27-q4"
@@ -1303,41 +1311,112 @@ mod tests {
         }
     }
 
-    /// A Loom package loads with the speculative configuration `gufo serve`
-    /// gives it: the backend and the draft model of that backend's option,
-    /// or none, so speculation is never dropped silently (upstream's
-    /// `CheckRunnerSpeculative` and `CheckMissingDraftModel`).
+    /// A Loom package, Inkling 2 Mini and an adapted run load with the
+    /// speculative configuration `gufo serve` gives them: the backend and
+    /// the draft model of that backend's option, or none, so speculation is
+    /// never dropped silently, and an explicit `off` or `none`, which turns
+    /// off a drafter of the model's own (upstream's `CheckRunnerSpeculative`
+    /// and `CheckMissingDraftModel`, Gufo #2191).
     #[test]
     fn runners_receive_the_speculative_settings() {
         use crate::serve_cli::SpeculativeBackend as Backend;
         for command in ["prompt", "chat"] {
-            for (flags, backend, draft) in [
+            for (flags, backend, draft, off) in [
                 (
                     &["--speculative", "mtp", "--mtp-model", "mtp.gguf", "--dflash-model", "f"][..],
                     Backend::Mtp,
                     "mtp.gguf",
+                    false,
                 ),
                 (
                     &["--speculative", "dflash2", "--dflash-model", "dflash.gguf"],
                     Backend::DFlash,
                     "dflash.gguf",
+                    false,
                 ),
-                (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf"),
+                (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf", false),
                 // DFlash2 selected by its model alone (Gufo #1527).
-                (&["--dflash-model", "dflash.gguf"], Backend::DFlash, "dflash.gguf"),
-                (&[], Backend::Disabled, ""),
-                (&["--speculative", "mtp"], Backend::Mtp, ""),
-                (&["--speculative", "dflash2"], Backend::DFlash, ""),
-                (&["--speculative", "dspark"], Backend::DSpark, ""),
+                (&["--dflash-model", "dflash.gguf"], Backend::DFlash, "dflash.gguf", false),
+                (&[], Backend::Disabled, "", false),
+                (&["--speculative", "mtp"], Backend::Mtp, "", false),
+                (&["--speculative", "dflash2"], Backend::DFlash, "", false),
+                (&["--speculative", "dspark"], Backend::DSpark, "", false),
+                (&["--speculative", "off"], Backend::Disabled, "", true),
+                (
+                    &["--speculative", "none", "--dflash-model", "ignored.gguf"],
+                    Backend::Disabled,
+                    "",
+                    true,
+                ),
             ] {
                 let o = parse(flags, command).unwrap().unwrap();
                 assert_eq!(
                     o.speculative(),
-                    Ok(SpeculativeConfig { backend, draft_model_path: draft.into(), off: false }),
+                    Ok(SpeculativeConfig { backend, draft_model_path: draft.into(), off }),
                     "{command} {flags:?}"
                 );
             }
         }
+    }
+
+    /// A model's own driver decodes an explicit `off` or `none`
+    /// autoregressively, with an empty backend, even beside a draft model;
+    /// `--cpu` accepts `off` but refuses drafting a draft model implies
+    /// (`CheckSpeculativeDefaults`, Gufo #2191).
+    #[test]
+    fn drivers_take_off_as_no_backend() {
+        for command in ["prompt", "chat"] {
+            for flags in [
+                &["--speculative", "off"][..],
+                &["--speculative", "none", "--dflash-model", "ignored"],
+            ] {
+                let mut o = parse(flags, command).unwrap().unwrap();
+                assert_eq!(o.speculative_backend, "off", "{command} {flags:?}");
+                // A model path that opens as no GGUF is left to the driver.
+                o.model_path = "missing.gguf".into();
+                assert_eq!(o.refuse_driver_options(|_| "qwen27-q4", Instant::now()), None);
+                assert_eq!(o.speculative_backend, "", "{command} {flags:?}");
+            }
+            assert!(parse(&["--cpu", "--speculative", "off"], command).unwrap().is_ok());
+            assert_eq!(
+                parse(&["--cpu", "--dflash-model", "draft"], command).unwrap().err().unwrap(),
+                "speculative decoding requires the ROCm backend; remove --cpu"
+            );
+        }
+    }
+
+    /// Every reasoning option reaches the request, for a model's own driver
+    /// and the runners on the server's backend alike; the automatic choices
+    /// stay unset, and an effort turns thinking on (`CheckPromptSession` and
+    /// `CheckChatSession`, Gufo #2190).
+    #[test]
+    fn requests_receive_the_reasoning_options() {
+        let reasoning_of =
+            |flags: &[&str], command| reasoning(&parse(flags, command).unwrap().unwrap());
+        assert_eq!(
+            reasoning_of(&["--reasoning-effort", "low", "--preserve-thinking", "off"], "prompt"),
+            ReasoningOptions {
+                enabled: Some(true),
+                effort: Some(ReasoningEffort::Low),
+                preserve_thinking: Some(false),
+                budget_tokens: None,
+            }
+        );
+        assert_eq!(reasoning_of(&[], "prompt"), ReasoningOptions::default());
+        assert_eq!(
+            reasoning_of(&["--reasoning-effort", "xhigh", "--preserve-thinking", "on"], "chat"),
+            ReasoningOptions {
+                enabled: Some(true),
+                effort: Some(ReasoningEffort::XHigh),
+                preserve_thinking: Some(true),
+                budget_tokens: None,
+            }
+        );
+        assert_eq!(
+            reasoning_of(&["--reasoning-effort", "max"], "chat").effort,
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(reasoning_of(&["--think", "off"], "chat").enabled, Some(false));
     }
 
     /// A GGUF whose only metadata is `general.architecture`.
@@ -1429,8 +1508,9 @@ mod tests {
         for (args, backend) in [
             (&["--dspark-model", "support.gguf"][..], "dspark"),
             (&["--speculative", "dspark", "--dspark-model", "support.gguf"], "dspark"),
-            (&["--speculative", "off", "--dspark-model", "support.gguf"], ""),
-            (&["--dspark-model", "support.gguf", "--speculative", "off"], ""),
+            // An explicit off keeps its name until a driver takes it.
+            (&["--speculative", "off", "--dspark-model", "support.gguf"], "off"),
+            (&["--dspark-model", "support.gguf", "--speculative", "off"], "off"),
             // DSpark's model wins over DFlash2's (Gufo #1527).
             (&["--dflash-model", "d.gguf", "--dspark-model", "support.gguf"], "dspark"),
         ] {

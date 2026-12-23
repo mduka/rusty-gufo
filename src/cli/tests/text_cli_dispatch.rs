@@ -202,3 +202,54 @@ fn text_adapters_are_refused() {
         assert!(stderr.starts_with("Error: --context is not supported"), "{args:?}: {stderr}");
     }
 }
+
+/// `bench --concurrency` above 1 reaches only a driver that measures
+/// simultaneous requests (DeepSeek V4 Flash's): another driver refuses it
+/// with its provider's ID and the failed load time once the GGUF opens, a
+/// file that does not open is left to the load error, and a Loom package
+/// refuses it before loading, all with exit status 2 (upstream's
+/// `CheckBenchConcurrency`, Gufo #2224).
+#[test]
+fn bench_refuses_concurrency_it_does_not_measure() {
+    let dir = tempfile::tempdir().unwrap();
+    let refusal = |id: &str| {
+        format!(
+            "Error: {id} bench supports --concurrency 1 only; use the serving benchmark for \
+             concurrent requests\n"
+        )
+    };
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_gufo")).args(args).output().unwrap();
+        assert!(output.stdout.is_empty(), "{args:?}");
+        (output.status.code(), String::from_utf8_lossy(&output.stderr).into_owned())
+    };
+    let model = empty_gguf(dir.path());
+    for concurrency in ["1,2", "4"] {
+        let (code, stderr) = run(&["bench", "--model", &model, "--concurrency", concurrency]);
+        let message = refusal("qwen27-q4");
+        assert_eq!(code, Some(2), "{stderr}");
+        assert!(
+            stderr.starts_with(&message)
+                && stderr[message.len()..].starts_with("[Model Load]: ")
+                && stderr.ends_with(" s (failed)\n"),
+            "{stderr}"
+        );
+    }
+    let missing = dir.path().join("missing.gguf").to_string_lossy().into_owned();
+    let (code, stderr) = run(&["bench", "--model", &missing, "-c", "2"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.starts_with(&format!("Error loading GGUF model '{missing}': ")), "{stderr}");
+
+    let package = dir.path().join("package");
+    std::fs::create_dir(&package).unwrap();
+    std::fs::write(
+        package.join("model.json"),
+        r#"{"schema_version": 1, "programs": {}, "services": {"chat": {"kind": "text"}}}"#,
+    )
+    .unwrap();
+    let package = package.to_string_lossy().into_owned();
+    assert_eq!(
+        run(&["bench", "--model", &package, "--concurrency", "1,2"]),
+        (Some(2), refusal("loom-text"))
+    );
+}

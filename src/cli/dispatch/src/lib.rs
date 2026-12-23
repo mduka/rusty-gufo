@@ -5,7 +5,7 @@
 //! the registry and what the commands run after parsing come from the
 //! [`Host`].
 //!
-//! rusty-gufo takes Gufo 0.43.0's `src/cli/dispatch` (#1580, #1582, #1585,
+//! rusty-gufo takes Gufo 0.44.0's `src/cli/dispatch` (#1580, #1582, #1585,
 //! #1590) without its C ABI: `abi.rs`, `parse_abi.rs`, `values.rs` and
 //! `include/gufo/cli.h` are not taken, and the `gufo` binary implements
 //! [`Host`] in Rust over its own commands. The other modules are verbatim but

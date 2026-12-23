@@ -54,6 +54,32 @@ pub fn speculative_config_for(
     })
 }
 
+/// The backend of the command line (`SetDraft` and `CheckTextCommandLine`):
+/// gufo-cli reads both `--speculative none` and `off` as a present, empty
+/// backend, which becomes `off`, so a runner can tell it from an omitted
+/// option and decode without a drafter of its own (Gufo #2191); without the
+/// option, the draft model given implies the backend ([`implied_backend`]).
+pub fn command_line_backend(
+    speculative: Option<&[u8]>,
+    dflash_model_path: &str,
+    dspark_model_path: &str,
+) -> String {
+    match speculative {
+        Some([]) => "off".into(),
+        Some(backend) => String::from_utf8_lossy(backend).into_owned(),
+        None => implied_backend(dflash_model_path, dspark_model_path).into(),
+    }
+}
+
+/// `backend` for a model's own driver, which decodes autoregressively with
+/// an empty backend: `off` becomes empty (`PrepareForProvider` and
+/// `RunBench` with a driver, Gufo #2191).
+pub fn clear_off_for_driver(backend: &mut String) {
+    if backend == "off" {
+        backend.clear();
+    }
+}
+
 /// The backend a draft model implies when `--speculative` is not given
 /// (`ImpliedSpeculativeBackend`, Gufo #1527): DSpark's model selects
 /// DSpark, else DFlash2's selects DFlash2; none selects nothing.

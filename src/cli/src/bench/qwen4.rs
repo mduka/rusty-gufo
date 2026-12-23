@@ -69,12 +69,6 @@ fn bench(o: &CliOptions) -> Result<(), String> {
             "Error: --speculative mtp requires --mtp-model or a GGUF with its MTP block".into()
         );
     }
-    if o.concurrency != [1] {
-        return Err(
-            "Error: Flash-Next bench supports C1; use the serving benchmark for concurrent requests"
-                .into(),
-        );
-    }
     if (mtp || dflash) && o.min_draft_tokens != 1 {
         return Err("Error: Flash-Next MTP and DFlash2 require --min-draft-tokens 1".into());
     }

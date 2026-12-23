@@ -148,8 +148,9 @@ seed. Speed depends on acceptance and verification cost.
 - `--dflash-model` — path to the DFlash2 companion draft.
 - `--dspark-model` — path to the DSpark support GGUF.
 - Without `--speculative`, `--dspark-model` selects `dspark`, else
-  `--dflash-model` selects `dflash2` (Gufo #1527); `--speculative off`
-  decodes without drafts.
+  `--dflash-model` selects `dflash2` (Gufo #1527); `--speculative off` or
+  `none` decodes without drafts, also on a Loom package with a drafter of
+  its own.
 - `--mtp-model` — path to the MTP draft model (Flash-Next: the
   `mtp-...-shared-*.gguf` file). Omit it when the `--model` GGUF carries its
   own MTP block, as Qwen4 35B-A3B and Qwen3.6 35B-A3B do: the model then
@@ -511,7 +512,11 @@ gufo bench --model models/qwen3.5/Qwen3.5-4B-Q4_K_M.gguf -p 512,2048 -n 128 -r 3
 `-p`, `-n` and `-d` set prompt lengths, generated tokens and the context
 depth prepared before the timed region; `-r` repeats each point. The
 speculative options of `prompt` apply, so `--speculative` measures a draft
-mode. The [performance](PERFORMANCE.md) page lists current results.
+mode. `--concurrency` above 1 (simultaneous requests) applies to DeepSeek V4
+Flash only; every other model refuses it with exit status 2 before loading,
+so measure its concurrent requests with the
+[serving benchmark](development/PERFORMANCE.md#canonical-serving-benchmark) (Gufo #2224). The
+[performance](PERFORMANCE.md) page lists current results.
 
 ### Evaluation
 
@@ -526,8 +531,10 @@ gufo eval --base-url http://127.0.0.1:8080/v1 --questions 75 --greedy \
 The result file is sanitized: the API key, the server address and home
 directory paths are redacted. The questions come from the build's source
 tree (`tests/fixtures/eval/antirez-ds4.json`) while it exists, otherwise from
+`share/gufo/eval/antirez-ds4.json` two levels above the `gufo` executable
+(`<prefix>/bin/gufo`), also when an ELF loader starts it, else from
 `/usr/local/share/gufo/eval/antirez-ds4.json`, where the container image
-installs them.
+installs them (Gufo #2215).
 
 When a request fails before an HTTP status arrives, the report sets that
 question's `execution.status` to `transport_error` and `execution.error_code`
@@ -548,7 +555,9 @@ driver, the ROCm runtime the binary loads, access to `/dev/kfd` and
 ([memory settings](../README.md#memory-settings)), and the toolchain the
 build pinned. `--json` writes the result in a fixed schema, `--section`
 selects a part, and `--benchmark bandwidth` or `allocation` measures memory
-bandwidth or HIP allocation.
+bandwidth or HIP allocation. The GPU check names the product line: Strix
+Halo or Gorgon Halo, which share the `gfx1151` target, by the CPU model,
+else by the GPU's name (Gufo #2226).
 
 With a second AMD GPU in the machine, such as an eGPU dock or a discrete
 card, `gufo diagnose` reports the Strix Halo card rather than the first one

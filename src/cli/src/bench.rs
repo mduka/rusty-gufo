@@ -139,7 +139,6 @@ fn options_of(request: &Request) -> Result<CliOptions, String> {
     }
     o.repetitions = request.repetitions.map_or(o.repetitions, size);
     o.validate_prefill_tokens = request.validate_prefill.map_or(o.validate_prefill_tokens, size);
-    o.speculative_backend = draft.speculative.as_deref().map(text).unwrap_or_default();
     o.mtp_model_path = text(&draft.mtp_model);
     o.dflash_model_path = text(&draft.dflash_model);
     o.dspark_model_path = text(&draft.dspark_model);
@@ -164,10 +163,13 @@ fn options_of(request: &Request) -> Result<CliOptions, String> {
     if o.sampling.seed < 0 {
         return Err("benchmark seed must be non-negative".into());
     }
-    if draft.speculative.is_none() {
-        o.speculative_backend =
-            crate::speculative::implied_backend(&o.dflash_model_path, &o.dspark_model_path).into();
-    }
+    // `off` for `none` and `off`; without `--speculative`, the draft model
+    // given implies it.
+    o.speculative_backend = crate::speculative::command_line_backend(
+        draft.speculative.as_deref(),
+        &o.dflash_model_path,
+        &o.dspark_model_path,
+    );
     // The selected model decides whether the backend needs its draft model.
     o.speculative()?;
     // Each model sets its draft settings, as Gufo's providers do.
@@ -219,17 +221,43 @@ fn dense_backend(o: &CliOptions) -> bool {
 
 /// The workloads the C++ command refuses for dense Qwen, with its message:
 /// it benchmarks one greedy request; the serving benchmark covers the rest.
+/// Simultaneous requests are refused before, as for every model
+/// ([`concurrency_refusal`]).
 fn dense_refusal(o: &CliOptions) -> Option<&'static str> {
-    if o.concurrency != [1] {
-        Some(
-            "Error: concurrent model benchmarks currently support DS4 only; use the serving benchmark for Qwen",
+    (!o.sampling.can_use_unmodified_argmax()).then_some(
+        "Error: sampled model benchmarks support DS4 and Flash-Next; use the serving benchmark for Qwen",
+    )
+}
+
+/// The refusal of `--concurrency` above 1 for a benchmark that does not
+/// measure simultaneous requests (`RefuseConcurrency`, Gufo #2224), naming
+/// the model's provider `id`: only DeepSeek V4 Flash's driver measures them,
+/// as Gufo's DeepSeek V4.1 Flash provider declares `bench_concurrency`;
+/// every other driver and the runners on the server's backend refuse them
+/// before anything loads, with exit status 2.
+fn concurrency_refusal(o: &CliOptions, id: &str) -> Option<String> {
+    o.concurrency.iter().any(|&requests| requests != 1).then(|| {
+        format!(
+            "{id} bench supports --concurrency 1 only; use the serving benchmark for concurrent \
+             requests"
         )
-    } else if !o.sampling.can_use_unmodified_argmax() {
-        Some(
-            "Error: sampled model benchmarks support DS4 and Flash-Next; use the serving benchmark for Qwen",
-        )
+    })
+}
+
+/// [`concurrency_refusal`] for a model that runs on the server's backend
+/// (`run_shared`): the error alone.
+fn refuse_runner_concurrency(o: &CliOptions, id: &str) -> Option<ExitCode> {
+    let error = concurrency_refusal(o, id)?;
+    eprintln!("Error: {error}");
+    Some(ExitCode::from(2))
+}
+
+/// The ID of the provider whose own driver benchmarks the model.
+fn driver_id(o: &CliOptions) -> &'static str {
+    if gemma4::supports(o) {
+        "gemma4"
     } else {
-        None
+        crate::prompt::driver_id_of(Path::new(&*o.model_path.borrow()))
     }
 }
 
@@ -397,6 +425,8 @@ pub fn run(request: &Request) -> (ExitCode, bool) {
 fn run_adapted(cli: &CliOptions, lora: &gufo_core::text::lora::TextLoraOptions) -> ExitCode {
     let start = Instant::now();
     let model = cli.model_path.borrow().clone();
+    // `--concurrency` never reaches here: the command line refuses it with
+    // text adapters.
     let speculative = match cli.speculative() {
         Ok(speculative) => speculative,
         Err(message) => {
@@ -429,6 +459,9 @@ fn run_model(mut cli: CliOptions) -> ExitCode {
     // A model directory the Loom provider claims runs on the server's
     // backend (`RunRunnerBench`).
     if loom::supports(&cli) {
+        if let Some(code) = refuse_runner_concurrency(&cli, "loom-text") {
+            return code;
+        }
         return loom::run(&cli);
     }
     if let Some(code) = crate::prompt::loom::refuse_directory_path(&cli.model_path.borrow()) {
@@ -436,11 +469,26 @@ fn run_model(mut cli: CliOptions) -> ExitCode {
     }
     // A provider without a driver runs on the server's backend too.
     if inkling2::supports(&cli) {
+        if let Some(code) = refuse_runner_concurrency(&cli, "inkling2") {
+            return code;
+        }
         return inkling2::run(&cli, model_load_start);
     }
-    // A model's own driver reads the draft model from the command line; a
+    // A driver refuses simultaneous requests with the failed load time once
+    // the GGUF opens (Gufo opens it first); a file that does not open as one
+    // is left to the driver's load error.
+    if !deepseek::supports(&cli)
+        && let Some(error) = concurrency_refusal(&cli, driver_id(&cli))
+        && let Some(code) =
+            crate::speculative::refuse_driver(&cli.model_path.borrow(), &error, model_load_start)
+    {
+        return code;
+    }
+    // A model's own driver decodes autoregressively with an empty backend
+    // (Gufo #2191) and reads the draft model from the command line; a
     // checkpoint with its own MTP block drafts from itself, as under `gufo
     // serve` (`DefaultMtpModelPath`, Gufo #1853).
+    crate::speculative::clear_off_for_driver(&mut cli.speculative_backend);
     cli.mtp_model_path = default_mtp_model_path(
         &cli.speculative_backend,
         &cli.model_path.borrow(),
@@ -889,8 +937,9 @@ mod tests {
         for (args, backend) in [
             (&["--dspark-model", "support.gguf"][..], "dspark"),
             (&["--speculative", "dspark", "--dspark-model", "support.gguf"], "dspark"),
-            (&["--speculative", "off", "--dspark-model", "support.gguf"], ""),
-            (&["--dspark-model", "support.gguf", "--speculative", "off"], ""),
+            // An explicit off keeps its name until a driver takes it.
+            (&["--speculative", "off", "--dspark-model", "support.gguf"], "off"),
+            (&["--dspark-model", "support.gguf", "--speculative", "off"], "off"),
             // DSpark's model wins over DFlash2's (Gufo #1527).
             (&["--dflash-model", "d.gguf", "--dspark-model", "support.gguf"], "dspark"),
         ] {
@@ -923,50 +972,94 @@ mod tests {
 
     /// The selected model decides whether a backend needs its draft model,
     /// as for prompt and chat; an unknown backend is rejected (upstream's
-    /// `TestMissingDraftModel`). A Loom package receives the backend and the
-    /// draft model of that backend's option (`CheckRunnerSpeculative`).
+    /// `TestMissingDraftModel`). A Loom package, Inkling 2 Mini and an
+    /// adapted run receive the backend and the draft model of that
+    /// backend's option, and an explicit `off` or `none`, which turns off a
+    /// drafter of the model's own (`CheckRunnerSpeculative`, Gufo #2191).
     #[test]
     fn a_backend_parses_without_its_draft_model() {
         use crate::serve_cli::SpeculativeBackend as Backend;
-        for backend in ["mtp", "dflash2", "dspark", "off"] {
+        for backend in ["mtp", "dflash2", "dspark", "off", "none"] {
             assert!(parse(&["--speculative", backend]).is_some(), "{backend}");
         }
         assert!(parse(&["--speculative", "eagle"]).is_none());
-        for (flags, backend, draft) in [
+        for (flags, backend, draft, off) in [
             (
                 &["--speculative", "mtp", "--mtp-model", "mtp.gguf", "--dflash-model", "f"][..],
                 Backend::Mtp,
                 "mtp.gguf",
+                false,
             ),
             (
                 &["--speculative", "dflash2", "--dflash-model", "dflash.gguf"],
                 Backend::DFlash,
                 "dflash.gguf",
+                false,
             ),
-            (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf"),
+            (&["--dspark-model", "dspark.gguf"], Backend::DSpark, "dspark.gguf", false),
             // DFlash2 selected by its model alone (Gufo #1527).
-            (&["--dflash-model", "dflash.gguf"], Backend::DFlash, "dflash.gguf"),
-            (&[], Backend::Disabled, ""),
-            (&["--speculative", "mtp"], Backend::Mtp, ""),
-            (&["--speculative", "dflash2"], Backend::DFlash, ""),
-            (&["--speculative", "dspark"], Backend::DSpark, ""),
+            (&["--dflash-model", "dflash.gguf"], Backend::DFlash, "dflash.gguf", false),
+            (&[], Backend::Disabled, "", false),
+            (&["--speculative", "mtp"], Backend::Mtp, "", false),
+            (&["--speculative", "dflash2"], Backend::DFlash, "", false),
+            (&["--speculative", "dspark"], Backend::DSpark, "", false),
+            (&["--speculative", "off"], Backend::Disabled, "", true),
+            (
+                &["--speculative", "none", "--dflash-model", "ignored.gguf"],
+                Backend::Disabled,
+                "",
+                true,
+            ),
         ] {
             assert_eq!(
                 parse(flags).unwrap().speculative(),
-                Ok(SpeculativeConfig { backend, draft_model_path: draft.into(), off: false }),
+                Ok(SpeculativeConfig { backend, draft_model_path: draft.into(), off }),
                 "{flags:?}"
             );
         }
     }
 
-    /// Dense Qwen refuses what the C++ command refuses, concurrency first.
+    /// A model's own driver decodes an explicit `off` or `none`
+    /// autoregressively, with an empty backend, even beside a draft model
+    /// (`CheckSpeculativeDefaults`, Gufo #2191).
+    #[test]
+    fn drivers_take_off_as_no_backend() {
+        for flags in
+            [&["--speculative", "off"][..], &["--speculative", "none", "--dflash-model", "x"]]
+        {
+            let mut o = parse(flags).unwrap();
+            assert_eq!(o.speculative_backend, "off", "{flags:?}");
+            crate::speculative::clear_off_for_driver(&mut o.speculative_backend);
+            assert_eq!(o.speculative_backend, "", "{flags:?}");
+        }
+        let mut o = parse(&["--speculative", "mtp"]).unwrap();
+        crate::speculative::clear_off_for_driver(&mut o.speculative_backend);
+        assert_eq!(o.speculative_backend, "mtp");
+    }
+
+    /// Dense Qwen refuses what the C++ command refuses.
     #[test]
     fn dense_refusals_match_the_cpp_command() {
         let refusal = |list: &[&str]| dense_refusal(&parse(list).unwrap());
         assert_eq!(refusal(&["--validate-prefill", "64"]), None);
-        assert!(refusal(&["-c", "2", "--temperature", "0.7"]).unwrap().contains("concurrent"));
         assert!(refusal(&["--temperature", "0.7"]).unwrap().contains("sampled"));
         assert!(refusal(&["--repeat-penalty", "1.1"]).unwrap().contains("sampled"));
+    }
+
+    /// `--concurrency` above 1 is refused for a benchmark that does not
+    /// measure it, with the model's provider named; ones pass, however many
+    /// (`CheckBenchConcurrency`, Gufo #2224).
+    #[test]
+    fn concurrency_is_refused_unless_measured() {
+        let refusal = |list: &[&str]| concurrency_refusal(&parse(list).unwrap(), "qwen27-q4");
+        assert_eq!(refusal(&[]), None);
+        assert_eq!(refusal(&["--concurrency", "1,1"]), None);
+        assert_eq!(
+            refusal(&["--concurrency", "1,2"]).unwrap(),
+            "qwen27-q4 bench supports --concurrency 1 only; use the serving benchmark for \
+             concurrent requests"
+        );
+        assert!(refusal(&["-c", "4"]).is_some());
     }
 
     /// `testing::CompareLogits` as the prefill validation reports it.
@@ -1186,12 +1279,6 @@ mod flash_next {
         }
         if mtp && o.mtp_model_path.is_empty() {
             return Err("Error: --speculative mtp requires --mtp-model".into());
-        }
-        if o.concurrency != [1] {
-            return Err(
-                "Error: Flash-Next bench supports C1; use the serving benchmark for concurrent requests"
-                    .into(),
-            );
         }
         if (mtp || dflash) && o.min_draft_tokens != 1 {
             return Err("Error: Flash-Next MTP and DFlash2 require --min-draft-tokens 1".into());

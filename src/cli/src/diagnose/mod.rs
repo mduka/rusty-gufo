@@ -165,7 +165,7 @@ fn collect_diagnostics(sysfs: &LinuxSysfs, section: &str) -> DiagnosticReport {
     }
     if matches!(section, "all" | "gpu" | "inventory") {
         let gpu = &inventory.gpu;
-        let (status, message) = gpu_verdict(gpu);
+        let (status, message) = gpu_verdict(gpu, &inventory.cpu.model_name);
         if status == Status::Fail {
             report.add_error(format!("Unsupported GPU architecture: {}", gpu.architecture));
         }
@@ -372,31 +372,138 @@ fn check_gpu() -> bool {
 }
 
 /// The GPU check's status and message (`CollectDiagnostics`, Gufo #682):
-/// the Strix Halo card passes unless inference, which opens HIP device 0,
-/// would land on another device. This build runs on gfx1151 only: Gufo's
-/// gfx1150 target is not built.
-fn gpu_verdict(gpu: &inventory::GpuInventory) -> (Status, String) {
-    const NAME: &str = "AMD Strix Halo GPU (gfx1151, Radeon 8060S/8050S)";
+/// the gfx1151 card passes unless inference, which opens HIP device 0, would
+/// land on another device, and is named by its product line, which the CPU
+/// model tells, else the GPU name (Gufo #2226). This build runs on gfx1151
+/// only: Gufo's gfx1150 target (Strix Point, Gorgon Point) is not built.
+fn gpu_verdict(gpu: &inventory::GpuInventory, cpu_model: &str) -> (Status, String) {
     if gpu.architecture != "gfx1151" {
         let message = format!(
-            "Unsupported GPU architecture: expected gfx1151, detected {}",
+            "Unsupported GPU architecture: expected gfx1151 (Strix Halo or Gorgon Halo), \
+             detected {}",
             gpu.architecture
         );
         return (Status::Fail, message);
     }
+    let name = gfx1151_product(&gpu.name, cpu_model).name();
     if gpu.availability.starts_with("available (no HIP device") {
         // HIP enumerates devices, but none is this card.
-        (Status::Warn, format!("{NAME} is {}", gpu.availability))
+        (Status::Warn, format!("{name} is {}", gpu.availability))
     } else if gpu.hip_device_index > 0 {
         let index = gpu.hip_device_index;
         let message = format!(
-            "{NAME} is HIP device {index}; inference uses device 0, run with \
+            "{name} is HIP device {index}; inference uses device 0, run with \
              ROCR_VISIBLE_DEVICES={index}"
         );
         (Status::Warn, message)
     } else {
-        (Status::Pass, NAME.into())
+        (Status::Pass, name.into())
     }
+}
+
+/// The product lines of gfx1151 (`Rdna35Product` of Gufo's
+/// `src/runtime/hip/arch.hpp`, #2226): Gorgon Halo (Ryzen AI Max 4xx,
+/// Radeon 8065S) refreshes Strix Halo (Ryzen AI Max 3xx, Radeon
+/// 8060S/8050S) with the same GPU target and PCI device ID, so only the CPU
+/// model or the GPU's marketing name tells them apart. `Unknown` is a
+/// gfx1151 part neither identifies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gfx1151Product {
+    StrixHalo,
+    GorgonHalo,
+    Unknown,
+}
+
+impl Gfx1151Product {
+    /// `Rdna35MarketingName`: without a CPU model or GPU name that
+    /// identifies the product line, the GPU target alone rather than a
+    /// guess between a part and its refresh.
+    fn name(self) -> &'static str {
+        match self {
+            Self::StrixHalo => "AMD Strix Halo GPU (gfx1151, Radeon 8060S/8050S)",
+            Self::GorgonHalo => "AMD Gorgon Halo GPU (gfx1151, Radeon 8065S)",
+            Self::Unknown => "AMD RDNA 3.5 GPU (gfx1151)",
+        }
+    }
+}
+
+/// `Rdna35ProductOf` for gfx1151, from the CPU model (/proc/cpuinfo's
+/// "model name", such as "AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S") and
+/// then the GPU's marketing name (HIP's device name, such as "AMD Radeon
+/// 8065S").
+fn gfx1151_product(gpu_name: &str, cpu_model: &str) -> Gfx1151Product {
+    match ryzen_ai_model_number(cpu_model, "Ryzen AI Max") {
+        300..400 => return Gfx1151Product::StrixHalo,
+        400..500 => return Gfx1151Product::GorgonHalo,
+        _ => {}
+    }
+    if contains_word(gpu_name, "Radeon 8060S") || contains_word(gpu_name, "Radeon 8050S") {
+        Gfx1151Product::StrixHalo
+    } else if contains_word(gpu_name, "Radeon 8065S") {
+        Gfx1151Product::GorgonHalo
+    } else {
+        Gfx1151Product::Unknown
+    }
+}
+
+/// A letter, digit or underscore (`IsWordChar`).
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// The position after `word` when it starts at `text[pos]`, ignoring ASCII
+/// case (`MatchAt`).
+fn match_at(text: &[u8], pos: usize, word: &str) -> Option<usize> {
+    let end = pos.checked_add(word.len())?;
+    text.get(pos..end)?.eq_ignore_ascii_case(word.as_bytes()).then_some(end)
+}
+
+/// The position after `word` at `text[pos]`, or `pos` (`SkipOptional`).
+fn skip_optional(text: &[u8], pos: usize, word: &str) -> usize {
+    match_at(text, pos, word).unwrap_or(pos)
+}
+
+/// Whether `word` occurs in `text` as a whole word, ignoring ASCII case
+/// (`ContainsWord`).
+fn contains_word(text: &str, word: &str) -> bool {
+    let text = text.as_bytes();
+    (0..text.len()).any(|start| {
+        (start == 0 || !is_word_byte(text[start - 1]))
+            && match_at(text, start, word)
+                .is_some_and(|end| end == text.len() || !is_word_byte(text[end]))
+    })
+}
+
+/// The three-digit model number of a Ryzen AI CPU of `series`, matched like
+/// `\b<series>\+? (?:PRO )?(?:HX )?(?:PRO )?\d{3}\b` ignoring case; 0 when
+/// the CPU model names none (`RyzenAiModelNumber`).
+fn ryzen_ai_model_number(cpu_model: &str, series: &str) -> u32 {
+    let text = cpu_model.as_bytes();
+    for start in 0..text.len() {
+        if start > 0 && is_word_byte(text[start - 1]) {
+            continue;
+        }
+        let Some(pos) = match_at(text, start, series) else {
+            continue;
+        };
+        let pos = skip_optional(text, pos, "+");
+        let Some(pos) = match_at(text, pos, " ") else {
+            continue;
+        };
+        // "PRO HX" and "HX PRO" both ship (Ryzen AI 9 HX PRO 375).
+        let pos = skip_optional(text, pos, "PRO ");
+        let pos = skip_optional(text, pos, "HX ");
+        let pos = skip_optional(text, pos, "PRO ");
+        let Some(digits) = text.get(pos..pos + 3).filter(|d| d.iter().all(u8::is_ascii_digit))
+        else {
+            continue;
+        };
+        if text.get(pos + 3).is_some_and(|&next| is_word_byte(next)) {
+            continue;
+        }
+        return digits.iter().fold(0, |number, &digit| number * 10 + u32::from(digit - b'0'));
+    }
+    0
 }
 
 /// `gufo probe`, after gufo-cli parsed its command line.
@@ -487,19 +594,25 @@ mod tests {
         }
     }
 
-    /// The Strix Halo card passes on HIP device 0 and warns when HIP numbers
-    /// it otherwise or not at all; any other part fails (Gufo #682).
+    /// The gfx1151 card passes on HIP device 0 and warns when HIP numbers
+    /// it otherwise or not at all; any other part fails (Gufo #682, #2226).
     #[test]
     fn the_gpu_check_names_the_hip_device() {
+        const CPU: &str = "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S";
         let mut gpu = inventory::SystemInventory::default().gpu;
         gpu.architecture = "gfx1151".into();
         gpu.availability = "available".into();
         gpu.hip_device_index = 0;
         let name = "AMD Strix Halo GPU (gfx1151, Radeon 8060S/8050S)";
-        assert_eq!(gpu_verdict(&gpu), (Status::Pass, name.into()));
+        assert_eq!(gpu_verdict(&gpu, CPU), (Status::Pass, name.into()));
+        assert_eq!(
+            gpu_verdict(&gpu, "AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S"),
+            (Status::Pass, "AMD Gorgon Halo GPU (gfx1151, Radeon 8065S)".into())
+        );
+        assert_eq!(gpu_verdict(&gpu, ""), (Status::Pass, "AMD RDNA 3.5 GPU (gfx1151)".into()));
         gpu.hip_device_index = 1;
         assert_eq!(
-            gpu_verdict(&gpu),
+            gpu_verdict(&gpu, CPU),
             (
                 Status::Warn,
                 format!(
@@ -512,19 +625,64 @@ mod tests {
         gpu.availability = "available (no HIP device matches the RDNA 3.5 card 0000:c5:00.0; \
                             run with ROCR_VISIBLE_DEVICES=<index>)"
             .into();
-        assert_eq!(gpu_verdict(&gpu), (Status::Warn, format!("{name} is {}", gpu.availability)));
+        assert_eq!(
+            gpu_verdict(&gpu, CPU),
+            (Status::Warn, format!("{name} is {}", gpu.availability))
+        );
         for architecture in ["gfx1150", "1002:7480"] {
             gpu.architecture = architecture.into();
             assert_eq!(
-                gpu_verdict(&gpu),
+                gpu_verdict(&gpu, CPU),
                 (
                     Status::Fail,
                     format!(
-                        "Unsupported GPU architecture: expected gfx1151, detected {architecture}"
+                        "Unsupported GPU architecture: expected gfx1151 (Strix Halo or Gorgon \
+                         Halo), detected {architecture}"
                     )
                 )
             );
         }
+    }
+
+    /// Gorgon Halo shares gfx1151 and the PCI id with Strix Halo; the CPU
+    /// model, then the GPU name, tells them apart, as on real hosts
+    /// (upstream's `arch_product_test.cpp`, Gufo #2226).
+    #[test]
+    fn the_cpu_model_or_gpu_name_names_the_product_line() {
+        use Gfx1151Product::{GorgonHalo, StrixHalo, Unknown};
+        const STRIX_HALO_CPU: &str = "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S";
+        const GORGON_HALO_CPU: &str = "AMD Ryzen AI Max+ PRO 495 w/ Radeon 8065S";
+        for (gpu_name, cpu_model, product) in [
+            ("AMD Radeon 8060S Graphics", STRIX_HALO_CPU, StrixHalo),
+            ("AMD Radeon 8065S", GORGON_HALO_CPU, GorgonHalo),
+            ("", "AMD Ryzen AI Max 385", StrixHalo),
+            ("", "AMD Ryzen AI Max PRO 485", GorgonHalo),
+            ("AMD Radeon 8065S Graphics", "", GorgonHalo),
+            ("AMD Radeon 8050S", "", StrixHalo),
+            // The CPU model wins over the GPU name.
+            ("AMD Radeon 8060S", GORGON_HALO_CPU, GorgonHalo),
+            // Neither known: the generic gfx1151 name, not a guess.
+            ("AMD Radeon Graphics", "AMD Eng Sample", Unknown),
+            ("", "", Unknown),
+            // Model numbers are whole words: 3950 is not a 395.
+            ("", "Ryzen AI Max 3950", Unknown),
+            // A Strix Point CPU does not name a gfx1151 part.
+            ("", "AMD Ryzen AI 9 HX 370", Unknown),
+        ] {
+            assert_eq!(gfx1151_product(gpu_name, cpu_model), product, "{gpu_name:?} {cpu_model:?}");
+        }
+        assert_eq!(
+            gfx1151_product("AMD Radeon 8065S", GORGON_HALO_CPU).name(),
+            "AMD Gorgon Halo GPU (gfx1151, Radeon 8065S)"
+        );
+        assert_eq!(
+            gfx1151_product("", STRIX_HALO_CPU).name(),
+            "AMD Strix Halo GPU (gfx1151, Radeon 8060S/8050S)"
+        );
+        assert_eq!(gfx1151_product("", "").name(), "AMD RDNA 3.5 GPU (gfx1151)");
+        // Gufo's gfx1150 pattern reads the same model numbers.
+        assert_eq!(ryzen_ai_model_number("AMD Ryzen AI 9 HX PRO 375", "Ryzen AI 9"), 375);
+        assert_eq!(ryzen_ai_model_number("AMD Ryzen AI 9 465", "Ryzen AI 9"), 465);
     }
 
     #[test]
