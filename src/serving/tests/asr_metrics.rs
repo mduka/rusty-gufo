@@ -1,4 +1,5 @@
-//! Port of Gufo 0.39.0's `tests/serving/audio/asr_metrics_test.cpp`: an ASR
+//! Port of Gufo 0.39.0's `tests/serving/audio/asr_metrics_test.cpp`, with
+//! Gufo #2147's rejected request fields: an ASR
 //! server's `/metrics` counts every transcription that reaches the service by
 //! outcome, its audio, latency and real-time factor, and the live sessions
 //! it opens. Voice conversations are not served here, so their gauges stay
@@ -29,6 +30,7 @@ const ERROR: u8 = 1;
 const BLOCK: u8 = 2;
 const THROW: u8 = 3;
 const INVALID: u8 = 4;
+const INVALID_REQUEST: u8 = 5;
 
 struct FakeLive(String);
 
@@ -86,6 +88,15 @@ impl AsrServer {
                     message: "undecodable".into(),
                     invalid_audio: true,
                     queue_ms,
+                    ..Default::default()
+                });
+            }
+            if mode == INVALID_REQUEST {
+                return Err(TranscriptionError {
+                    message: "unsupported language".into(),
+                    invalid_request: true,
+                    queue_ms,
+                    ..Default::default()
                 });
             }
             if mode == ERROR || is_cancelled() {
@@ -206,14 +217,18 @@ fn asr_server_metrics() {
 
     server.set_mode(INVALID);
     assert!(!server.transcribe());
+    // A request field the model rejects is the caller's error too (Gufo
+    // #2147).
+    server.set_mode(INVALID_REQUEST);
+    assert!(!server.transcribe());
     // A runner that panics, as Gufo's throws, ends as an error.
     server.set_mode(THROW);
     assert!(catch_unwind(AssertUnwindSafe(|| server.transcribe())).is_err());
     let body = server.scrape();
-    expect(&body, "gufo_asr_requests_total{status=\"invalid\"}", "1");
+    expect(&body, "gufo_asr_requests_total{status=\"invalid\"}", "2");
     expect(&body, error, "2");
     expect(&body, "gufo_asr_requests_in_flight", "0");
-    expect(&body, "gufo_asr_request_seconds_count", "6");
+    expect(&body, "gufo_asr_request_seconds_count", "7");
     expect(&body, "gufo_asr_real_time_factor_count", "2");
 
     server.set_mode(BLOCK);

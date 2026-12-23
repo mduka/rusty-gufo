@@ -1,14 +1,17 @@
-//! Port of Gufo #1869's and #1870's
+//! Port of Gufo #1869's, #1870's, #2123's, #2124's and #2147's
 //! `tests/serving/api/audio_asr_result_test.cpp`: the timed,
 //! speaker-attributed results of `verbose_json`, SSE and the command line's
 //! report (`audio_asr_result`), the models' declared budgets, limits and
-//! input rates, and the streamed result events. Two cases have no Rust form: a
-//! timestamp source outside the enumeration (Rust enums hold only their
-//! values) and a malformed UTF-8 byte in the raw model text (Rust strings
-//! are UTF-8).
+//! input rates, the refusal of an unrecognized model, request fields a model
+//! rejects, timestamp granularities, `diarized_json` and the streamed result
+//! events. Two cases
+//! have no Rust form: a timestamp source outside the enumeration (Rust enums
+//! hold only their values) and a malformed UTF-8 byte in the raw model text
+//! (Rust strings are UTF-8).
 
 mod fake_asr;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gufo_core::json::{self, Value};
@@ -17,9 +20,9 @@ use gufo_ext_asr::{
     TranscriptionInferenceProvenance, TranscriptionRequest, TranscriptionResult,
     TranscriptionSegment, TranscriptionTimestampSource as Source, TranscriptionWord,
 };
-use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
+use gufo_serve::asr_service::{AsrService, AsrServiceOptions, unrecognized_model};
 use gufo_serve::audio_asr_api::handle_audio_asr_api_request;
-use gufo_serve::audio_asr_result::append_transcription_timestamps;
+use gufo_serve::audio_asr_result::{TranscriptionFields, append_transcription_timestamps};
 use gufo_serve::http::{HttpRequest, HttpResponse};
 
 fn segment(start: f64, end: f64, text: &str, speaker: &str) -> TranscriptionSegment {
@@ -47,7 +50,8 @@ fn timed_result() -> TranscriptionResult {
 }
 
 fn append(result: &TranscriptionResult, body: &mut Value) {
-    append_transcription_timestamps(result, body).expect("appended");
+    append_transcription_timestamps(result, body, TranscriptionFields::default())
+        .expect("appended");
 }
 
 fn dump(value: &Value) -> String {
@@ -184,7 +188,8 @@ fn invalid_provider_results() {
     let mut result = timed_result();
     result.sample_rate = 0;
     let mut body = Value::object().with("text", "unchanged");
-    let error = append_transcription_timestamps(&result, &mut body).expect_err("no sample rate");
+    let error = append_transcription_timestamps(&result, &mut body, TranscriptionFields::default())
+        .expect_err("no sample rate");
     assert!(!error.is_empty());
     assert_eq!(dump(&body), "{\"text\":\"unchanged\"}");
 }
@@ -392,9 +397,18 @@ fn provider_token_budget() {
             .map(|service| (Arc::new(service), received))
     };
     let received = |budget: &Arc<Mutex<usize>>| *budget.lock().expect("received");
+    // A directory no model claims is refused for the requested ID (Gufo
+    // #2123), which serve checks before it loads a model.
+    assert!(unrecognized_model("asr-budget-test").contains("asr-budget-test"));
+    assert_eq!(unrecognized_model(""), "no ASR provider recognized the model for qwen3-asr-1.7b");
     // A request without max_tokens gets the model's default, not 256.
     let (long_recording, budget) = service(20000, 65536).expect("loads");
     assert_eq!(long_recording.default_new_tokens(), 20000);
+    let hot = post_transcription(&long_recording, &[("temperature", "1")]);
+    let hot_body = String::from_utf8_lossy(&hot.body);
+    assert!(hot.status == 400 && hot_body.contains("invalid_temperature"), "{hot_body}");
+    assert!(!hot_body.contains("Qwen3-ASR"), "{hot_body}");
+    assert_eq!(received(&budget), 0);
     assert_eq!(post_transcription(&long_recording, &[]).status, 200);
     assert_eq!(received(&budget), 20000);
     assert_eq!(post_transcription(&long_recording, &[("max_tokens", "65536")]).status, 200);
@@ -417,6 +431,289 @@ fn provider_token_budget() {
     // A model whose longest audio is no time cannot load either.
     let model = Declared { maximum_seconds: 0, ..Declared::new(256, 512) };
     assert!(AsrService::new(Box::new(model), AsrServiceOptions::default()).is_err());
+}
+
+/// `TestProviderRequestError` (Gufo #2147): a request field the model
+/// rejects is the caller's error, buffered and streamed; any other failure
+/// stays the server's.
+#[test]
+fn provider_request_error() {
+    let model = fake_asr::model(|request, _, _| {
+        if request.context.is_empty() && request.language.is_none() {
+            return Ok(TranscriptionResult { text: "ok".into(), ..TranscriptionResult::default() });
+        }
+        // The same diagnostic can describe a bad request or a broken model.
+        Err(TranscriptionError {
+            message: "unsupported token".into(),
+            invalid_request: request.context == "reserved" || request.language.is_some(),
+            ..TranscriptionError::default()
+        })
+    });
+    let service = Arc::new(AsrService::new(model, AsrServiceOptions::default()).expect("service"));
+    let rejected = post_transcription(&service, &[("prompt", "reserved")]);
+    assert_eq!(rejected.status, 400);
+    let body = json::parse(&rejected.body).expect("JSON");
+    let error = body.find("error").expect("error");
+    assert_eq!(error.member_str("type", ""), "invalid_request_error");
+    assert_eq!(error.member_str("code", ""), "invalid_transcription_request");
+    assert_eq!(error.member_str("message", ""), "unsupported token");
+
+    let stream = post_transcription(&service, &[("language", "bad"), ("stream", "true")]);
+    assert_eq!(stream.status, 200);
+    let log = stream.stream_log.clone().expect("stream log");
+    let mut events = String::new();
+    (stream.streaming_body.expect("streaming body"))(&mut |bytes: &[u8]| {
+        events.push_str(&String::from_utf8_lossy(bytes));
+        true
+    })
+    .expect("stream");
+    let log = log.lock().expect("log");
+    assert!(log.error_event_sent);
+    assert_eq!(log.error_code, "invalid_transcription_request");
+    assert!(events.contains(r#""code":"invalid_transcription_request""#), "{events}");
+    assert!(!events.contains("transcript.text.done"), "{events}");
+
+    let failed = post_transcription(&service, &[("prompt", "ordinary")]);
+    assert_eq!(failed.status, 500);
+    let body = json::parse(&failed.body).expect("JSON");
+    assert_eq!(body.find("error").expect("error").member_str("code", ""), "transcription_failed");
+    assert_eq!(post_transcription(&service, &[]).status, 200);
+}
+
+/// A service whose model returns `result` as it is at each call, counting
+/// the calls.
+fn returning(
+    result: &Arc<Mutex<TranscriptionResult>>,
+    calls: &Arc<AtomicUsize>,
+) -> Arc<AsrService> {
+    let (result, calls) = (result.clone(), calls.clone());
+    let model = fake_asr::model(move |_, _, _| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(result.lock().expect("result").clone())
+    });
+    Arc::new(AsrService::new(model, AsrServiceOptions::default()).expect("service"))
+}
+
+fn post_json(service: &Arc<AsrService>, fields: &[(&str, &str)]) -> Value {
+    let response = post_transcription(service, fields);
+    assert_eq!(response.status, 200, "{}", String::from_utf8_lossy(&response.body));
+    json::parse(&response.body).expect("JSON")
+}
+
+/// The error a request gets: status, code and message.
+fn refusal(service: &Arc<AsrService>, fields: &[(&str, &str)]) -> (u16, String, String) {
+    let response = post_transcription(service, fields);
+    let body = json::parse(&response.body).expect("JSON");
+    let error = body.find("error").expect("error");
+    (response.status, error.member_str("code", ""), error.member_str("message", ""))
+}
+
+/// The SSE frames of a streamed request, each as written.
+fn stream_frames(service: &Arc<AsrService>, fields: &[(&str, &str)]) -> Vec<String> {
+    let response = post_transcription(service, fields);
+    assert_eq!(response.status, 200);
+    let mut frames = Vec::new();
+    (response.streaming_body.expect("streaming body"))(&mut |bytes: &[u8]| {
+        frames.push(String::from_utf8_lossy(bytes).into_owned());
+        true
+    })
+    .expect("stream");
+    frames
+}
+
+/// `TestTimestampGranularities` (Gufo #2124): `verbose_json` reports the
+/// rows a request selects, after validating them all.
+#[test]
+fn timestamp_granularities() {
+    let result =
+        Arc::new(Mutex::new(TranscriptionResult { text: "Hello Yes".into(), ..timed_result() }));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let service = returning(&result, &calls);
+    let verbose = ("response_format", "verbose_json");
+    let word = ("timestamp_granularities[]", "word");
+    let segment = ("timestamp_granularities[]", "segment");
+    let post = |fields: &[(&str, &str)]| post_json(&service, fields);
+    let all = post(&[verbose]);
+    assert!(all.contains("segments") && all.contains("words"));
+    assert_eq!(dump(&post(&[word, verbose, segment])), dump(&all));
+    let words = post(&[verbose, word, word]);
+    assert_eq!(words.find("words").expect("words").items().len(), 2);
+    assert!(words.contains("word_timestamp_source"));
+    assert!(!words.contains("segments") && !words.contains("segment_timestamp_source"));
+    let segments = post(&[segment, verbose]);
+    assert_eq!(segments.find("segments").expect("segments").items().len(), 2);
+    assert!(segments.contains("segment_timestamp_source"));
+    assert!(!segments.contains("words") && !segments.contains("word_timestamp_source"));
+    assert_eq!(
+        refusal(&service, &[word]),
+        (
+            400,
+            "unsupported_option".into(),
+            "timestamp_granularities[] requires verbose_json".into()
+        )
+    );
+    assert_eq!(
+        refusal(&service, &[("response_format", "diarized_json"), segment]),
+        (
+            400,
+            "unsupported_option".into(),
+            "timestamp_granularities[] requires verbose_json".into()
+        )
+    );
+    assert_eq!(
+        refusal(&service, &[verbose, word, ("timestamp_granularities[]", "bad")]),
+        (
+            400,
+            "invalid_timestamp_granularity".into(),
+            "timestamp_granularities[] must be segment or word".into()
+        )
+    );
+    for (name, value) in [verbose, ("file", "other"), ("unknown", "x")] {
+        assert_eq!(
+            refusal(&service, &[(name, value), (name, value)]),
+            (400, "invalid_multipart".into(), format!("multipart field is duplicated: {name}"))
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    result.lock().expect("result").words[0].end = 10.0;
+    let invalid = post(&[verbose, segment]);
+    assert!(
+        invalid.contains("incomplete") && invalid.find("segments").expect("segments").is_empty()
+    );
+    *result.lock().expect("result") =
+        TranscriptionResult { text: "untimed".into(), ..TranscriptionResult::default() };
+    let untimed = post(&[verbose, word]);
+    assert!(untimed.member_str("text", "") == "untimed" && !untimed.contains("words"));
+}
+
+/// `TestDiarizedJson` (Gufo #2124): speaker-labelled segments from the
+/// validated rows, buffered and streamed.
+#[test]
+fn diarized_json() {
+    let result =
+        Arc::new(Mutex::new(TranscriptionResult { text: "Hello Yes".into(), ..timed_result() }));
+    let service = returning(&result, &Arc::default());
+    let format = ("response_format", "diarized_json");
+    let post = || post_json(&service, &[format]);
+    let edit =
+        |change: &dyn Fn(&mut TranscriptionResult)| change(&mut result.lock().expect("result"));
+    let body = post();
+    assert_eq!(body.member_str("task", ""), "transcribe");
+    assert_eq!(body.find("usage").expect("usage").member_size("seconds", 0), 2);
+    assert!(!body.contains("words"));
+    assert_eq!(body.member_size("speaker_count", 0), 2);
+    assert_eq!(body.member_str("diarization_status", ""), "complete");
+    let segments = body.find("segments").expect("segments").items();
+    assert_eq!(segments.len(), 2);
+    assert_ne!(segments[0].member_str("id", ""), segments[1].member_str("id", ""));
+    assert_eq!(segments[0].member_str("type", ""), "transcript.text.segment");
+    assert!(segments[0].member_double("end", 0.0) > segments[1].member_double("start", 0.0));
+    assert_eq!(segments[1].member_str("speaker", ""), "speaker-1");
+    let events = stream_frames(&service, &[format, ("stream", "true")]);
+    assert_eq!(events.len(), 4);
+    for (index, segment) in segments.iter().enumerate() {
+        assert_eq!(
+            events[index + 1],
+            format!("event: transcript.text.segment\ndata: {}\n\n", dump(segment))
+        );
+    }
+    assert!(events[3].starts_with("event: transcript.text.done"));
+    let close = post_transcription(&service, &[format, ("stream", "true")]);
+    let log = close.stream_log.clone().expect("stream log");
+    let mut writes = 0;
+    (close.streaming_body.expect("streaming body"))(&mut |_: &[u8]| {
+        writes += 1;
+        writes < 2
+    })
+    .expect("stream");
+    assert!(writes == 2 && log.lock().expect("log").error_code == "cancelled");
+
+    edit(&|result| result.segments[0].speaker = Some("speaker-1".into()));
+    let single = post();
+    assert_eq!(single.member_size("speaker_count", 0), 1);
+    assert_eq!(single.member_str("diarization_status", ""), "complete");
+    edit(&|result| result.segments[0].speaker = None);
+    let partial = post();
+    assert_eq!(partial.member_str("text", ""), "Hello Yes");
+    assert_eq!(partial.member_str("diarization_status", ""), "partial");
+    assert_eq!(partial.find("segments").expect("segments").len(), 1);
+    edit(&|result| result.segments.iter_mut().for_each(|row| row.text.clear()));
+    let words = post();
+    let first = &words.find("segments").expect("segments").items()[0];
+    assert_eq!(first.member_str("text", ""), "Hello");
+    assert_eq!(first.member_double("start", 0.0), 0.1);
+    edit(&|result| {
+        result.unaligned_words = 1;
+        result.alignment_status = Some("partial".into());
+    });
+    let unaligned = post();
+    assert_eq!(unaligned.member_str("diarization_status", ""), "partial");
+    assert_eq!(unaligned.member_size("unaligned_words", 0), 1);
+    assert_eq!(unaligned.member_str("alignment_status", ""), "partial");
+    assert_eq!(unaligned.member_size("speaker_count", 0), 2);
+    assert_eq!(unaligned.member_str("text", ""), "Hello Yes");
+    edit(&|result| result.words[0].end = 10.0);
+    let invalid = post();
+    assert!(invalid.contains("speaker_count") && invalid.member_size("speaker_count", 99) == 0);
+    assert!(invalid.member_str("text", "") == "Hello Yes" && invalid.contains("incomplete"));
+    assert!(invalid.find("segments").expect("segments").is_empty());
+    assert_eq!(invalid.member_str("diarization_status", ""), "unavailable");
+}
+
+/// A model without times or speakers, as Qwen3-ASR and Nemotron ASR are:
+/// granularities select no rows, and `diarized_json` attributes nothing, so
+/// a transcript is `unavailable` and silence has no status, buffered and
+/// streamed.
+#[test]
+fn untimed_models_report_no_rows() {
+    let result = Arc::new(Mutex::new(TranscriptionResult {
+        text: "untimed".into(),
+        audio_samples: 32000,
+        ..TranscriptionResult::default()
+    }));
+    let service = returning(&result, &Arc::default());
+    let verbose = ("response_format", "verbose_json");
+    let diarized = ("response_format", "diarized_json");
+    let body = |fields: &[(&str, &str)]| dump(&post_json(&service, fields));
+    let usage = r#""segments":[],"usage":{"type":"duration","seconds":2}}"#;
+    assert_eq!(
+        body(&[verbose]),
+        r#"{"text":"untimed","task":"transcribe","language":"","duration":2,"segments":[]}"#
+    );
+    assert_eq!(
+        body(&[verbose, ("timestamp_granularities[]", "word")]),
+        r#"{"text":"untimed","task":"transcribe","language":"","duration":2}"#
+    );
+    assert_eq!(
+        body(&[("timestamp_granularities[]", "segment"), verbose]),
+        r#"{"text":"untimed","task":"transcribe","language":"","duration":2,"segments":[]}"#
+    );
+    assert_eq!(
+        body(&[diarized]),
+        format!(
+            r#"{{"task":"transcribe","text":"untimed","duration":2,"speaker_count":0,"diarization_status":"unavailable",{usage}"#
+        )
+    );
+    assert_eq!(
+        stream_frames(&service, &[diarized, ("stream", "true")]),
+        [
+            "event: transcript.text.delta\ndata: {\"type\":\"transcript.text.delta\",\"delta\":\"untimed\"}\n\n".to_owned(),
+            format!(
+                "event: transcript.text.done\ndata: {{\"type\":\"transcript.text.done\",\"text\":\"untimed\",\"duration\":2,\"speaker_count\":0,\"diarization_status\":\"unavailable\",{usage}\n\n"
+            ),
+        ]
+    );
+    result.lock().expect("result").text.clear();
+    assert_eq!(
+        body(&[diarized]),
+        format!(r#"{{"task":"transcribe","text":"","duration":2,"speaker_count":0,{usage}"#)
+    );
+    assert_eq!(
+        stream_frames(&service, &[diarized, ("stream", "true")]),
+        [format!(
+            "event: transcript.text.done\ndata: {{\"type\":\"transcript.text.done\",\"text\":\"\",\"duration\":2,\"speaker_count\":0,{usage}\n\n"
+        )]
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]

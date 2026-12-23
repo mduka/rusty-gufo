@@ -207,13 +207,18 @@ impl TranscriptionResult {
     }
 }
 
-/// A failed transcription: a human-readable message, and
-/// `TranscriptionResult::invalid_audio`: the request's audio could not be
-/// decoded, so the caller's input, not the model, is at fault.
+/// A failed transcription: a human-readable message, and whether the
+/// caller's input, not the model, is at fault.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TranscriptionError {
     pub message: String,
+    /// The request's audio could not be decoded
+    /// (`TranscriptionResult::invalid_audio`).
     pub invalid_audio: bool,
+    /// The model rejects a request field such as the prompt or language
+    /// (`TranscriptionResult::invalid_request`, Gufo #2147); audio decoding
+    /// failures set [`Self::invalid_audio`].
+    pub invalid_request: bool,
     /// The wait the model measured before it failed or was cancelled
     /// (`timings.queue_ms` of the C++ result), as
     /// [`TranscriptionTimings::queue_ms`].
@@ -222,7 +227,7 @@ pub struct TranscriptionError {
 
 impl From<String> for TranscriptionError {
     fn from(message: String) -> Self {
-        Self { message, invalid_audio: false, queue_ms: None }
+        Self { message, invalid_audio: false, invalid_request: false, queue_ms: None }
     }
 }
 

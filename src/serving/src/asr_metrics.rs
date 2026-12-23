@@ -161,7 +161,9 @@ impl<'a> AsrRequestScope<'a> {
         self.outcome = &self.metrics.cancelled;
     }
 
-    pub fn invalid_audio(&mut self) {
+    /// A failure the caller's audio or request fields caused
+    /// (`InvalidInput`, Gufo #2147).
+    pub fn invalid_input(&mut self) {
         self.outcome = &self.metrics.invalid;
     }
 }

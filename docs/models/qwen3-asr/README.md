@@ -41,8 +41,10 @@ The server answers an upload it cannot decode with 400 `invalid_audio_input`.
 `GET /metrics` returns Prometheus `gufo_asr_*` metrics: requests by outcome,
 audio seconds transcribed, request latency, real-time factor, requests in
 flight and open live sessions ([metrics](../../SERVER.md#metrics)).
-HTTP supports `json`, `text`, `verbose_json`, optional `language` and `prompt`,
-and temperature zero. Long recordings are split at low-energy boundaries
+HTTP supports `json`, `text`, `verbose_json` and `diarized_json` (without
+speaker labels: a transcript reports `diarization_status: unavailable`),
+optional `language` and `prompt`, and temperature zero. Long recordings are
+split at low-energy boundaries
 within the configured context capacity, then transcribed and merged. CLI
 `--max-tokens` and HTTP `max_tokens` limit output **per chunk**; increasing the
 recording length does not require increasing model capacity.

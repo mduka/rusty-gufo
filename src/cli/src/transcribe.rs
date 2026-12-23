@@ -18,7 +18,7 @@ use gufo_ext_asr::{
 };
 use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_qwen3_asr::asr::Qwen3Asr;
-use gufo_serve::audio_asr_result::append_transcription_timestamps;
+use gufo_serve::audio_asr_result::{TranscriptionFields, append_transcription_timestamps};
 use gufo_serve::transcription_audio::decode_transcription_audio;
 
 use crate::exit::ExitCode;
@@ -273,7 +273,7 @@ fn json_report(
                 .with("repeat", options.repeat)
                 .with("mean_total_ms", total_ms / runs.len() as f64),
         );
-    append_transcription_timestamps(result, &mut report)?;
+    append_transcription_timestamps(result, &mut report, TranscriptionFields::default())?;
     Ok(report)
 }
 

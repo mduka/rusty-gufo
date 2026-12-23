@@ -25,7 +25,7 @@ use gufo_qwen3_tts::tts::Qwen3Tts;
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::runner::{DFlashOptions as QwenDFlashOptions, RunnerOptions as QwenRunnerOptions};
 use gufo_serve::arbiter::{ArbiterClient, Identity, PlaybackBuffer, Presence, StatusSource};
-use gufo_serve::asr_service::{AsrService, AsrServiceOptions, UNSUPPORTED_MODEL};
+use gufo_serve::asr_service::{AsrService, AsrServiceOptions, unrecognized_model};
 use gufo_serve::backend::TextGenerationBackend;
 use gufo_serve::embedding_service::{
     EmbeddingService, EmbeddingServiceOptions, INVALID_MODEL, load_sentence_transformer_prompts,
@@ -622,13 +622,14 @@ fn load_tts(
 fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
     let mut load_log = ModelLoadLog::new("asr", &options.model);
     let root = options.model.as_path();
+    let (model_id, model_aliases) = served_ids(&options.served_model_names);
     let nemotron = gufo_nemotron_asr::probe::probe(root);
     let model = if nemotron {
         NemotronAsr::load(root).map(boxed_asr)
     } else if gufo_qwen3_asr::asr::probe(root) {
         Qwen3Asr::load(root, options.context).map(boxed_asr)
     } else {
-        Err(UNSUPPORTED_MODEL.to_string())
+        Err(unrecognized_model(&model_id))
     };
     let model = match model {
         Ok(model) => model,
@@ -638,7 +639,6 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
             return Err(1);
         }
     };
-    let (model_id, model_aliases) = served_ids(&options.served_model_names);
     let service = match AsrService::new(model, AsrServiceOptions { model_id, model_aliases }) {
         Ok(service) => service,
         Err(error) => {

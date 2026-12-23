@@ -46,7 +46,7 @@ fn run(
             return Err(TranscriptionError {
                 message: "Qwen3-ASR audio is truncated".into(),
                 invalid_audio: fake.invalid_audio,
-                queue_ms: None,
+                ..TranscriptionError::default()
             });
         }
     }

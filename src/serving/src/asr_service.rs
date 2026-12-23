@@ -11,12 +11,16 @@ use gufo_ext_asr::{
 
 use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
 
-/// The service's refusal of a model directory no ASR model probes as its
-/// own (`validate_model`).
-pub const UNSUPPORTED_MODEL: &str = "Qwen3-ASR service requires the supported 1.7B model";
-
 /// The public ID when neither the operator nor the model names one.
 const DEFAULT_MODEL_ID: &str = "qwen3-asr-1.7b";
+
+/// The service's refusal of a model directory no ASR model probes as its
+/// own (`validate_model`, Gufo #2123): it names the requested public ID,
+/// the operator's `model_id` or else Gufo's default.
+pub fn unrecognized_model(model_id: &str) -> String {
+    let requested = if model_id.is_empty() { DEFAULT_MODEL_ID } else { model_id };
+    format!("no ASR provider recognized the model for {requested}")
+}
 
 /// What the operator sets.
 #[derive(Debug, Clone, Default)]
@@ -135,7 +139,7 @@ impl AsrService {
         match &outcome {
             Ok(result) => scope.succeeded(result),
             Err(_) if is_cancelled() => scope.cancelled(),
-            Err(error) if error.invalid_audio => scope.invalid_audio(),
+            Err(error) if error.invalid_audio || error.invalid_request => scope.invalid_input(),
             Err(_) => {}
         }
         outcome

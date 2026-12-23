@@ -82,6 +82,7 @@ impl AsrModel for Qwen3Asr {
             .map_err(|error| TranscriptionError {
                 message: error.message,
                 invalid_audio: error.invalid_audio,
+                invalid_request: false,
                 queue_ms: error.queue_ms,
             })?;
         let timings = transcription.timings;

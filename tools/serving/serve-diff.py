@@ -28,9 +28,10 @@ equal outputs mean equal token sequences.
 
 With --asr, SERVE_ARGS go to `gufo serve asr` (`--model <Qwen3-ASR dir>`)
 and the session covers transcription instead: every response format,
-streaming, a forced language and context, long audio split into chunks,
-resampled stereo input, error paths, concurrent requests, a client that
-leaves mid-stream, and a realtime WebSocket session with its error events.
+timestamp selection, streaming, a forced language and context, long audio
+split into chunks, resampled stereo input, error paths, concurrent requests,
+a client that leaves mid-stream, and a realtime WebSocket session with its
+error events.
 Its audio is --audio, the Qwen3-ASR reference recording by default.
 
 The C++ server returns Responses reasoning as `summary_text` items and
@@ -1076,6 +1077,28 @@ def asr_session(port):
     post("invalid model", transcription(audio["wav"], model="whisper-1"))
     post("temperature", transcription(audio["wav"], temperature="0.5"))
     post("timestamps", transcription(audio["wav"], **{"timestamp_granularities[]": "word"}))
+    # Gufo #2124: timestamp selection and speaker-attributed responses.
+    for granularity in ("word", "segment", "bad"):
+        post(f"timestamps verbose {granularity}",
+             transcription(audio["wav"], response_format="verbose_json",
+                           **{"timestamp_granularities[]": granularity}))
+    post("timestamps verbose both", multipart([
+        ("file", audio["wav"], "audio.wav"), ("response_format", "verbose_json", None),
+        ("timestamp_granularities[]", "word", None),
+        ("timestamp_granularities[]", "segment", None)]))
+    post("diarized json", transcription(audio["wav"], response_format="diarized_json"))
+    post("diarized json stream",
+         transcription(audio["wav"], response_format="diarized_json", stream="true"))
+    post("long audio diarized json",
+         transcription(audio["long"], response_format="diarized_json"))
+    post("diarized json timestamps",
+         transcription(audio["wav"], response_format="diarized_json",
+                       **{"timestamp_granularities[]": "segment"}))
+    post("stream verbose json",
+         transcription(audio["wav"], response_format="verbose_json", stream="true"))
+    post("duplicate field", multipart([
+        ("file", audio["wav"], "audio.wav"), ("response_format", "json", None),
+        ("response_format", "json", None)]))
     post("stream text", transcription(audio["wav"], stream="true", response_format="text"))
     post("stream invalid", transcription(audio["wav"], stream="yes"))
     post("max tokens 0", transcription(audio["wav"], max_tokens="0"))

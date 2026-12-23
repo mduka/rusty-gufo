@@ -1,20 +1,22 @@
 //! `/v1/audio/transcriptions` (`src/serving/api/audio_asr_api.cpp`):
 //! multipart validation, the upload decoded to mono at every model's input
-//! rate, JSON, text and verbose JSON responses, and streamed SSE transcript
-//! deltas.
+//! rate, JSON, text, verbose JSON (with the timestamp granularities a request
+//! selects) and speaker-attributed JSON responses (Gufo #2124), and streamed
+//! SSE transcript deltas.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use gufo_core::json::Value;
 use gufo_core::text::{Error, Result};
 
-use gufo_ext_asr::{TranscriptionRequest, TranscriptionTimings};
+use gufo_ext_asr::{TranscriptionError, TranscriptionRequest, TranscriptionTimings};
 
 use crate::asr_service::AsrService;
-use crate::audio_asr_result::append_transcription_timestamps;
+use crate::audio_asr_result::{TranscriptionFields, append_transcription_timestamps};
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
 use crate::multipart::{self, Failure, Limits};
 use crate::transcription_audio::{decode_transcription_audio, resample_for_transcription};
@@ -43,6 +45,18 @@ fn error(status: u16, reason: &str, message: &str, code: &str) -> HttpResponse {
             .with("code", code),
     );
     HttpResponse::new(status, reason, dump(&root))
+}
+
+/// The 400 code of a failure the caller's input caused, if it was
+/// (`InvalidInputCode`, Gufo #2147).
+fn invalid_input_code(failure: &TranscriptionError) -> Option<&'static str> {
+    if failure.invalid_audio {
+        Some("invalid_audio_input")
+    } else if failure.invalid_request {
+        Some("invalid_transcription_request")
+    } else {
+        None
+    }
 }
 
 /// `std::from_chars` into `size_t`: digits only, nonzero, at most `maximum`.
@@ -109,24 +123,114 @@ fn server_timing(timings: &TranscriptionTimings) -> String {
     )
 }
 
+/// `Diarize`: turns a `verbose_json` body into `diarized_json`. Uses only
+/// validated, clamped times. Some models report speaker activity separately
+/// from the words; then each labelled word is one exact interval, as joining
+/// neighbouring words could invent speech across a gap.
+fn diarize(body: &mut Value) {
+    let mut rows = body.find("segments").map_or(&[][..], Value::items);
+    let mut key = "text";
+    if let Some(words) = body.find("words")
+        && rows.iter().all(|row| row.member_str("text", "").is_empty())
+    {
+        rows = words.items();
+        key = "word";
+    }
+    let mut segments = Value::array();
+    let mut speakers = HashSet::new();
+    // Forced alignment can omit words entirely. Every remaining word may have
+    // a speaker even though only part of the transcript was attributed.
+    let mut missing = key == "word" && body.contains("unaligned_words");
+    for row in rows {
+        let text = row.member_str(key, "");
+        if text.is_empty() {
+            continue;
+        }
+        if !row.contains("speaker") {
+            missing = true;
+            continue;
+        }
+        let speaker = row.member_str("speaker", "");
+        speakers.insert(speaker.clone());
+        segments.push(
+            Value::object()
+                .with("type", "transcript.text.segment")
+                .with("id", format!("seg_{}", segments.len()))
+                .with("speaker", speaker)
+                .with("text", text)
+                .with("start", row.member_double("start", 0.0))
+                .with("end", row.member_double("end", 0.0)),
+        );
+    }
+    let usage = Value::object()
+        .with("type", "duration")
+        .with("seconds", body.member_double("duration", 0.0).round());
+    let mut output = Value::object();
+    for field in [
+        "task",
+        "type",
+        "text",
+        "duration",
+        "incomplete",
+        "timestamp_failure_reason",
+        "alignment_status",
+        "unaligned_words",
+    ] {
+        if let Some(value) = body.find(field) {
+            output.set(field, value.clone());
+        }
+    }
+    output.set("speaker_count", speakers.len());
+    if segments.is_empty() && (!body.member_str("text", "").is_empty() || missing) {
+        output.set("diarization_status", "unavailable");
+    } else if missing {
+        output.set("diarization_status", "partial");
+    } else if !segments.is_empty() {
+        output.set("diarization_status", "complete");
+    }
+    output.set("segments", segments);
+    output.set("usage", usage);
+    *body = output;
+}
+
 fn text(part: Option<&Part>) -> String {
     part.map(|p| String::from_utf8_lossy(&p.body).into_owned()).unwrap_or_default()
 }
 
 fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpResponse> {
     let mut parts: HashMap<String, Part> = HashMap::new();
+    let mut requested = TranscriptionFields { segments: false, words: false };
+    let mut invalid_granularity = false;
+    let mut duplicate: Option<String> = None;
     let form = multipart::parse(
         &request.header("content-type"),
         &request.body,
-        Limits { max_fields: MAXIMUM_FIELDS, unique_names: true },
+        Limits { max_fields: MAXIMUM_FIELDS, unique_names: false },
         &mut |field| {
-            parts.insert(field.name, Part { body: field.content.to_vec() });
-            true
+            if field.name == "timestamp_granularities[]" {
+                match field.content {
+                    b"segment" => requested.segments = true,
+                    b"word" => requested.words = true,
+                    _ => invalid_granularity = true,
+                }
+                return true;
+            }
+            // Only the array can repeat. Stop before copying a second file.
+            match parts.entry(field.name) {
+                Entry::Occupied(entry) => {
+                    duplicate = Some(entry.key().clone());
+                    false
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(Part { body: field.content.to_vec() });
+                    true
+                }
+            }
         },
     );
-    let message = match form {
-        Ok(()) => None,
-        Err(Failure::NotFormData | Failure::Boundary) => {
+    let message = match (form, duplicate) {
+        (Ok(()), _) => None,
+        (Err(Failure::NotFormData | Failure::Boundary), _) => {
             return Ok(error(
                 400,
                 "Bad Request",
@@ -134,16 +238,17 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
                 "invalid_content_type",
             ));
         }
-        Err(Failure::NoMemory) => {
+        (Err(Failure::NoMemory), _) => {
             return Err(Error::runtime("Rust multipart parser failed internally"));
         }
-        Err(Failure::TooManyFields) => Some("multipart request contains too many fields".into()),
-        Err(Failure::Duplicate(name)) => {
-            Some(format!("multipart field is duplicated: {}", String::from_utf8_lossy(&name)))
+        (Err(Failure::TooManyFields), _) => {
+            Some("multipart request contains too many fields".into())
         }
-        Err(Failure::Malformed(message)) => Some(message.to_owned()),
-        // The field handler never stops.
-        Err(Failure::Stopped) => Some(String::new()),
+        // The field handler stops at a repeated name.
+        (Err(_), Some(name)) => Some(format!("multipart field is duplicated: {name}")),
+        (Err(Failure::Malformed(message)), None) => Some(message.to_owned()),
+        // The parser leaves repeated names to the handler.
+        (Err(Failure::Duplicate(_) | Failure::Stopped), None) => Some(String::new()),
     };
     if let Some(message) = message {
         return Ok(error(400, "Bad Request", &message, "invalid_multipart"));
@@ -178,11 +283,12 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
     let format = parts
         .get("response_format")
         .map_or_else(|| "json".to_owned(), |f| String::from_utf8_lossy(&f.body).into_owned());
-    if format != "json" && format != "text" && format != "verbose_json" {
+    let diarized = format == "diarized_json";
+    if format != "json" && format != "text" && format != "verbose_json" && !diarized {
         return Ok(error(
             400,
             "Bad Request",
-            "response_format must be json, text, or verbose_json",
+            "response_format must be json, text, verbose_json, or diarized_json",
             "invalid_response_format",
         ));
     }
@@ -192,15 +298,25 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         return Ok(error(
             400,
             "Bad Request",
-            "native Qwen3-ASR supports temperature 0 only",
+            "transcription supports temperature 0 only",
             "invalid_temperature",
         ));
     }
-    if parts.contains_key("timestamp_granularities[]") {
+    if invalid_granularity {
         return Ok(error(
             400,
             "Bad Request",
-            "timestamp granularities are not supported",
+            "timestamp_granularities[] must be segment or word",
+            "invalid_timestamp_granularity",
+        ));
+    }
+    if !requested.segments && !requested.words {
+        requested = TranscriptionFields::default();
+    } else if format != "verbose_json" {
+        return Ok(error(
+            400,
+            "Bad Request",
+            "timestamp_granularities[] requires verbose_json",
             "unsupported_option",
         ));
     }
@@ -225,11 +341,11 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         }
         stream = value.body == b"true";
     }
-    if stream && format != "json" {
+    if stream && format != "json" && !diarized {
         return Ok(error(
             400,
             "Bad Request",
-            "streaming transcription requires json",
+            "streaming transcription requires json or diarized_json",
             "invalid_response_format",
         ));
     }
@@ -289,7 +405,7 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         pcm16k: audio.pcm16k,
     };
     if stream {
-        return Ok(streaming_transcription(request, service, input));
+        return Ok(streaming_transcription(request, service, input, diarized));
     }
     let mut result = match service.transcribe(&input, None, &cancelled) {
         Ok(result) => result,
@@ -302,8 +418,8 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
                     "cancelled",
                 ));
             }
-            if failure.invalid_audio {
-                return Ok(error(400, "Bad Request", &failure.message, "invalid_audio_input"));
+            if let Some(code) = invalid_input_code(&failure) {
+                return Ok(error(400, "Bad Request", &failure.message, code));
             }
             return Ok(error(
                 500,
@@ -319,10 +435,10 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             .with_header("Content-Type", "text/plain; charset=utf-8")
     } else {
         let mut body = Value::object().with("text", result.text.as_str());
-        if format == "verbose_json" {
+        if format == "verbose_json" || diarized {
             body.set("task", "transcribe");
             body.set("language", result.language.to_ascii_lowercase());
-            if let Err(message) = append_transcription_timestamps(&result, &mut body) {
+            if let Err(message) = append_transcription_timestamps(&result, &mut body, requested) {
                 return Ok(error(
                     500,
                     "Internal Server Error",
@@ -330,6 +446,9 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
                     "invalid_transcription_result",
                 ));
             }
+        }
+        if diarized {
+            diarize(&mut body);
         }
         HttpResponse::new(200, "OK", body.dump()?)
     };
@@ -356,6 +475,7 @@ fn streaming_transcription(
     request: &HttpRequest,
     service: &Arc<AsrService>,
     input: TranscriptionRequest,
+    diarized: bool,
 ) -> HttpResponse {
     let log = Arc::new(Mutex::new(StreamLog::default()));
     let mut response = HttpResponse::new(200, "OK", Vec::new())
@@ -406,23 +526,19 @@ fn streaming_transcription(
         let result = match outcome {
             Ok(result) => result,
             Err(failure) => {
-                let code = if stop() {
-                    "cancelled"
-                } else if failure.invalid_audio {
-                    "invalid_audio_input"
-                } else {
-                    "transcription_failed"
-                };
-                log.lock().unwrap_or_else(|e| e.into_inner()).error_code = code.into();
-                if !stop() {
-                    let sent = send(
-                        Value::object()
-                            .with("type", "error")
-                            .with("code", code)
-                            .with("message", failure.message),
-                    );
-                    log.lock().unwrap_or_else(|e| e.into_inner()).error_event_sent = sent;
+                if stop() {
+                    log.lock().unwrap_or_else(|e| e.into_inner()).error_code = "cancelled".into();
+                    return Ok(());
                 }
+                let code = invalid_input_code(&failure).unwrap_or("transcription_failed");
+                log.lock().unwrap_or_else(|e| e.into_inner()).error_code = code.into();
+                let sent = send(
+                    Value::object()
+                        .with("type", "error")
+                        .with("code", code)
+                        .with("message", failure.message),
+                );
+                log.lock().unwrap_or_else(|e| e.into_inner()).error_event_sent = sent;
                 return Ok(());
             }
         };
@@ -435,7 +551,9 @@ fn streaming_transcription(
         };
         let mut done =
             Value::object().with("type", "transcript.text.done").with("text", result.text.as_str());
-        if let Err(message) = append_transcription_timestamps(&result, &mut done) {
+        if let Err(message) =
+            append_transcription_timestamps(&result, &mut done, TranscriptionFields::default())
+        {
             fail("invalid_transcription_result", &message);
             return Ok(());
         }
@@ -448,6 +566,16 @@ fn streaming_transcription(
         }
         if !committed {
             return Ok(());
+        }
+        // The validated segments follow the deltas, before the full result.
+        if diarized {
+            diarize(&mut done);
+            for segment in done.find("segments").map_or(&[][..], Value::items) {
+                if !send(segment.clone()) {
+                    log.lock().unwrap_or_else(|e| e.into_inner()).error_code = "cancelled".into();
+                    return Ok(());
+                }
+            }
         }
         send(done);
         log.lock().unwrap_or_else(|e| e.into_inner()).details = format!(

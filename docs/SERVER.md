@@ -555,7 +555,7 @@ A text server (`gufo serve llm`) answers:
 
 As in llama.cpp, vLLM, TEI and Ollama, these routes ignore request fields they
 do not know, so a client that adds one still works. Known fields whose behavior
-a route cannot provide, such as transcription timestamps or video reference
+a route cannot provide, such as transcription logprobs or video reference
 images, are refused with 400 rather than dropped.
 
 Use `gufo serve image --model SNAPSHOT_DIR` for
@@ -726,13 +726,22 @@ Qwen3-ASR serving uses its own model process:
 `POST /v1/audio/transcriptions` accepts OpenAI-compatible multipart fields
 `file`, `model`, `language`, `prompt`, `response_format`, `temperature`, and
 `max_tokens`, and `stream`. The native route is deterministic (`temperature=0`)
-and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
-OpenAI transcript delta/done events. Long uploads are split within model
-capacity; `max_tokens` applies per chunk. A request without `max_tokens`
-(OpenAI clients omit it) gets the model's default budget, 256 for Qwen3-ASR,
-as do realtime transcription turns; `max_tokens` is bounded by the model's
-maximum, 512 for Qwen3-ASR. Timestamp (`timestamp_granularities[]`)
-and logprobs (`include[]`) requests are rejected; unknown fields are ignored.
+and supports `json`, `text`, `verbose_json` and `diarized_json`. `stream=true`
+with JSON emits OpenAI transcript delta/done events. Long uploads are split
+within model capacity; `max_tokens` applies per chunk. A request without
+`max_tokens` (OpenAI clients omit it) gets the model's default budget, 256 for
+Qwen3-ASR, as do realtime transcription turns; `max_tokens` is bounded by the
+model's maximum, 512 for Qwen3-ASR. With `response_format=verbose_json`,
+`timestamp_granularities[]=word` or `timestamp_granularities[]=segment`
+selects one kind of timing; repeat the field to request both. Omitting it
+keeps all available timings. The server returns only rows the model
+supplies, and it still checks all timestamps and reports incomplete
+alignment when one kind is selected. Other response formats refuse the
+option (400 `unsupported_option`), and a value other than `word` or
+`segment` is refused with 400 `invalid_timestamp_granularity`. Logprobs
+(`include[]`) are refused; unknown fields are ignored. A field other than
+`timestamp_granularities[]` that is given twice is refused with 400
+`invalid_multipart`.
 Serve decodes the `file` (WAV, FLAC, MP3, Ogg Vorbis or Opus, WebM Vorbis or
 Opus, M4A/MP4 AAC, ALAC or Opus, raw AAC; up to 8 channels, 192 kHz and the
 model's longest audio, 30 minutes for both models) and passes every model
@@ -742,8 +751,41 @@ of both models, the model gets 16 kHz PCM; at any other rate, from 8 to
 192 kHz, it gets a mono float32 WAV, so a 48 kHz upload sent to a 24 kHz model
 keeps its 8 to 12 kHz band. A `file` that cannot
 be decoded returns 400 `invalid_audio_input` before the model runs; a model
-that rejects its audio does too (an `invalid_audio_input` error event when
-streaming). Other failures return 500 `transcription_failed`.
+that rejects its audio does too. A model that rejects a prompt, language or
+other request field as invalid gets 400 `invalid_transcription_request`
+(neither model here reports one). An open stream sends the corresponding code
+in an error event. Other failures return 500 `transcription_failed`.
+A model's longest audio does not raise the request body limit or the
+command line's 256 MiB file limit.
+
+The default 128 MiB request body limit covers an hour of 16 kHz mono
+PCM16 WAV (about 115 MB) or 128 kbit/s MP3 (about 58 MB). An hour of
+24 kHz mono PCM16 WAV takes about 173 MB. Allow space for the multipart
+fields as well as the recording. Larger requests get 413
+`payload_too_large` before decoding. To raise the limit, here to 256 MiB:
+
+```sh
+./target/release/gufo serve --max-request-bytes 268435456 asr \
+  --model models/Qwen3-ASR-1.7B
+```
+
+`response_format=diarized_json` returns speaker-labelled segments, as in
+Gufo 0.44.0. Each `transcript.text.segment` has a string `id`, a `speaker`,
+`text` and `start` and `end` times in seconds. Overlaps are preserved. When
+the model gives speaker activity separately from aligned words, each
+labelled word gets its own segment. Unlabelled speech stays in the full
+transcript. The response reports `speaker_count`, the distinct labels on the
+returned segments, and `diarization_status`: `complete` when all reported
+speech rows have labels, `partial` for missing labels or unaligned words in
+the word fallback, and `unavailable` when no transcript text could be
+attributed. Silence with no rows has no status. `task`, `text`, `duration`,
+`incomplete`, `timestamp_failure_reason`, `alignment_status` and
+`unaligned_words` are kept from the typed result, and `usage` gives the
+audio's duration in whole seconds. With `stream=true` the server sends the
+text deltas, then the segment events after decoding and finally
+`transcript.text.done` with the full result. Neither model here labels
+speakers or times words, so a transcript comes back with `segments: []`,
+`speaker_count` 0 and `diarization_status: unavailable`.
 
 `verbose_json`, the streamed `transcript.text.done` event and
 `gufo transcribe --format json` (schema `gufo.transcription.v1`) carry the
@@ -2253,7 +2295,8 @@ The ASR service owns its registry the same way and records in its
 `transcribe` and where it creates live transcriptions, so the HTTP and
 WebSocket paths count alike. A `transcribe` call counts once: `ok`,
 `cancelled` when it fails and the caller's cancellation check is true
-afterwards, `invalid` when it fails on undecodable audio, or `error`
+afterwards, `invalid` when it fails on undecodable audio or a request field
+the model rejects, or `error`
 otherwise, including a service that is not ready and a runner that panics.
 The readiness gate (503) and the handlers' 400 rejections of a malformed
 request run before the service and count nowhere. The ASR path does not

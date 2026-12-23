@@ -1,8 +1,8 @@
 //! Typed transcription results in JSON (`src/serving/api/audio_asr_result.hpp`,
-//! Gufo #1869): the times, speakers, alignment, provenance and usage a model
-//! reports, for HTTP `verbose_json`, the streamed `transcript.text.done`
-//! event and `gufo transcribe --format json`. Text modes and live callbacks
-//! do not use it.
+//! Gufo #1869, #2124): the times, speakers, alignment, provenance and usage a
+//! model reports, for HTTP `verbose_json` and `diarized_json`, the streamed
+//! `transcript.text.done` event and `gufo transcribe --format json`. Text
+//! modes and live callbacks do not use it.
 
 use gufo_core::json::{Value, format_number};
 use gufo_ext_asr::{
@@ -32,6 +32,21 @@ impl<'a> From<&'a TranscriptionSegment> for Row<'a> {
 impl<'a> From<&'a TranscriptionWord> for Row<'a> {
     fn from(row: &'a TranscriptionWord) -> Self {
         Self { start: row.start, end: row.end, text: &row.text, speaker: row.speaker.as_deref() }
+    }
+}
+
+/// The rows a JSON result reports (`TranscriptionFields`, Gufo #2124). Rows
+/// are selected only after the full result is validated, so filtering cannot
+/// conceal broken timestamps or change the completion status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranscriptionFields {
+    pub segments: bool,
+    pub words: bool,
+}
+
+impl Default for TranscriptionFields {
+    fn default() -> Self {
+        Self { segments: true, words: true }
     }
 }
 
@@ -111,16 +126,17 @@ fn device(proof: &TranscriptionDeviceProof) -> Value {
         .with("cpu_fallback", proof.cpu_fallback)
 }
 
-/// `AppendTranscriptionTimestamps`: adds a result's typed fields to `body`.
-/// A row Gufo cannot report as given (a non-finite, reversed or
-/// out-of-range bound, an empty speaker, or rows without a timestamp
-/// source) drops every time, never the text: `segments` is empty, `words`
-/// is absent, and `incomplete` and `timestamp_failure_reason` say why.
-/// Fails, leaving the body unchanged, only for a result without a sample
-/// rate.
+/// `AppendTranscriptionTimestamps`: adds a result's typed fields to `body`,
+/// with the rows `fields` selects. A row Gufo cannot report as given (a
+/// non-finite, reversed or out-of-range bound, an empty speaker, or rows
+/// without a timestamp source) drops every time, never the text: `segments`
+/// is empty, `words` is absent, and `incomplete` and
+/// `timestamp_failure_reason` say why. Fails, leaving the body unchanged,
+/// only for a result without a sample rate.
 pub fn append_transcription_timestamps(
     result: &TranscriptionResult,
     body: &mut Value,
+    fields: TranscriptionFields,
 ) -> Result<(), String> {
     if result.sample_rate == 0 {
         return Err("transcription sample rate must be positive".into());
@@ -154,17 +170,23 @@ pub fn append_transcription_timestamps(
     }
     let invalid = match timed {
         Err(invalid) => {
-            body.set("segments", Value::array());
+            if fields.segments {
+                body.set("segments", Value::array());
+            }
             Some(invalid)
         }
         Ok((segments, words)) => {
-            body.set("segments", segments);
-            if let (false, Some(source)) =
-                (result.segments.is_empty(), result.segment_timestamp_source)
-            {
-                body.set("segment_timestamp_source", source.name());
+            if fields.segments {
+                body.set("segments", segments);
+                if let (false, Some(source)) =
+                    (result.segments.is_empty(), result.segment_timestamp_source)
+                {
+                    body.set("segment_timestamp_source", source.name());
+                }
             }
-            if let (false, Some(source)) = (result.words.is_empty(), result.word_timestamp_source) {
+            if let (true, false, Some(source)) =
+                (fields.words, result.words.is_empty(), result.word_timestamp_source)
+            {
                 body.set("words", words);
                 body.set("word_timestamp_source", source.name());
             }

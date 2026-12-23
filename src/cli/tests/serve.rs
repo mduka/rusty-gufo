@@ -73,6 +73,31 @@ fn rerank_refuses_a_directory_no_model_claims() {
     assert!(stderr.contains("event=load_failed kind=rerank"), "{stderr}");
 }
 
+/// `serve asr` on a directory no speech recognition model claims names the
+/// requested model ID, the first `--served-model-name` or else Gufo's
+/// default, with exit status 1 (Gufo #2123).
+#[test]
+fn asr_refuses_a_directory_no_model_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    for (names, id) in
+        [(&[][..], "qwen3-asr-1.7b"), (&["--served-model-name", "dictation"], "dictation")]
+    {
+        let output = Command::new(env!("CARGO_BIN_EXE_gufo"))
+            .args(["serve", "asr", "--model"])
+            .arg(dir.path())
+            .args(names)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let expected = format!(
+            "Error enabling Qwen3-ASR service: no ASR provider recognized the model for {id}\n"
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+}
+
 /// `serve llm --lora` with a model whose runner has no text adapters fails
 /// to load as Gufo's adapter registry fails it, naming the first adapter,
 /// exit 1, before any weights load (Gufo #1536).

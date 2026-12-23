@@ -72,8 +72,8 @@ live transcription and prints the text as it arrives.
   four hours, through Gufo's audio decoder and resampler. Recordings are
   transcribed at the widest lookahead (1.12 s), the most accurate, in passes
   of up to 16 chunks (18 s of audio). The server accepts request bodies up
-  to 8 MiB by default, about 4.4 minutes of 16 kHz mono 16-bit WAV; raise
-  `--max-request-bytes` for longer recordings.
+  to 128 MiB by default, about an hour of 16 kHz mono 16-bit WAV; raise
+  `--max-request-bytes` for larger uploads.
 - `stream=true` sends the text pass by pass, in passes of about 4.5 s of
   audio.
 - `prompt` is ignored: the model has no text context. `max_tokens` has no
