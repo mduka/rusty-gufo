@@ -104,7 +104,7 @@ fn current(installed: &Installed, model: &Model) -> Result<bool> {
     if !installed.components.iter().all(pinned) {
         return Ok(false);
     }
-    let primary = model.components.iter().find(|c| c.option == "--model");
+    let primary = model.components.iter().find(|c| c.is_main());
     let primary = primary.ok_or(Error::Internal)?;
     Ok(installed.components.iter().any(|c| c.role == primary.role))
 }

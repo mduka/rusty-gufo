@@ -1,0 +1,30 @@
+[package]
+name = "gufo-nemotron-diarization"
+version = "0.1.0"
+description = "Nemotron 3 Diarization speaker diarization (NVIDIA) on gfx1151"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# The kernels and reference tools of this model share the directory.
+include = ["Cargo.toml", "build.rs", "src/**/*.rs", "tests/*.rs", "models.json", "models.lock.json"]
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p gufo-nemotron-diarization --features gpu
+gpu = []
+# Tests that need the model files (GUFO_NEMOTRON_DIARIZATION_MODEL): --features gpu,models
+models = []
+
+[dependencies]
+gufo-core.workspace = true
+gufo-ext-asr.workspace = true
+gufo-hip.workspace = true
+gufo-nemotron-asr = { path = "../nemotron_asr" }
+gufo-nemotron-asr-kernels = { path = "../nemotron_asr/kernels" }
+gufo-nemotron-diarization-kernels = { path = "kernels" }
+
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

@@ -33,6 +33,14 @@ pub struct Component {
     pub files: Vec<File>,
 }
 
+impl Component {
+    /// Whether the component is the model itself, which `--model` names.
+    /// rusty-gufo: `--diarization-model` names a model of its own too.
+    pub fn is_main(&self) -> bool {
+        matches!(self.option.as_str(), "--model" | "--diarization-model")
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Model {
     pub id: String,
@@ -240,7 +248,7 @@ fn model(declared: &Value, lock: &Value) -> Result<Model> {
             if find(parsed, component.role.as_bytes()).is_some() {
                 return Err(message!("duplicate component {}", component.role));
             }
-            if component.option == "--model" && component.install != "required" {
+            if component.is_main() && component.install != "required" {
                 return Err(message!("the --model component must be required"));
             }
             Ok(component)
@@ -250,7 +258,7 @@ fn model(declared: &Value, lock: &Value) -> Result<Model> {
             checked => parsed.push(checked?),
         }
     }
-    if parsed.iter().filter(|c| c.option == "--model").count() != 1 {
+    if parsed.iter().filter(|c| c.is_main()).count() != 1 {
         return Err(fail(b"exactly one component must fill --model"));
     }
     // Components share the model directory: one path, one file.

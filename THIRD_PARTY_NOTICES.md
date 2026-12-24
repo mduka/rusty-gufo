@@ -49,7 +49,7 @@ ship.
 | ccv TensorOps ancestry | Attribution retained through h3.c | `BSD-3-Clause` | h3.c pin above | [liuliu/ccv](https://github.com/liuliu/ccv) |
 | OmniVoice extension for Gufo | Ported to Rust (`src/models/omnivoice`); its HIP kernels compiled in | `MIT` | `4bf376c` | [gufo-extensions/omnivoice](https://github.com/gufo-extensions/omnivoice) |
 | OmniVoice | Prompt preprocessing, reference and output audio processing, the unmasking schedule and position choice, generation with chunking, and the language table, through the OmniVoice extension | `Apache-2.0` | `08be0b4` | [k2-fsa/OmniVoice](https://github.com/k2-fsa/OmniVoice) |
-| Hugging Face transformers | The OmniVoice audio tokenizer's encoder and decoder (HiggsAudioV2Tokenizer, DAC, HuBERT) and the generator's Qwen3 layers, through the OmniVoice extension; Nemotron 3.5 ASR's `Nemotron3_5AsrForRNNT` and `NemotronAsrStreamingEncoder` (cache-aware FastConformer encoder, language prompt projector, RNN-T prediction and joint networks, greedy decoding), its `NemotronAsrStreamingFeatureExtractor` and the tokenizer's Metaspace decoding, through the Nemotron ASR extension | `Apache-2.0` | `5.22.2` (`6d195c6262a0ac2ef44f7b9a308617562286ff45`) | [huggingface/transformers](https://github.com/huggingface/transformers) |
+| Hugging Face transformers | The OmniVoice audio tokenizer's encoder and decoder (HiggsAudioV2Tokenizer, DAC, HuBERT) and the generator's Qwen3 layers, through the OmniVoice extension; Nemotron 3.5 ASR's `Nemotron3_5AsrForRNNT` and `NemotronAsrStreamingEncoder` (cache-aware FastConformer encoder, language prompt projector, RNN-T prediction and joint networks, greedy decoding), its `NemotronAsrStreamingFeatureExtractor` and the tokenizer's Metaspace decoding, through the Nemotron ASR extension; Nemotron 3 Diarization's encoder, head and speaker cache (`src/models/nemotron_diarization`), written after `Nemotron3DiarizationForAudioFrameClassification` of `5.27.1` | `Apache-2.0` | `5.22.2` (`6d195c6262a0ac2ef44f7b9a308617562286ff45`) | [huggingface/transformers](https://github.com/huggingface/transformers) |
 | pydub | Silence detection and removal reproduced in OmniVoice's audio processing | `MIT` | `0.25.1` | [jiaaro/pydub](https://github.com/jiaaro/pydub) |
 | torchaudio | Sinc resampler reproduced in OmniVoice's audio processing | `BSD-2-Clause` | `2.11.1` | [pytorch/audio](https://github.com/pytorch/audio) |
 | VoxCPM extension for Gufo | Ported to Rust (`src/models/voxcpm`); its HIP kernels compiled in | `MIT` | `0941cd1` | [gufo-extensions/voxcpm](https://github.com/gufo-extensions/voxcpm) |
@@ -319,6 +319,19 @@ responsible for the terms governing their location and use.
   these weights.
 - **Reference implementation**: Hugging Face transformers 5.22.2
   (Apache-2.0); development-only.
+
+### Nemotron 3 Diarization
+
+- **Artifact**: [nvidia/Nemotron-3-Diarization](https://huggingface.co/nvidia/Nemotron-3-Diarization)
+  at `52a432672732425e4c19765b9fec9b5810e6f4ba`, the Hugging Face directory
+  with float32 safetensors and the model and processor configuration.
+- **License**: [OpenMDW-1.1](https://openmdw.ai/license/1-1/), as NVIDIA's
+  model card declares. rusty-gufo neither ships nor automatically downloads
+  these weights.
+- **Reference implementation**: Hugging Face transformers 5.27.1
+  (Apache-2.0); development-only. `src/models/nemotron_diarization` follows
+  its `Nemotron3DiarizationForAudioFrameClassification`, the speaker cache
+  included.
 
 ### MiniMax H3
 

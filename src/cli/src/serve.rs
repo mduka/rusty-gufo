@@ -17,6 +17,7 @@ use gufo_ext_rerank::RerankModel;
 use gufo_ext_tts::TtsModel;
 use gufo_minimax_h3::video_model::{MinimaxH3, PROVIDER_ID};
 use gufo_nemotron_asr::asr::NemotronAsr;
+use gufo_nemotron_diarization::diarizer::NemotronDiarizer;
 use gufo_omnivoice::tts::OmniVoiceTts;
 use gufo_qwen_image_21::image_model::QwenImage;
 use gufo_qwen3_asr::asr::Qwen3Asr;
@@ -644,7 +645,13 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
             return Err(1);
         }
     };
-    let service = match AsrService::new(model, AsrServiceOptions { model_id, model_aliases }) {
+    let service = AsrService::new(model, AsrServiceOptions { model_id, model_aliases });
+    let service = match service.and_then(|service| {
+        if options.diarization_model.as_os_str().is_empty() {
+            return Ok(service);
+        }
+        service.with_diarizer(Box::new(NemotronDiarizer::load(&options.diarization_model)?))
+    }) {
         Ok(service) => service,
         Err(error) => {
             let name = if nemotron { "Nemotron ASR" } else { "Qwen3-ASR" };

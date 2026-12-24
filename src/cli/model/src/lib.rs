@@ -309,11 +309,14 @@ pub fn run(context: &Context, args: &[String], console: &mut Console) -> i32 {
 /// it names an installed model rather than an existing file
 /// (`ResolveModelArguments`). `args` follow the program name; `model`,
 /// `extension` and `help` keep theirs, and so does a command line without
-/// `--model`. Fails when the value names a known model that is not
-/// installed.
+/// `--model`. `--diarization-model` takes a name as `--model` does. Fails
+/// when the value names a known model that is not installed.
 pub fn resolve_model_arguments(context: &Context, args: &[String]) -> Result<Vec<String>> {
     let mut resolved = args.to_vec();
-    let model = |arg: &String| arg == "--model" || arg == "-m" || arg.starts_with("--model=");
+    let model = |arg: &String| {
+        let option = arg.split_once('=').map_or(arg.as_str(), |(option, _)| option);
+        matches!(option, "--model" | "--diarization-model") || arg == "-m"
+    };
     if resolved.len() < 2
         || matches!(resolved[0].as_str(), "model" | "extension" | "help")
         || !resolved[1..].iter().any(model)

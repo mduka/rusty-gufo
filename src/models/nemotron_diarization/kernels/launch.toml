@@ -1,0 +1,79 @@
+# Kernel contract for the Nemotron 3 Diarization kernels
+# (docs/development/DESIGN.md). Extents are element counts; the C++ launcher
+# takes `hipStream_t` last.
+# Trusted base: a wrong extent compiles and lets a kernel overrun its buffer.
+# Review changes like unsafe code; every launcher needs probes
+# (tests/extents.rs).
+#
+# The matrix-core products, the LayerNorm and the conversions of this model
+# are the Nemotron ASR kernels' (src/models/nemotron_asr/kernels).
+
+[library]
+name = "nemotron_diarization"
+root = "../../../.."
+namespace = "gufo::models::nemotron_diarization::kernels"
+f16_type = "std::uint16_t"
+headers = ["src/models/nemotron_diarization/hip/kernels.hpp"]
+
+[[source]]
+path = "src/models/nemotron_diarization/hip/kernels.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+
+[[launcher]]
+name = "split_heads"
+cpp = "SplitHeads"
+returns = "void"
+doc = "Splits `qkv [rows][q heads | k heads | v heads]` into `attention`'s head-major float16 operands, q and k turned by `rope [rows][32 cosines | 32 sines]` and q scaled by 1/8; rows past `rows` up to the next multiple of 16 are zero."
+params = [
+  { name = "qkv", kind = "in", elem = "f32", len = "rows * 3 * heads * 64" },
+  { name = "rope", kind = "in", elem = "f32", len = "rows * 64" },
+  { name = "q", kind = "out", elem = "f16", len = "heads * ((rows + 15) / 16 * 16) * 64" },
+  { name = "k", kind = "out", elem = "f16", len = "heads * ((rows + 15) / 16 * 16) * 64" },
+  { name = "v", kind = "out", elem = "f16", len = "heads * ((rows + 15) / 16 * 16) * 64" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "heads", kind = "scalar", type = "usize" },
+]
+# The kernel indexes with int.
+requires = ["heads * ((rows + 15) / 16 * 16) * 64 <= 2147483647"]
+probes = [{ rows = 1, heads = 1 }, { rows = 48, heads = 8 }, { rows = 53, heads = 3 }, { rows = 0, heads = 8 }]
+
+[[launcher]]
+name = "attention"
+cpp = "Attention"
+returns = "supported"
+doc = "`out [rows][heads * 64]` = softmax(q kᵀ) v per head over all rows, from `split_heads`' operands: float32 sums and softmax, float16 output. Unsupported (nothing launched) for more than 1008 rows or operands not 16-byte aligned."
+params = [
+  { name = "q", kind = "in", elem = "f16", len = "heads * ((rows + 15) / 16 * 16) * 64" },
+  { name = "k", kind = "in", elem = "f16", len = "heads * ((rows + 15) / 16 * 16) * 64" },
+  { name = "v", kind = "in", elem = "f16", len = "heads * ((rows + 15) / 16 * 16) * 64" },
+  { name = "out", kind = "out", elem = "f16", len = "rows * heads * 64" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "heads", kind = "scalar", type = "usize" },
+]
+requires = ["heads * ((rows + 15) / 16 * 16) * 64 <= 2147483647"]
+probes = [{ rows = 1, heads = 1 }, { rows = 48, heads = 8 }, { rows = 53, heads = 3 }, { rows = 1008, heads = 2 }, { rows = 0, heads = 8 }]
+
+[[launcher]]
+name = "gelu_half"
+cpp = "GeluHalf"
+returns = "void"
+doc = "`y[i] = f16(gelu(x[i]))`, with the error function."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "n" },
+  { name = "y", kind = "out", elem = "f16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+probes = [{ n = 1000 }, { n = 1 }, { n = 0 }]
+
+[[launcher]]
+name = "neighbours"
+cpp = "Neighbours"
+returns = "void"
+doc = "`y[r] = [x[r - 1] | x[r] | x[r + 1]]` for rows of `width`, zeros past the ends."
+params = [
+  { name = "x", kind = "in", elem = "f16", len = "rows * width" },
+  { name = "y", kind = "out", elem = "f16", len = "rows * 3 * width" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "width", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 684, width = 192 }, { rows = 1, width = 5 }, { rows = 0, width = 5 }]

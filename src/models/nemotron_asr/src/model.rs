@@ -21,15 +21,16 @@ use std::time::Instant;
 use gufo_core::cancellable_gate::CancellableGate;
 use gufo_hip::blas::{Blas, Op};
 use gufo_hip::{
-    DeviceBuffer, DeviceCopy, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, HipError, Launch,
-    LaunchError, Stream,
+    DeviceBuffer, DeviceSlice, DeviceSliceMut, DeviceTensor, F16, HipError, Launch, LaunchError,
+    Stream,
 };
 use gufo_nemotron_asr_kernels as k;
 
 use crate::config::{self, Config};
 use crate::features::FeatureStream;
-use crate::safetensors::{DType, SafetensorsFile, Tensor};
+use crate::safetensors::SafetensorsFile;
 use crate::tokenizer::{TextDecoder, Tokenizer};
+use crate::weights::{Loader, alloc, bytes_of};
 
 /// Encoder frames (80 ms each) of a pass at most (`kMaxPassFrames`).
 pub const MAX_PASS_FRAMES: usize = 224;
@@ -233,118 +234,6 @@ fn supported(launch: Launch) -> Result<()> {
     }
 }
 
-/// A plain `hipMalloc` buffer of at least one element, as C++
-/// `DeviceBuffer` reserves (pool memory is slower for hot buffers).
-fn alloc<T: DeviceCopy>(stream: &Stream, len: usize) -> Result<DeviceBuffer<T>> {
-    Ok(stream.alloc_persistent(len.max(1))?)
-}
-
-/// Uploads tensors to the device (`Loader`).
-struct Loader<'a> {
-    file: &'a SafetensorsFile,
-    stream: &'a Stream,
-    staging: Option<DeviceBuffer<f32>>,
-    half_staging: Option<DeviceBuffer<F16>>,
-}
-
-impl<'a> Loader<'a> {
-    fn get(&self, name: &str, shape: &[usize]) -> Result<&'a Tensor> {
-        self.file.expect(name, DType::F32, shape).map_err(|error| {
-            if error.is_empty() { failed(format!("model lacks {name}")) } else { failed(error) }
-        })
-    }
-
-    fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        Ok(self.get(name, shape)?.f32_values()?)
-    }
-
-    fn upload_values(&self, values: &[f32]) -> Result<DeviceTensor<f32>> {
-        let mut buffer = alloc::<f32>(self.stream, values.len())?;
-        self.stream.upload(values, buffer.slice_mut(0..values.len()))?;
-        Ok(buffer.freeze(self.stream)?)
-    }
-
-    fn upload(&self, name: &str, shape: &[usize]) -> Result<DeviceTensor<f32>> {
-        let tensor = self.get(name, shape)?;
-        let count = tensor.elements();
-        let mut buffer = alloc::<f32>(self.stream, count)?;
-        self.stream.upload_bytes(tensor.data(), buffer.slice_mut(0..count))?;
-        Ok(buffer.freeze(self.stream)?)
-    }
-
-    /// The float32 staging buffer holding `values` on the device.
-    fn stage<'b>(
-        stream: &Stream,
-        staging: &'b mut Option<DeviceBuffer<f32>>,
-        values: &[u8],
-        count: usize,
-    ) -> Result<&'b DeviceBuffer<f32>> {
-        if staging.as_ref().is_none_or(|b| b.len() < count) {
-            *staging = Some(alloc(stream, count)?);
-        }
-        let staging = staging.as_mut().ok_or_else(|| failed("staging buffer"))?;
-        stream.upload_bytes(values, staging.slice_mut(0..count))?;
-        Ok(staging)
-    }
-
-    /// Uploads float32 values as float16 (`UploadHalf`).
-    fn upload_half_bytes(&mut self, bytes: &[u8], count: usize) -> Result<DeviceTensor<F16>> {
-        let stream = self.stream;
-        let staging = Self::stage(stream, &mut self.staging, bytes, count)?;
-        let mut buffer = alloc::<F16>(stream, count)?;
-        k::to_half(stream, staging.slice(0..count), buffer.slice_mut(0..count), count)?;
-        stream.synchronize()?;
-        Ok(buffer.freeze(stream)?)
-    }
-
-    fn upload_half(&mut self, name: &str, shape: &[usize]) -> Result<DeviceTensor<F16>> {
-        let tensor = self.get(name, shape)?;
-        self.upload_half_bytes(tensor.data(), tensor.elements())
-    }
-
-    /// Uploads a float32 matrix `[rows][in]` as float16 tiles of the
-    /// matrix-core products (`UploadTiles`).
-    fn upload_tiles_bytes(
-        &mut self,
-        bytes: &[u8],
-        rows: usize,
-        input: usize,
-    ) -> Result<DeviceTensor<F16>> {
-        let stream = self.stream;
-        let count = rows * input;
-        if self.half_staging.as_ref().is_none_or(|b| b.len() < count) {
-            self.half_staging = Some(alloc(stream, count)?);
-        }
-        let staging = Self::stage(stream, &mut self.staging, bytes, count)?.slice(0..count);
-        let half = self.half_staging.as_mut().ok_or_else(|| failed("staging buffer"))?;
-        k::to_half(stream, staging, half.slice_mut(0..count), count)?;
-        let mut buffer = alloc::<F16>(stream, count)?;
-        k::half_to_tiles(stream, half.slice(0..count), rows, input, buffer.slice_mut(0..count))?;
-        stream.synchronize()?;
-        Ok(buffer.freeze(stream)?)
-    }
-
-    fn upload_tiles(&mut self, name: &str, rows: usize, input: usize) -> Result<DeviceTensor<F16>> {
-        let tensor = self.get(name, &[rows, input])?;
-        self.upload_tiles_bytes(tensor.data(), rows, input)
-    }
-
-    /// `upload_tiles` for a convolution weight `[rows][in][1]`.
-    fn upload_tiles_1x1(
-        &mut self,
-        name: &str,
-        rows: usize,
-        input: usize,
-    ) -> Result<DeviceTensor<F16>> {
-        let tensor = self.get(name, &[rows, input, 1])?;
-        self.upload_tiles_bytes(tensor.data(), rows, input)
-    }
-}
-
-fn bytes_of(values: &[f32]) -> Vec<u8> {
-    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
-}
-
 /// The sinusoids of transformers' relative positional encoding for
 /// distances `first..first + rows - 1`, computed in float32 as PyTorch does
 /// (`Sinusoids`).
@@ -372,7 +261,7 @@ fn load_weights(
 ) -> Result<Weights> {
     let file = SafetensorsFile::open(&root.join("model.safetensors"))?;
     file.prefault()?;
-    let mut load = Loader { file: &file, stream, staging: None, half_staging: None };
+    let mut load = Loader::new(&file, stream);
     let e = &config.encoder;
     let h = e.hidden;
     let c = e.subsampling_channels;
@@ -1628,6 +1517,8 @@ impl<'m> Utterance<'m> {
         let begin = Instant::now();
         let blank = self.model.config.blank as u32;
         let max_symbols = self.model.config.max_symbols;
+        // The pass's frames are counted as encoded already.
+        let first_frame = self.frames_done - frames;
         let mut frame = 0;
         let mut symbols = 0; // emitted at `frame`
         while frame < frames {
@@ -1645,7 +1536,7 @@ impl<'m> Utterance<'m> {
                 frame += first;
                 symbols = 0;
             }
-            self.text.push(token);
+            self.text.push(token, first_frame + frame);
             self.decoder_step(token)?;
             symbols += 1;
             if symbols == max_symbols {

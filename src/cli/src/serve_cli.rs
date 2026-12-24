@@ -226,6 +226,8 @@ pub struct SpeechOptions {
     pub voice_specs: Vec<(String, String)>,
     pub voice_text_specs: BTreeMap<String, String>,
     pub voice_lang_specs: BTreeMap<String, String>,
+    /// `--diarization-model` of `serve asr`; empty without one.
+    pub diarization_model: PathBuf,
 }
 
 /// `serve video` (`VideoServeConfig`).
@@ -639,6 +641,7 @@ pub fn request_of(
                 voice_specs: pairs(&config.voices).collect(),
                 voice_text_specs: pairs(&config.voice_texts).collect(),
                 voice_lang_specs: pairs(&config.voice_languages).collect(),
+                diarization_model: path(&config.diarization_model),
             };
             let minimum = if config.tts { 1 } else { 32 };
             if options.context < minimum {
@@ -1596,6 +1599,12 @@ mod tests {
             Modality::Asr(SpeechOptions { served_model_names, .. })
                 if served_model_names == ["whisper-1", "gpt-4o-transcribe"]
         ));
+        let request = run_request(&["asr", "-m", "asr", "--diarization-model", "who"], &[]);
+        assert!(matches!(
+            request.modality,
+            Modality::Asr(SpeechOptions { diarization_model, .. })
+                if diarization_model == Path::new("who")
+        ));
         let request = run_request(
             &[
                 "tts",
@@ -1856,6 +1865,7 @@ mod tests {
             voice_specs: Vec::new(),
             voice_text_specs: BTreeMap::new(),
             voice_lang_specs: BTreeMap::new(),
+            diarization_model: PathBuf::new(),
         };
         let spec = |name: &str, path: &Path| (name.to_owned(), path.display().to_string());
         options.voice_specs = vec![spec("a", &a), spec("b", &b), spec("c", &c)];

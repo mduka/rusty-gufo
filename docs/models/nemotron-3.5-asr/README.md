@@ -61,6 +61,14 @@ live transcription and prints the text as it arrives.
 - `language` takes a code (`de`), a locale (`de-DE`), an English name
   (`German`) or nothing for automatic detection; other values are rejected.
   `verbose_json` reports the detected language.
+- `verbose_json` gives the times of the words and of the segments, which are
+  sentences, also ended by a pause of two seconds
+  (`timestamp_granularities[]` selects one kind). A word lasts from the
+  encoder frame that emitted its first token to the end of its last token's,
+  in steps of 80 ms. The Gufo extension reports no times.
+- `response_format=diarized_json` labels the segments with speakers when
+  `--diarization-model` names
+  [Nemotron 3 Diarization](../nemotron-3-diarization/README.md).
 - The server decodes uploads as for every ASR model, as Gufo does: WAV,
   FLAC, MP3, Ogg (Vorbis or Opus), WebM (Vorbis or Opus), M4A/MP4 (AAC, ALAC
   or Opus) or raw AAC with up to eight channels, 192 kHz and 30 minutes,
@@ -98,7 +106,8 @@ live transcription and prints the text as it arrives.
 - **Live sessions:** the lookahead is fixed at 6 and the language is
   detected; a session language other than English, or a prompt, turns live
   transcription off, as in Gufo. Each utterance holds at most 120 seconds.
-- Words have no timestamps.
+- Word times are those of the decoder, not of an aligner: they are exact to
+  a frame of 80 ms at best.
 - Encoder passes of concurrent requests take turns on the GPU in arrival
   order.
 - Tested on Strix Halo (`gfx1151`) only.

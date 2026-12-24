@@ -786,9 +786,32 @@ attributed. Silence with no rows has no status. `task`, `text`, `duration`,
 `unaligned_words` are kept from the typed result, and `usage` gives the
 audio's duration in whole seconds. With `stream=true` the server sends the
 text deltas, then the segment events after decoding and finally
-`transcript.text.done` with the full result. Neither model here labels
-speakers or times words, so a transcript comes back with `segments: []`,
-`speaker_count` 0 and `diarization_status: unavailable`.
+`transcript.text.done` with the full result. Neither speech recognition model
+labels speakers itself: without a diarization model beside it a transcript
+comes back without speakers, with `segments: []`, `speaker_count` 0 and
+`diarization_status: unavailable`.
+
+`gufo serve asr --diarization-model DIR` loads
+[Nemotron 3 Diarization](models/nemotron-3-diarization/README.md) beside
+Nemotron 3.5 ASR and labels the segments of `diarized_json` with up to eight
+speakers, `A` for the first to say a word, `B` for the second and so on
+(only in rusty-gufo):
+
+```sh
+./target/release/gufo serve asr \
+  --model models/nemotron-3.5-asr-streaming-0.6b \
+  --diarization-model models/Nemotron-3-Diarization
+curl -s localhost:8080/v1/audio/transcriptions \
+  -F file=@meeting.wav -F response_format=diarized_json
+```
+
+Each word goes to the speaker who most likely says it, and a segment ends
+with a sentence or where the speaker changes. Words said at the same time are
+transcribed as one stream, so only one of the speakers gets them. The
+diarization model runs after the transcription and only for `diarized_json`;
+`Server-Timing` reports its time as `diarization`. The option needs a speech
+recognition model that times words, so `gufo serve` refuses it with
+Qwen3-ASR. Realtime sessions stay without speakers.
 
 `verbose_json`, the streamed `transcript.text.done` event and
 `gufo transcribe --format json` (schema `gufo.transcription.v1`) carry the
@@ -798,9 +821,9 @@ model's typed result, as in Gufo 0.43.0:
   beginning of the input, the text (`text` for a segment, `word` for a word)
   and an optional anonymous `speaker`; each segment has an integer `id`, its
   position. `segment_timestamp_source` and `word_timestamp_source` name the
-  origin of the times: `native`, `forced_alignment` or `chunk_bounds`. A
-  model without timing, which both models here are, returns `segments: []`
-  and no `words`.
+  origin of the times: `native`, `forced_alignment` or `chunk_bounds`.
+  Nemotron 3.5 ASR gives `native` times for words and sentences; Qwen3-ASR
+  has no timing and returns `segments: []` and no `words`.
 - `incomplete`, `alignment_status`, `unaligned_words` and
   `timestamp_failure_reason` when decoding or alignment did not finish.
 - `inference_provenance`, the model's evidence of the backend and device that
@@ -850,7 +873,9 @@ formats, and the same realtime WebSocket. `language` also takes a locale or
 an English name and may be left out for automatic detection, which
 `verbose_json` reports. Uploads are decoded as for every model, up to 30
 minutes of audio within `--max-request-bytes`; `prompt`
-and `max_tokens` have no effect and `--context` is unused. Realtime
+and `max_tokens` have no effect and `--context` is unused. `verbose_json`
+gives the times of words and sentences, and `--diarization-model` adds
+speakers to `diarized_json`. Realtime
 sessions with the language unset or English and without a prompt are
 transcribed live, text every 0.56 s while audio arrives; the others after
 the commit, as in Gufo.

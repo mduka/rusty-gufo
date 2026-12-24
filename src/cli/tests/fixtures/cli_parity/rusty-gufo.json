@@ -72,6 +72,11 @@
         "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
         "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
         "reason": "rusty-gufo's server options --api-key, --arbiter and --sse-ping-interval, accepted on either side of the modality (docs/development/PARITY.md, Only in rusty-gufo)"
+      },
+      {
+        "old": "      --served-model-name <NAME>  Public API model ID (repeatable; the first is primary)\n",
+        "new": "      --served-model-name <NAME>  Public API model ID (repeatable; the first is primary)\n      --diarization-model <PATH>  Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization directory)\n",
+        "reason": "rusty-gufo's --diarization-model (docs/development/PARITY.md, Only in rusty-gufo)"
       }
     ],
     "serve-image": [
@@ -121,6 +126,13 @@
         "old": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n",
         "new": "      --max-request-bytes <N>  Maximum HTTP request body bytes\n      --api-key <KEY>          Require Bearer or X-Api-Key authorization outside health routes\n      --arbiter <HOST:PORT>    Report to this gufo arbiter and follow its GPU grants\n      --sse-ping-interval <N>  Seconds a stream may stay silent before a ping (-1 disables) (default: 15)\n",
         "reason": "rusty-gufo's server options --api-key, --arbiter and --sse-ping-interval, accepted on either side of the modality (docs/development/PARITY.md, Only in rusty-gufo)"
+      }
+    ],
+    "transcribe": [
+      {
+        "old": "  -m, --model <PATH>   Speech recognition model (Qwen3-ASR-1.7B directory, or an extension model's artifact)\n      --mmproj <GGUF>  Audio projector sidecar of models that take one (default: the model's own lookup)\n",
+        "new": "  -m, --model <PATH>              Speech recognition model (Qwen3-ASR-1.7B directory, or an extension model's artifact)\n      --mmproj <GGUF>             Audio projector sidecar of models that take one (default: the model's own lookup)\n      --diarization-model <PATH>  Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization directory)\n",
+        "reason": "rusty-gufo's --diarization-model (docs/development/PARITY.md, Only in rusty-gufo)"
       }
     ]
   },

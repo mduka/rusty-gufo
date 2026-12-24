@@ -24,11 +24,19 @@ fn golden_runs() {
     for (clip, entry) in golden.find("clips").unwrap().members() {
         for run in entry.find("runs").unwrap().items() {
             let mut text = TextDecoder::new(tokenizer.clone());
-            for id in support::ids(run.find("ids").unwrap()) {
-                text.push(id);
+            for (frame, id) in support::ids(run.find("ids").unwrap()).into_iter().enumerate() {
+                text.push(id, frame);
             }
             let expected = run.find("text").unwrap().str();
             assert_eq!(text.text(), expected, "{clip}");
+            // Every clip's language separates words with spaces.
+            let words = text.words();
+            assert!(
+                words.iter().map(|word| &text.raw()[word.range.clone()]).eq(expected.split(' ')),
+                "{clip}: words"
+            );
+            assert!(words.iter().all(|word| word.first <= word.last), "{clip}: word order");
+            assert!(words.is_sorted_by(|a, b| a.last < b.first), "{clip}: overlapping words");
             let raw = run.find("raw").unwrap().str();
             if let Some(tag) = raw.rfind('<') {
                 let end = raw[tag..].find('>').map_or(raw.len(), |end| tag + end);

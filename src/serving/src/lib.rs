@@ -49,6 +49,7 @@ pub mod scheduled_backend;
 pub mod scheduler;
 pub mod sdapi;
 pub mod selection_partitions;
+pub mod speakers;
 pub mod stop_sequences;
 pub mod text_lora;
 pub mod tool_dialects;

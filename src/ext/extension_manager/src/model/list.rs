@@ -91,9 +91,9 @@ fn entry(directory: &Path, row: &Row) -> Result<Value> {
             ("components", Value::Array(components)),
         ]);
     }
-    // The last `--model` component's path, where C++ assigned it.
+    // The last main component's path, where C++ assigned it.
     if let Some(m) = row.installed
-        && let Some(c) = m.components.iter().rev().find(|c| c.option == "--model")
+        && let Some(c) = m.components.iter().rev().find(|c| c.is_main())
     {
         let path = store::entry_path(directory, &m.id, c);
         members.push(("path", text(fs::bytes(&path))));

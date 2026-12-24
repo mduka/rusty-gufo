@@ -609,6 +609,15 @@ fn install_verify_and_remove() {
         resolve(&context, &["bench", "--model=fixture-model"]).unwrap(),
         ["bench", format!("--model={path}").as_str()]
     );
+    // rusty-gufo's own option for a second model.
+    assert_eq!(
+        resolve(&context, &["transcribe", "--diarization-model", "fixture-model"]).unwrap(),
+        ["transcribe", "--diarization-model", path.as_str()]
+    );
+    assert_eq!(
+        resolve(&context, &["serve", "asr", "--diarization-model=fixture-model"]).unwrap(),
+        ["serve", "asr", format!("--diarization-model={path}").as_str()]
+    );
     // An existing file keeps its name, and `model` and `help` keep theirs.
     let file = root.path().join("fixture-model");
     std::fs::write(&file, b"").unwrap();

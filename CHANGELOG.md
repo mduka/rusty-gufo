@@ -5,6 +5,18 @@ Notable user-facing changes are recorded here. Versions follow
 
 ## Unreleased
 
+* Speaker labels for transcripts: `gufo serve asr --diarization-model DIR`
+  loads Nemotron 3 Diarization beside Nemotron 3.5 ASR, and
+  `response_format=diarized_json` then returns the segments of up to eight
+  speakers, `A`, `B` and so on, buffered or streamed; `gufo transcribe
+  --diarization-model DIR` prints a line per turn and reports the labels
+  with `--format json` (`gufo model install nemotron-3-diarization`). Words
+  said at the same time stay with one speaker, and realtime sessions have no
+  labels ([Nemotron 3 Diarization](docs/models/nemotron-3-diarization/README.md)).
+* Nemotron 3.5 ASR reports when each word and each sentence is said:
+  `verbose_json` has `segments` and `words` with `native` times, where it
+  had `segments: []` and no `words`, and so has `gufo transcribe --format
+  json`.
 * NemoChonk Nano 95B-A7B, also called Mistral 5, as in Gufo 0.44.0 (#2176):
   Unsloth's two-shard UD-Q4_K_XL GGUF in `prompt`, `chat`, `bench` and
   `serve llm` (`gufo model install nemochonk-nano-95b-a7b-q4`), with a
@@ -89,8 +101,9 @@ Notable user-facing changes are recorded here. Versions follow
   `invalid_timestamp_granularity`. `response_format=diarized_json` returns
   speaker-labelled `transcript.text.segment` rows with `speaker_count` and
   `diarization_status`, buffered, or streamed after the text deltas;
-  neither Qwen3-ASR nor Nemotron 3.5 ASR labels speakers, so their
-  transcripts report `segments: []` and `diarization_status: unavailable`.
+  neither Qwen3-ASR nor Nemotron 3.5 ASR labels speakers itself, so without
+  a diarization model their transcripts report `segments: []` and
+  `diarization_status: unavailable`.
   A prompt, language or other field the model rejects answers 400
   `invalid_transcription_request`, also as a stream's error event, and
   counts as `invalid` in `gufo_asr_requests_total`. Messages change:

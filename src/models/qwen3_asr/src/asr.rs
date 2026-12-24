@@ -26,6 +26,7 @@ pub fn info() -> AsrInfo {
         model_id: MODEL_ID.into(),
         aliases: vec![FAMILY.into(), MODEL_ID.into()],
         concurrent: true,
+        times_words: false,
     }
 }
 
@@ -102,6 +103,7 @@ impl AsrModel for Qwen3Asr {
                 feature_extraction_ms: timings.feature_extraction_ms,
                 audio_encoder_ms: timings.audio_encoder_ms,
                 text_decoder_ms: timings.text_decoder_ms,
+                diarization_ms: 0.0,
                 total_ms: timings.total_ms,
                 queue_ms: Some(timings.queue_ms),
             },

@@ -306,6 +306,7 @@ dependencies = [
  "gufo-nemochonk-nano",
  "gufo-nemotron",
  "gufo-nemotron-asr",
+ "gufo-nemotron-diarization",
  "gufo-omnivoice",
  "gufo-qwen",
  "gufo-qwen-image-21",
@@ -870,6 +871,27 @@ dependencies = [
 
 [[package]]
 name = "gufo-nemotron-asr-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
+]
+
+[[package]]
+name = "gufo-nemotron-diarization"
+version = "0.1.0"
+dependencies = [
+ "gufo-core",
+ "gufo-ext-asr",
+ "gufo-hip",
+ "gufo-kernel-build",
+ "gufo-nemotron-asr",
+ "gufo-nemotron-asr-kernels",
+ "gufo-nemotron-diarization-kernels",
+]
+
+[[package]]
+name = "gufo-nemotron-diarization-kernels"
 version = "0.1.0"
 dependencies = [
  "gufo-hip",

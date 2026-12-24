@@ -232,6 +232,11 @@ ASR) and prints text as it is decoded; `--format json` reports the
 transcript and the slowest piece's delay (`gufo.live-transcription.v1`).
 The stream takes `--language`, `--prompt` and `--max-tokens` (per piece),
 which Qwen3-ASR applies and Nemotron 3.5 ASR ignores, and Ctrl-C stops it.
+`--diarization-model DIR`, of `gufo serve asr` and `gufo transcribe` without
+`--live`, loads
+[Nemotron 3 Diarization](models/nemotron-3-diarization/README.md) beside a
+model that times words, Nemotron 3.5 ASR, and labels the transcript with
+speakers (only in rusty-gufo).
 
 **Voices**
 

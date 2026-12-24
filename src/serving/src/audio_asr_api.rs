@@ -114,13 +114,17 @@ pub(crate) fn format_general(value: f64) -> String {
 }
 
 fn server_timing(timings: &TranscriptionTimings) -> String {
-    format!(
+    let mut phases = format!(
         "decode_audio;dur={}, features;dur={}, audio_encoder;dur={}, text_decoder;dur={}",
         format_general(timings.decode_audio_ms),
         format_general(timings.feature_extraction_ms),
         format_general(timings.audio_encoder_ms),
         format_general(timings.text_decoder_ms)
-    )
+    );
+    if timings.diarization_ms > 0.0 {
+        phases += &format!(", diarization;dur={}", format_general(timings.diarization_ms));
+    }
+    phases
 }
 
 /// `Diarize`: turns a `verbose_json` body into `diarized_json`. Uses only
@@ -407,7 +411,12 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
     if stream {
         return Ok(streaming_transcription(request, service, input, diarized));
     }
-    let mut result = match service.transcribe(&input, None, &cancelled) {
+    let transcribed = if diarized {
+        service.transcribe_speakers(&input, None, &cancelled)
+    } else {
+        service.transcribe(&input, None, &cancelled)
+    };
+    let mut result = match transcribed {
         Ok(result) => result,
         Err(failure) => {
             if cancelled() {
@@ -468,6 +477,9 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         result.timings.audio_encoder_ms,
         result.timings.text_decoder_ms
     );
+    if result.timings.diarization_ms > 0.0 {
+        response.log_details += &format!(" diarization_ms={:.6}", result.timings.diarization_ms);
+    }
     Ok(response)
 }
 
@@ -519,7 +531,11 @@ fn streaming_transcription(
             send(event)
         };
         let stop = || !connected.get() || cancelled.as_ref().is_some_and(|c| c());
-        let outcome = service.transcribe(&input, Some(&mut progress), &stop);
+        let outcome = if diarized {
+            service.transcribe_speakers(&input, Some(&mut progress), &stop)
+        } else {
+            service.transcribe(&input, Some(&mut progress), &stop)
+        };
         if prefix_changed.get() {
             return Err(Error::runtime("ASR transcript changed its committed prefix"));
         }

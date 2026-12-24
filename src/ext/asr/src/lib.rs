@@ -48,6 +48,9 @@ pub struct TranscriptionTimings {
     pub feature_extraction_ms: f64,
     pub audio_encoder_ms: f64,
     pub text_decoder_ms: f64,
+    /// Time the diarization model took when the host ran one for speaker
+    /// labels (only in rusty-gufo); part of `total_ms`.
+    pub diarization_ms: f64,
     /// Wall time of the call, including `queue_ms`.
     pub total_ms: f64,
     /// Total time the request spent blocked behind other requests, summed
@@ -339,6 +342,38 @@ pub struct AsrInfo {
     /// Qwen3-ASR per audio chunk, Nemotron ASR per encoder pass in arrival
     /// order. Otherwise the host admits one request at a time.
     pub concurrent: bool,
+    /// The model times the words of offline transcriptions
+    /// ([`TranscriptionResult::words`]), which speaker labels from a
+    /// [`Diarizer`] need (only in rusty-gufo).
+    pub times_words: bool,
+}
+
+/// Who talks when in a recording, from a [`Diarizer`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeakerActivity {
+    /// Seconds a frame covers.
+    pub frame_seconds: f64,
+    /// Speakers the model can tell apart.
+    pub speakers: usize,
+    /// `[frames][speakers]`: how likely the speaker talks in the frame.
+    /// Speakers keep their number for the whole recording, and several may
+    /// talk at once.
+    pub probabilities: Vec<f32>,
+}
+
+/// A loaded speaker diarization model, which the host runs beside a speech
+/// recognition model to label its words with speakers. Only in rusty-gufo:
+/// Gufo leaves speaker labels to the speech recognition model.
+pub trait Diarizer: Send + Sync {
+    fn model_id(&self) -> &str;
+
+    /// The speakers of mono audio at [`AUDIO_SAMPLE_RATE`]. `is_cancelled`
+    /// is polled during the work.
+    fn diarize(
+        &self,
+        pcm16k: &[f32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<SpeakerActivity, String>;
 }
 
 /// A loaded speech recognition model (`AsrRunner`). Requests may come from

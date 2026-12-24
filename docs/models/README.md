@@ -19,6 +19,7 @@ describes, and mind their licenses.
 | NemoChonk Nano 95B-A7B (Mistral 5) | Unsloth's two-shard UD-Q4_K_XL GGUF (MXFP4 experts), Q8_0 MTP layer, vision projector | Text, images → text | [NemoChonk Nano](nemochonk-nano/README.md) |
 | Qwen3-ASR 1.7B | BF16 safetensors | Audio → text | [Qwen3-ASR](qwen3-asr/README.md) |
 | Nemotron 3.5 ASR Streaming 0.6B | float32 safetensors | Audio → text in 40 languages | [Nemotron 3.5 ASR](nemotron-3.5-asr/README.md) |
+| Nemotron 3 Diarization | float32 safetensors | Audio → who speaks when, beside Nemotron 3.5 ASR | [Nemotron 3 Diarization](nemotron-3-diarization/README.md) |
 | Qwen3-TTS 12Hz 1.7B | BF16 safetensors (CustomVoice, VoiceDesign, Base) | Text, reference audio → speech | [Qwen3-TTS](qwen3-tts/README.md) |
 | OmniVoice | float32 safetensors | Text, reference audio → speech in 646 languages | [OmniVoice](omnivoice/README.md) |
 | VoxCPM2 | BF16 safetensors, or audio.cpp's BF16/Q8_0 GGUF | Text, reference audio → speech in 30 languages | [VoxCPM2](voxcpm2/README.md) |

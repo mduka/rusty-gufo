@@ -72,6 +72,8 @@ members = [
   "src/models/nemotron/kernels",
   "src/models/nemotron_asr",
   "src/models/nemotron_asr/kernels",
+  "src/models/nemotron_diarization",
+  "src/models/nemotron_diarization/kernels",
   "src/models/omnivoice",
   "src/models/omnivoice/kernels",
   "src/models/qwen",

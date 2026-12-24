@@ -13,13 +13,15 @@ use std::time::Instant;
 use gufo_cli::transcribe::Request;
 use gufo_core::json::Value;
 use gufo_ext_asr::{
-    AsrModel, LiveTranscriber, LiveTranscriptionOptions, TranscriptionRequest, TranscriptionResult,
-    TranscriptionTimings,
+    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveTranscriber, LiveTranscriptionOptions,
+    TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
 };
 use gufo_nemotron_asr::asr::NemotronAsr;
+use gufo_nemotron_diarization::diarizer::NemotronDiarizer;
 use gufo_qwen3_asr::asr::Qwen3Asr;
 use gufo_serve::audio_asr_result::{TranscriptionFields, append_transcription_timestamps};
-use gufo_serve::transcription_audio::decode_transcription_audio;
+use gufo_serve::speakers::diarize;
+use gufo_serve::transcription_audio::{decode_transcription_audio, resample_for_transcription};
 
 use crate::exit::ExitCode;
 use crate::host::{path, text};
@@ -40,6 +42,8 @@ struct Options {
     warmup: usize,
     live: bool,
     format: String,
+    /// `--diarization-model`; empty without one.
+    diarization_model: PathBuf,
 }
 
 /// A count the parser read, as a `usize`.
@@ -74,6 +78,7 @@ fn options_of(request: &Request) -> Result<Options, String> {
         warmup: size(request.warmup),
         live: request.live,
         format: text(&request.format),
+        diarization_model: path(&request.diarization_model),
     };
     if options.audio.as_os_str().is_empty()
         || options.capacity < 32
@@ -84,6 +89,9 @@ fn options_of(request: &Request) -> Result<Options, String> {
         || (options.format != "text" && options.format != "json")
     {
         return Err("invalid audio, token capacity, or output format".into());
+    }
+    if options.live && !options.diarization_model.as_os_str().is_empty() {
+        return Err("--diarization-model does not label live transcriptions".into());
     }
     Ok(options)
 }
@@ -97,13 +105,17 @@ fn read_audio(path: &PathBuf) -> Result<Vec<u8>, String> {
 }
 
 fn timings_json(timings: &TranscriptionTimings, load_ms: f64) -> Value {
-    Value::object()
+    let mut phases = Value::object()
         .with("load_ms", load_ms)
         .with("decode_audio_ms", timings.decode_audio_ms)
         .with("feature_extraction_ms", timings.feature_extraction_ms)
         .with("audio_encoder_ms", timings.audio_encoder_ms)
         .with("text_decoder_ms", timings.text_decoder_ms)
-        .with("total_ms", timings.total_ms)
+        .with("total_ms", timings.total_ms);
+    if timings.diarization_ms > 0.0 {
+        phases.set("diarization_ms", timings.diarization_ms);
+    }
+    phases
 }
 
 /// Prints a report as one line, as `std::cout << report.dump()` does; a
@@ -132,6 +144,49 @@ fn load(options: &Options) -> Result<Box<dyn AsrModel>, String> {
         return Ok(Box::new(NemotronAsr::load(&options.model)?));
     }
     Ok(Box::new(Qwen3Asr::load(&options.model, options.capacity)?))
+}
+
+/// The diarization model of `--diarization-model` and the recording at its
+/// rate.
+struct Speakers {
+    diarizer: Box<dyn Diarizer>,
+    pcm16k: Vec<f32>,
+}
+
+/// [`Speakers`] for a model that times words; `None` without the option.
+fn load_speakers(
+    options: &Options,
+    runtime: &dyn AsrModel,
+    wav: &[u8],
+) -> Result<Option<Speakers>, String> {
+    if options.diarization_model.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    if !runtime.info().times_words {
+        return Err("this model does not time words, which speaker labels need".into());
+    }
+    let audio = decode_transcription_audio(wav, &mut || false, runtime.maximum_audio_seconds())?;
+    let pcm16k = resample_for_transcription(&audio, AUDIO_SAMPLE_RATE)?.pcm16k;
+    let diarizer = Box::new(NemotronDiarizer::load(&options.diarization_model)?);
+    Ok(Some(Speakers { diarizer, pcm16k }))
+}
+
+/// The transcript with a line for each speaker's turn, `A: ...`.
+fn speaker_lines(result: &TranscriptionResult) -> String {
+    let mut lines = String::new();
+    let mut speaker = None;
+    for segment in &result.segments {
+        if speaker == Some(&segment.speaker) {
+            lines.push(' ');
+        } else {
+            let label = segment.speaker.as_deref().unwrap_or("?");
+            lines += if speaker.is_some() { "\n" } else { "" };
+            lines += &format!("{label}: ");
+            speaker = Some(&segment.speaker);
+        }
+        lines += &segment.text;
+    }
+    lines
 }
 
 /// The mean of each frame's channels in float64 (`ResampleMono` at the
@@ -305,6 +360,13 @@ pub fn run(request: &Request) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let speakers = match load_speakers(&options, runtime.as_ref(), &wav) {
+        Ok(speakers) => speakers,
+        Err(error) => {
+            eprintln!("Error loading diarization model: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let load_ms = since(begin);
     // As over HTTP, the model fits its own default to its capacity.
     let new_tokens = options.max_tokens.unwrap_or_else(|| runtime.default_new_tokens());
@@ -351,7 +413,16 @@ pub fn run(request: &Request) -> ExitCode {
     let mut last = None;
     let mut runs = Vec::with_capacity(options.repeat);
     for run in 0..options.warmup + options.repeat {
-        let transcribed = match runtime.transcribe(&request, None, &cancelled) {
+        let transcribed = runtime
+            .transcribe(&request, None, &cancelled)
+            .map_err(|error| error.to_string())
+            .and_then(|mut result| {
+                if let Some(Speakers { diarizer, pcm16k }) = &speakers {
+                    diarize(diarizer.as_ref(), pcm16k, &mut result, &cancelled)?;
+                }
+                Ok(result)
+            });
+        let transcribed = match transcribed {
             Ok(transcribed) => transcribed,
             Err(error) => {
                 eprintln!("Error transcribing audio: {error}");
@@ -376,7 +447,8 @@ pub fn run(request: &Request) -> ExitCode {
         return ExitCode::FAILURE;
     };
     if options.format != "json" {
-        println!("{}", result.text);
+        let labelled = result.segments.iter().any(|segment| segment.speaker.is_some());
+        println!("{}", if labelled { speaker_lines(&result) } else { result.text });
         return ExitCode::SUCCESS;
     }
     let report = match json_report(runtime.as_ref(), &result, &runs, &options, load_ms) {
@@ -511,6 +583,7 @@ mod tests {
             live: false,
             positionals: Vec::new(),
             provider_options: Vec::new(),
+            diarization_model: Vec::new(),
         }
     }
 
@@ -584,5 +657,46 @@ mod tests {
         assert_eq!(options_of(&request(Some(7))).unwrap().max_tokens, Some(7));
         assert!(options_of(&request(Some(0))).is_err());
         assert!(options_of(&request(Some(1024))).is_err());
+    }
+
+    #[test]
+    fn a_diarization_model_labels_uploads_of_models_that_time_words() {
+        let mut request = request(None);
+        request.diarization_model = b"diarization".to_vec();
+        let options = options_of(&request).unwrap();
+        // Refused before anything loads: this model times no words.
+        let untimed = FakeAsr { info: AsrInfo::default(), mode: Mode::Timed };
+        assert_eq!(
+            load_speakers(&options, &untimed, &[]).err().unwrap(),
+            "this model does not time words, which speaker labels need"
+        );
+        request.diarization_model.clear();
+        assert!(load_speakers(&options_of(&request).unwrap(), &untimed, &[]).unwrap().is_none());
+        request.live = true;
+        request.repeat = 1;
+        options_of(&request).unwrap();
+        request.diarization_model = b"diarization".to_vec();
+        assert_eq!(
+            options_of(&request).err().unwrap(),
+            "--diarization-model does not label live transcriptions"
+        );
+    }
+
+    #[test]
+    fn a_line_holds_a_turn() {
+        let segment = |speaker: Option<&str>, text: &str| TranscriptionSegment {
+            speaker: speaker.map(str::to_owned),
+            text: text.into(),
+            ..TranscriptionSegment::default()
+        };
+        let segments = vec![
+            segment(Some("A"), "Kommst du?"),
+            segment(Some("B"), "Ja."),
+            segment(Some("B"), "Gleich."),
+            segment(None, "Hm."),
+            segment(Some("A"), "Gut."),
+        ];
+        let result = TranscriptionResult { segments, ..TranscriptionResult::default() };
+        assert_eq!(speaker_lines(&result), "A: Kommst du?\nB: Ja. Gleich.\n?: Hm.\nA: Gut.");
     }
 }

@@ -16,7 +16,8 @@ rusty-gufo is a Rust engine on a common base with
 hardware. Its engines, server, scheduler, CLI and HIP runtime layer are a
 new implementation in Rust; its GPU kernels are the HIP sources of Gufo and
 of the C++ extensions for Gufo that brought Qwen3.6 35B-A3B, Gemma 4,
-Nemotron 3.5 Bolt, Nemotron 3.5 ASR, OmniVoice and VoxCPM2. Every model
+Nemotron 3.5 Bolt, Nemotron 3.5 ASR, OmniVoice and VoxCPM2; Nemotron 3
+Diarization, which neither has, is rusty-gufo's own port. Every other model
 produces the same
 output tokens as the C++ build it comes from, checked bit for bit, and its
 speed, load time and memory are measured against that build
@@ -26,7 +27,7 @@ speed, load time and memory are measured against that build
 - **Models:** Qwen3.8 27B and the dense Qwen3.5 0.8B to 9B, Qwen3.6 35B-A3B,
   Qwen3.8 Flash-Next, Qwen4 35B-A3B, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5
   Bolt, NemoChonk Nano 95B-A7B (Mistral 5), Qwen3-ASR, Nemotron 3.5 ASR,
-  Qwen3-TTS, OmniVoice, VoxCPM2, EmbeddingGemma 2, Qwen3-Reranker-0.6B,
+  Nemotron 3 Diarization, Qwen3-TTS, OmniVoice, VoxCPM2, EmbeddingGemma 2, Qwen3-Reranker-0.6B,
   Qwen-Image-2.1 and MiniMax H3.
 - **Speculative decoding:** DFlash2, MTP, DSpark and LiLiCorr drafters, with
   greedy output identical to decoding without them.
@@ -71,6 +72,7 @@ about 88% of its speed. Rules, interfaces and the measurements:
 | NemoChonk Nano 95B-A7B (Mistral 5) | Text, images → text | Autoregressive, MTP | [NemoChonk Nano](docs/models/nemochonk-nano/README.md) |
 | Qwen3-ASR 1.7B | Audio → text | Batch and streaming transcription | [Qwen3-ASR](docs/models/qwen3-asr/README.md) |
 | Nemotron 3.5 ASR Streaming 0.6B | Audio → text in 40 languages | Batch and streaming transcription, language detection | [Nemotron 3.5 ASR](docs/models/nemotron-3.5-asr/README.md) |
+| Nemotron 3 Diarization | Audio → who speaks when | Speaker labels for transcripts of Nemotron 3.5 ASR | [Nemotron 3 Diarization](docs/models/nemotron-3-diarization/README.md) |
 | Qwen3-TTS 12Hz 1.7B | Text, reference audio → speech | Custom voices, voice design, cloning | [Qwen3-TTS](docs/models/qwen3-tts/README.md) |
 | OmniVoice | Text, reference audio → speech in 646 languages | Automatic voice, voice design, cloning | [OmniVoice](docs/models/omnivoice/README.md) |
 | VoxCPM2 | Text, reference audio → speech in 30 languages | Automatic voice, voice design, cloning | [VoxCPM2](docs/models/voxcpm2/README.md) |

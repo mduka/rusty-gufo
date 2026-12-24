@@ -15,7 +15,9 @@ pub mod model;
 pub mod probe;
 pub mod resampler;
 pub mod safetensors;
+pub mod times;
 pub mod tokenizer;
+pub mod weights;
 
 /// The weights `gufo model install` downloads for this model (`models.json`):
 /// the name, version and "models" entries of the `extension.json` of the

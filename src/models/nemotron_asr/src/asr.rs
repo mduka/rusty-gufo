@@ -21,13 +21,15 @@ use std::time::Instant;
 use gufo_audio_decode::{AudioLimits, Formats, decode_audio, resample};
 use gufo_ext_asr::{
     AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, TextDelta,
-    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionTimings,
+    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    TranscriptionTimestampSource, TranscriptionTimings,
 };
 
 use crate::config::Config;
 use crate::language::{language_name, resolve_language};
 use crate::live::{Live, SHORT_PASS_FRAMES};
 use crate::model::{Error, MAX_PASS_FRAMES, Model, Utterance};
+use crate::times::{frame_seconds, timed_rows};
 use crate::tokenizer::TextDecoder;
 
 /// The model ID requests may name (`ModelId`).
@@ -123,6 +125,8 @@ fn transcribe(
     utterance.finish().map_err(message)?;
 
     let text = utterance.text();
+    let duration = samples.len() as f64 / f64::from(RATE);
+    let (words, segments) = timed_rows(text, frame_seconds(config), duration);
     Ok(TranscriptionResult {
         language: reported_language(text, config, prompt),
         text: text.text(),
@@ -139,9 +143,15 @@ fn transcribe(
             feature_extraction_ms: utterance.feature_ms(),
             audio_encoder_ms: utterance.encoder_ms(),
             text_decoder_ms: utterance.decoder_ms(),
+            diarization_ms: 0.0,
             total_ms: since(total),
             queue_ms: None,
         },
+        word_timestamp_source: (!words.is_empty()).then_some(TranscriptionTimestampSource::Native),
+        segment_timestamp_source: (!segments.is_empty())
+            .then_some(TranscriptionTimestampSource::Native),
+        words,
+        segments,
         ..TranscriptionResult::default()
     })
 }
@@ -155,7 +165,12 @@ impl NemotronAsr {
     /// Loads the model (`CreateNemotronAsrRunner`).
     pub fn load(model_root: &Path) -> Result<Self, String> {
         let model = Model::load(model_root)?;
-        let info = AsrInfo { model_id: MODEL_ID.into(), aliases: Vec::new(), concurrent: true };
+        let info = AsrInfo {
+            model_id: MODEL_ID.into(),
+            aliases: Vec::new(),
+            concurrent: true,
+            times_words: true,
+        };
         Ok(Self { info, model })
     }
 }

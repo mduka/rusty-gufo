@@ -1,8 +1,9 @@
 //! What only rusty-gufo's command line has, outside Gufo's verbatim modules:
 //! the server options `--api-key`, `--arbiter` and `--sse-ping-interval`,
 //! `gufo serve llm`'s `--api-compat`, `--responses-reasoning-target` and
-//! `--cache-ram-warm-bytes`, the `gufo arbiter` command and the help
-//! topics `arbiter` and `model`. The verbatim modules reach this module only
+//! `--cache-ram-warm-bytes`, `--diarization-model` of `gufo serve asr` and
+//! `gufo transcribe`, the `gufo arbiter` command and the help topics
+//! `arbiter` and `model`. The verbatim modules reach this module only
 //! at the lines marked `rusty-gufo:`. The binary checks the values, as Gufo's
 //! host checks Gufo's.
 
@@ -68,6 +69,20 @@ impl ServerOptions {
             sse_ping_interval: parsed.int64(self.sse_ping_interval),
         }
     }
+}
+
+/// Registers `--diarization-model`, the model that labels the words of a
+/// transcription with speakers.
+pub(crate) fn diarization_model(parser: &mut Parser) -> usize {
+    parser.add(
+        b"",
+        b"--diarization-model",
+        b"PATH",
+        b"Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization \
+directory)",
+        b"Model",
+        Kind::Bytes,
+    )
 }
 
 /// The `gufo serve llm` options that only rusty-gufo has; `None` keeps the

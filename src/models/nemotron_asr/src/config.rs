@@ -74,28 +74,28 @@ pub struct Config {
 }
 
 /// Typed access to one JSON object; failures name the key (`Fields`).
-struct Fields<'a> {
+pub struct Fields<'a> {
     object: &'a Value,
     where_: String,
 }
 
 impl<'a> Fields<'a> {
-    fn new(object: &'a Value, where_: &str) -> Result<Self, String> {
+    pub fn new(object: &'a Value, where_: &str) -> Result<Self, String> {
         if !object.is_object() {
             return Err(format!("{where_} is not a JSON object"));
         }
         Ok(Self { object, where_: where_.to_owned() })
     }
 
-    fn find(&self, key: &str) -> Option<&'a Value> {
+    pub fn find(&self, key: &str) -> Option<&'a Value> {
         self.object.find(key).filter(|value| !value.is_null())
     }
 
-    fn get(&self, key: &str) -> Result<&'a Value, String> {
+    pub fn get(&self, key: &str) -> Result<&'a Value, String> {
         self.find(key).ok_or_else(|| format!("{} lacks \"{key}\"", self.where_))
     }
 
-    fn index(&self, value: &Value, what: &str) -> Result<usize, String> {
+    pub fn index(&self, value: &Value, what: &str) -> Result<usize, String> {
         let number = value.as_double(f64::NAN);
         if !value.is_number() || number < 0.0 || number != number.floor() {
             return Err(format!("{}.{what} is not a natural number", self.where_));
@@ -103,7 +103,7 @@ impl<'a> Fields<'a> {
         Ok(number as usize)
     }
 
-    fn size(&self, key: &str) -> Result<usize, String> {
+    pub fn size(&self, key: &str) -> Result<usize, String> {
         let size = self.index(self.get(key)?, key)?;
         if size == 0 {
             return Err(format!("{}.{key} is not a positive integer", self.where_));
@@ -111,14 +111,14 @@ impl<'a> Fields<'a> {
         Ok(size)
     }
 
-    fn natural(&self, key: &str, fallback: usize) -> Result<usize, String> {
+    pub fn natural(&self, key: &str, fallback: usize) -> Result<usize, String> {
         match self.find(key) {
             None => Ok(fallback),
             Some(value) => self.index(value, key),
         }
     }
 
-    fn number(&self, key: &str, fallback: f64) -> Result<f64, String> {
+    pub fn number(&self, key: &str, fallback: f64) -> Result<f64, String> {
         let Some(value) = self.find(key) else {
             return Ok(fallback);
         };
@@ -129,7 +129,7 @@ impl<'a> Fields<'a> {
         Ok(number)
     }
 
-    fn string(&self, key: &str) -> Result<String, String> {
+    pub fn string(&self, key: &str) -> Result<String, String> {
         let value = self.get(key)?;
         if !value.is_string() {
             return Err(format!("{}.{key} is not a string", self.where_));
@@ -137,7 +137,7 @@ impl<'a> Fields<'a> {
         Ok(value.str().to_owned())
     }
 
-    fn boolean(&self, key: &str, fallback: bool) -> Result<bool, String> {
+    pub fn boolean(&self, key: &str, fallback: bool) -> Result<bool, String> {
         let Some(value) = self.find(key) else {
             return Ok(fallback);
         };
@@ -147,7 +147,7 @@ impl<'a> Fields<'a> {
         Ok(value.as_bool(fallback))
     }
 
-    fn sizes(&self, key: &str) -> Result<Vec<usize>, String> {
+    pub fn sizes(&self, key: &str) -> Result<Vec<usize>, String> {
         let value = self.get(key)?;
         if !value.is_array() || value.items().is_empty() {
             return Err(format!("{}.{key} is not a non-empty array", self.where_));
@@ -156,12 +156,29 @@ impl<'a> Fields<'a> {
     }
 }
 
-fn parse_json(text: &str, what: &str) -> Result<Value, String> {
+/// Parses the JSON text of the file `what`.
+pub fn parse_json(text: &str, what: &str) -> Result<Value, String> {
     json::parse_str(text).map_err(|error| format!("{what} is not valid JSON: {error}"))
 }
 
-fn read_file(path: &Path) -> Result<String, String> {
+pub fn read_file(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|_| format!("cannot read {}", path.display()))
+}
+
+/// The front end of `processor_config.json`'s `feature_extractor`.
+pub fn parse_features(features: &Fields<'_>, mel_bins: usize) -> Result<FeatureConfig, String> {
+    let config = FeatureConfig {
+        sample_rate: features.size("sampling_rate")?,
+        n_fft: features.size("n_fft")?,
+        window: features.size("win_length")?,
+        hop: features.size("hop_length")?,
+        // transformers' feature extractor defaults to 0.97.
+        preemphasis: features.number("preemphasis", 0.97)?,
+    };
+    if features.size("feature_size")? != mel_bins {
+        return Err("the feature size differs from num_mel_bins".into());
+    }
+    Ok(config)
 }
 
 /// Parses `config.json` and `processor_config.json` texts (`ParseConfig`).
@@ -222,15 +239,7 @@ pub fn parse_config(config_json: &str, processor_json: &str) -> Result<Config, S
     let p = Fields::new(&processor, "processor_config.json")?;
     let features =
         Fields::new(p.get("feature_extractor")?, "processor_config.json.feature_extractor")?;
-    config.features.sample_rate = features.size("sampling_rate")?;
-    config.features.n_fft = features.size("n_fft")?;
-    config.features.window = features.size("win_length")?;
-    config.features.hop = features.size("hop_length")?;
-    // transformers' feature extractor defaults to 0.97.
-    config.features.preemphasis = features.number("preemphasis", 0.97)?;
-    if features.size("feature_size")? != config.encoder.mel_bins {
-        return Err("the feature size differs from num_mel_bins".into());
-    }
+    config.features = parse_features(&features, config.encoder.mel_bins)?;
     if p.find("default_num_lookahead_tokens").is_some() {
         config.encoder.default_lookahead = p.natural("default_num_lookahead_tokens", 0)?;
     }

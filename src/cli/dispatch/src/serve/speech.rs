@@ -18,6 +18,8 @@ pub struct Config {
     pub voices: Vec<(Vec<u8>, Vec<u8>)>,
     pub voice_texts: Vec<(Vec<u8>, Vec<u8>)>,
     pub voice_languages: Vec<(Vec<u8>, Vec<u8>)>,
+    // rusty-gufo: `--diarization-model`, `serve asr` only.
+    pub diarization_model: Vec<u8>,
 }
 
 pub(crate) struct Options {
@@ -30,6 +32,8 @@ pub(crate) struct Options {
     voice: Option<usize>,
     voice_language: Option<usize>,
     voice_text: Option<usize>,
+    // rusty-gufo: its own option.
+    diarization_model: Option<usize>,
 }
 
 impl Command for Options {
@@ -104,7 +108,20 @@ to a .txt sidecar beside the WAV (repeatable)",
                 Kind::Custom,
             ));
         }
-        Self { parser, tts, model, mmproj, context, names, voice, voice_language, voice_text }
+        // rusty-gufo: its own option.
+        let diarization_model = (!tts).then(|| crate::rusty_gufo::diarization_model(&mut parser));
+        Self {
+            parser,
+            tts,
+            model,
+            mmproj,
+            context,
+            names,
+            voice,
+            voice_language,
+            voice_text,
+            diarization_model,
+        }
     }
     fn parser(&mut self) -> &mut Parser {
         &mut self.parser
@@ -168,6 +185,10 @@ pub(crate) fn parse(
             voices,
             voice_texts,
             voice_languages,
+            diarization_model: options
+                .diarization_model
+                .and_then(|index| parsed.bytes(index))
+                .unwrap_or_default(),
         };
         (server, tokens, config)
     }))

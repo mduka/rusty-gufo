@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use gufo_core::cancellable_gate::CancellableGate;
 use gufo_ext_asr::{
-    AsrModel, LiveTranscription, LiveTranscriptionOptions, TextSink, TranscriptionError,
-    TranscriptionRequest, TranscriptionResult,
+    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveTranscription, LiveTranscriptionOptions, TextSink,
+    TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 
 use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
+use crate::speakers;
 
 /// The public ID when neither the operator nor the model names one.
 const DEFAULT_MODEL_ID: &str = "qwen3-asr-1.7b";
@@ -34,6 +35,7 @@ pub struct AsrServiceOptions {
 
 pub struct AsrService {
     model: Box<dyn AsrModel>,
+    diarizer: Option<Box<dyn Diarizer>>,
     model_id: String,
     model_aliases: Vec<String>,
     transcription_gate: CancellableGate,
@@ -67,11 +69,25 @@ impl AsrService {
         }
         Ok(Self {
             model,
+            diarizer: None,
             model_id,
             model_aliases,
             transcription_gate: CancellableGate::default(),
             metrics: Arc::default(),
         })
+    }
+
+    /// Labels the speakers of [`Self::transcribe_speakers`] with `diarizer`;
+    /// refuses a model whose words have no times (only in rusty-gufo).
+    pub fn with_diarizer(mut self, diarizer: Box<dyn Diarizer>) -> Result<Self, String> {
+        if !self.model.info().times_words || self.model.input_sample_rate() != AUDIO_SAMPLE_RATE {
+            return Err(format!(
+                "{} does not time words, which speaker labels need",
+                self.model.info().model_id
+            ));
+        }
+        self.diarizer = Some(diarizer);
+        Ok(self)
     }
 
     pub fn model_id(&self) -> String {
@@ -130,8 +146,34 @@ impl AsrService {
         on_text: Option<TextSink<'_>>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TranscriptionResult, TranscriptionError> {
+        self.metered(|| self.transcribe_admitted(request, on_text, is_cancelled), is_cancelled)
+    }
+
+    /// [`Self::transcribe`], then speaker labels from the diarization model
+    /// when there is one; without it those the ASR model gives, if any.
+    pub fn transcribe_speakers(
+        &self,
+        request: &TranscriptionRequest,
+        on_text: Option<TextSink<'_>>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
+        let labelled = || {
+            let mut result = self.transcribe_admitted(request, on_text, is_cancelled)?;
+            if let Some(diarizer) = &self.diarizer {
+                speakers::diarize(diarizer.as_ref(), &request.pcm16k, &mut result, is_cancelled)?;
+            }
+            Ok(result)
+        };
+        self.metered(labelled, is_cancelled)
+    }
+
+    fn metered(
+        &self,
+        work: impl FnOnce() -> Result<TranscriptionResult, TranscriptionError>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<TranscriptionResult, TranscriptionError> {
         let mut scope = AsrRequestScope::new(&self.metrics);
-        let outcome = self.transcribe_admitted(request, on_text, is_cancelled);
+        let outcome = work();
         scope.reported(match &outcome {
             Ok(result) => result.timings.queue_ms,
             Err(error) => error.queue_ms,

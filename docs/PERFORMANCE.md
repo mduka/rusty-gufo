@@ -134,6 +134,21 @@ Nemotron 3.5 ASR Streaming 0.6B transcribes uploads at its widest lookahead
 Of the long recording's time, the encoder takes 279 ms, the RNN-T decoder
 163 ms and the log-mel features 79 ms.
 
+## Nemotron 3 Diarization
+
+Beside Nemotron 3.5 ASR, `diarized_json` against `json` over HTTP, timed at
+the client (medians):
+
+| Recording | Transcript | With speakers | Diarization alone |
+| --- | --- | --- | --- |
+| 33.5 s, two speakers | 65 ms | 89 ms | 24 ms |
+| 603.4 s, two speakers | 1.24 s | 2.01 s | 0.62 s |
+
+The requests followed each other without a pause, which slows the log-mel
+features on the CPU: for the long recording's transcript they took 0.11 s in
+the first requests and 0.34 s in the later ones, those with speakers among
+them. Both models together take 1.9 GB of GPU memory.
+
 ## Qwen3-TTS
 
 The 1.7B models, streamed, seed 42, `max_new_tokens` 64 (5.12 s of audio) of

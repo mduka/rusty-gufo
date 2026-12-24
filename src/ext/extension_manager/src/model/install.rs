@@ -51,12 +51,14 @@ fn finish(host: &mut impl Host, store: &Locked, shown: &[u8], id: &str) -> Resul
     let model = find_installed(&store.installed, id.as_bytes()).ok_or(Error::Internal)?;
     let path = store.directory.join(id);
     print(host, Stream::Out, &[b"Installed ", shown, b" in ", fs::bytes(&path), b"\n"])?;
-    say!(host, Out, "Use it with --model {}\n", super::name(model))?;
+    // rusty-gufo: `--model`, or the main component's own option.
+    let main = model.components.iter().find(|c| c.is_main()).map_or("--model", |c| &c.option);
+    say!(host, Out, "Use it with {main} {}\n", super::name(model))?;
     // A resolved model's runner finds its other files in the model directory.
     if !model.source.is_empty() {
         return Ok(0);
     }
-    for c in model.components.iter().filter(|c| c.option != "--model") {
+    for c in model.components.iter().filter(|c| !c.is_main()) {
         let option = format!("  {} ", c.option);
         let path = store::entry_path(&store.directory, id, c);
         print(host, Stream::Out, &[option.as_bytes(), fs::bytes(&path), b"\n"])?;

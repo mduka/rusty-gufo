@@ -7,8 +7,8 @@
 #![allow(dead_code)]
 
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, TextSink,
-    TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    AsrInfo, AsrModel, Diarizer, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions,
+    SpeakerActivity, TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 
 type Live = Box<
@@ -51,12 +51,42 @@ where
     }
 }
 
+struct FakeDiarizer<F>(F);
+
+impl<F> Diarizer for FakeDiarizer<F>
+where
+    F: Fn(&[f32], &dyn Fn() -> bool) -> Result<SpeakerActivity, String> + Send + Sync,
+{
+    fn model_id(&self) -> &str {
+        "fake-diarization"
+    }
+
+    fn diarize(
+        &self,
+        pcm16k: &[f32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<SpeakerActivity, String> {
+        (self.0)(pcm16k, is_cancelled)
+    }
+}
+
+/// A diarization model that answers with `diarize`.
+pub fn diarizer(
+    diarize: impl Fn(&[f32], &dyn Fn() -> bool) -> Result<SpeakerActivity, String>
+    + Send
+    + Sync
+    + 'static,
+) -> Box<dyn Diarizer> {
+    Box::new(FakeDiarizer(diarize))
+}
+
 /// The names Qwen3-ASR declares.
 pub fn qwen() -> AsrInfo {
     AsrInfo {
         model_id: "qwen3-asr-1.7b".into(),
         aliases: vec!["qwen3-asr".into(), "qwen3-asr-1.7b".into()],
         concurrent: false,
+        times_words: false,
     }
 }
 

@@ -2,6 +2,7 @@
 //! SentencePiece BPE with a Metaspace decoder, token IDs to text.
 //! Transcription never encodes text.
 
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -148,24 +149,47 @@ pub fn clean_text(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// Characters of scripts written without spaces whose every character is a
+/// word of its own here: CJK ideographs and kana.
+fn ideographic(c: char) -> bool {
+    matches!(c, '\u{3005}'..='\u{3007}' | '\u{3041}'..='\u{3096}' | '\u{30A1}'..='\u{30FA}'
+        | '\u{30FC}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{323AF}')
+}
+
+/// A word of the transcript and when the model emitted it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedWord {
+    /// Its bytes of [`TextDecoder::raw`], with the punctuation it carries.
+    pub range: Range<usize>,
+    /// The encoder frames of its first and last token; punctuation behind
+    /// the word, often emitted only at the next pause, does not count.
+    pub first: usize,
+    pub last: usize,
+}
+
 /// Accumulates emitted tokens into the transcript and remembers the last
 /// language tag the model emitted (`TextDecoder`).
 #[derive(Debug, Clone)]
 pub struct TextDecoder {
     tokenizer: Arc<Tokenizer>,
     ids: Vec<u32>,
+    /// The encoder frame each token was emitted at.
+    frames: Vec<usize>,
     raw: String,
     language: Option<String>,
 }
 
 impl TextDecoder {
     pub fn new(tokenizer: Arc<Tokenizer>) -> Self {
-        Self { tokenizer, ids: Vec::new(), raw: String::new(), language: None }
+        Self { tokenizer, ids: Vec::new(), frames: Vec::new(), raw: String::new(), language: None }
     }
 
-    /// Appends an emitted token (`Push`).
-    pub fn push(&mut self, id: u32) {
+    /// Appends a token emitted at encoder frame `frame` of the utterance
+    /// (`Push`).
+    pub fn push(&mut self, id: u32, frame: usize) {
         self.ids.push(id);
+        self.frames.push(frame);
         if self.tokenizer.is_special(id) {
             if let Some(locale) = tag_locale(self.tokenizer.piece(id)) {
                 self.language = Some(locale);
@@ -177,6 +201,7 @@ impl TextDecoder {
 
     pub fn reset(&mut self) {
         self.ids.clear();
+        self.frames.clear();
         self.raw.clear();
         self.language = None;
     }
@@ -188,6 +213,44 @@ impl TextDecoder {
     /// The decoded pieces with spaces, uncleaned.
     pub fn raw(&self) -> &str {
         &self.raw
+    }
+
+    /// The words of the transcript with their times. Spaces separate words;
+    /// an ideograph or kana is a word of its own.
+    pub fn words(&self) -> Vec<TimedWord> {
+        let mut words: Vec<TimedWord> = Vec::new();
+        let mut last = None; // the character before, unless a space
+        let mut at = 0;
+        for (&id, &frame) in self.ids.iter().zip(&self.frames) {
+            if self.tokenizer.is_special(id) {
+                continue;
+            }
+            let text = self.tokenizer.text(id);
+            let spoken = text.chars().any(char::is_alphanumeric);
+            for (offset, c) in text.char_indices() {
+                if u8::try_from(c).is_ok_and(whitespace) {
+                    last = None;
+                    continue;
+                }
+                let begin = at + offset;
+                let end = begin + c.len_utf8();
+                let joins = last.is_some_and(|before| {
+                    !ideographic(c) && !(ideographic(before) && c.is_alphanumeric())
+                });
+                match words.last_mut().filter(|_| joins) {
+                    Some(word) => {
+                        word.range.end = end;
+                        if spoken {
+                            word.last = frame;
+                        }
+                    }
+                    None => words.push(TimedWord { range: begin..end, first: frame, last: frame }),
+                }
+                last = Some(c);
+            }
+            at += text.len();
+        }
+        words
     }
 
     /// The transcript (`clean_text` of the raw text).

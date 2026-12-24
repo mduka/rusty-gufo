@@ -41,6 +41,7 @@ gufo-minimax-h3 = { path = "../models/minimax_h3" }
 gufo-nemochonk-nano = { path = "../models/nemochonk_nano" }
 gufo-nemotron = { path = "../models/nemotron" }
 gufo-nemotron-asr = { path = "../models/nemotron_asr" }
+gufo-nemotron-diarization = { path = "../models/nemotron_diarization" }
 gufo-omnivoice = { path = "../models/omnivoice" }
 gufo-qwen = { path = "../models/qwen" }
 gufo-qwen35 = { path = "../models/qwen35" }

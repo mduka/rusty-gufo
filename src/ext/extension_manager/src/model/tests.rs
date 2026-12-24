@@ -486,6 +486,26 @@ fn connections_take_one_to_sixty_four() {
     drop(fixture);
 }
 
+/// rusty-gufo: a model named by an option of its own.
+#[test]
+fn install_names_the_models_own_option() {
+    let Some(fixture) = Fixture::new("model-option", "install_names_the_models_own_option") else {
+        return;
+    };
+    let builtins = format!("[{}]", builtin("e", "m", &[("a.bin", 1, 3)]))
+        .replace("--model", "--diarization-model");
+    let with = config(&builtins);
+    let mut host = Script::default();
+    assert_eq!(run_with(&mut host, &with, &["install", "m"]), 0);
+    let path = fixture.store().join("m").display().to_string();
+    let out = host.out_text();
+    assert!(
+        out.ends_with(&format!("Installed m in {path}\nUse it with --diarization-model m\n")),
+        "{out}"
+    );
+    assert_eq!(run_with(&mut Script::default(), &with, &["update"]), 0);
+}
+
 #[test]
 fn install_update_remove_verify() {
     let Some(fixture) = Fixture::new("model-commands", "install_update_remove_verify") else {

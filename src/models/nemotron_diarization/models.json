@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "name": "nemotron_diarization",
+  "version": "0.1.0",
+  "models": [
+    {
+      "id": "nemotron-3-diarization",
+      "provider": "nemotron-diarization",
+      "license": "openmdw-1.1",
+      "description": "NVIDIA Nemotron 3 Diarization, safetensors",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--diarization-model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "nvidia/Nemotron-3-Diarization",
+            "revision": "52a432672732425e4c19765b9fec9b5810e6f4ba"
+          },
+          "include": [
+            "config.json",
+            "model.safetensors",
+            "processor_config.json"
+          ]
+        }
+      ]
+    }
+  ]
+}
