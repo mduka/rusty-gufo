@@ -5,9 +5,12 @@
 //! finish reports the text it added. Its passes take turns with other
 //! utterances at the model's gate.
 
+use gufo_ext_asr::{TranscriptionSegment, TranscriptionWord};
+
 use crate::config::Config;
 use crate::model::{Error, Model, Utterance};
 use crate::resampler::Resampler;
+use crate::times::{frame_seconds, timed_rows};
 
 /// The model's sample rate (`kRate`).
 pub const RATE: u32 = 16_000;
@@ -34,6 +37,7 @@ pub type TextDelta<'a> = &'a mut dyn FnMut(&str) -> bool;
 
 /// One live utterance (`Live`).
 pub struct Live<'m> {
+    config: &'m Config,
     resampler: Resampler,
     utterance: Utterance<'m>,
     /// The transcript reported so far.
@@ -52,7 +56,7 @@ impl<'m> Live<'m> {
             config.default_prompt,
             SHORT_PASS_FRAMES,
         )?;
-        Ok(Self { resampler, utterance, text: String::new() })
+        Ok(Self { config, resampler, utterance, text: String::new() })
     }
 
     /// Appends mono samples and transcribes every chunk they complete;
@@ -77,6 +81,13 @@ impl<'m> Live<'m> {
     /// The transcript reported so far.
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// The words and segments of the transcript so far (only in rusty-gufo);
+    /// until the finish the last word may still grow.
+    pub fn timed(&self) -> (Vec<TranscriptionWord>, Vec<TranscriptionSegment>) {
+        let duration = self.utterance.samples() as f64 / f64::from(RATE);
+        timed_rows(self.utterance.text(), frame_seconds(self.config), duration)
     }
 
     /// The utterance (token IDs, counts and timings).

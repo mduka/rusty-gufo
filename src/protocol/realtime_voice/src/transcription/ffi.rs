@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::ptr::NonNull;
 
+pub use super::segments::Segment;
 use super::{Call, Failure, Handle, Host, OnText, Session};
 
 /// A detector event: speech started or stopped at stream `sample`, at
@@ -74,6 +75,12 @@ pub trait TranscriptionHost {
         samples: &[f32],
         events: &mut Vec<GufoRealtimeVadEvent>,
     ) -> bool;
+    /// The item's segments with speakers that the last call of
+    /// [`Self::live_push`], [`Self::live_finish`] or [`Self::transcribe`]
+    /// completed (only in rusty-gufo).
+    fn segments(&self) -> Vec<Segment> {
+        Vec::new()
+    }
 }
 
 /// Objects behind handles: a handle is its slot's index plus one.
@@ -183,6 +190,10 @@ impl<H: TranscriptionHost> Host for Adapter<H> {
 
     fn vad_free(&self, vad: Handle) {
         self.vads.free(vad);
+    }
+
+    fn segments(&self) -> Vec<Segment> {
+        self.host.segments()
     }
 }
 

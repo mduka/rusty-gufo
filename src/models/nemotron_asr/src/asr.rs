@@ -21,8 +21,8 @@ use std::time::Instant;
 use gufo_audio_decode::{AudioLimits, Formats, decode_audio, resample};
 use gufo_ext_asr::{
     AsrInfo, AsrModel, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, TextDelta,
-    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
-    TranscriptionTimestampSource, TranscriptionTimings,
+    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionSegment,
+    TranscriptionTimestampSource, TranscriptionTimings, TranscriptionWord,
 };
 
 use crate::config::Config;
@@ -224,5 +224,9 @@ impl LiveTranscription for LiveSession<'_> {
 
     fn text(&self) -> &str {
         self.0.text()
+    }
+
+    fn timed(&self) -> (Vec<TranscriptionWord>, Vec<TranscriptionSegment>) {
+        self.0.timed()
     }
 }

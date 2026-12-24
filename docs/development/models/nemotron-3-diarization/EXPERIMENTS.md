@@ -16,5 +16,7 @@ into the speaker before when two turns follow without a pause.
 - A masked transcription per active speaker (`masked_asr` of NVIDIA's
   integration guide), which would give words said at the same time to both
   speakers.
-- Speakers in live transcriptions, from the low-latency windows
-  `Session` already runs.
+- Bigger windows for the items of a realtime session that are transcribed
+  after their commit. They run the low-latency windows of the session's one
+  stream, about 10 ms per 0.72 s of audio, where a whole recording takes 27 s
+  at a time ([speed](../../../PERFORMANCE.md#nemotron-3-diarization)).

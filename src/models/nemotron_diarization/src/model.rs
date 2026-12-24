@@ -24,8 +24,6 @@ use gufo_nemotron_diarization_kernels as k;
 use crate::cache::SpeakerCache;
 use crate::config::{self, Config, Windows};
 
-/// Idle pass buffers a model keeps for reuse.
-const POOLED_DEVICES: usize = 2;
 /// Columns of the classifier's product: the matrix cores need a multiple of
 /// 16, so the speakers' rows are padded with zeros.
 const LOGIT_COLUMNS: usize = 16;
@@ -201,15 +199,17 @@ fn load_weights(config: &Config, root: &Path, rows: usize, stream: &Stream) -> R
     Ok(weights)
 }
 
-/// The loaded checkpoint. Sessions share it; each has its own buffers and
-/// speaker cache.
+/// The loaded checkpoint. Sessions share it and its pass buffers; each has
+/// its own speaker cache, in host memory.
 pub struct Model {
     config: Config,
     weights: Weights,
     /// Encoder rows of a pass at most, over all windows.
     rows: usize,
-    pool: Mutex<Vec<PassDevice>>,
-    /// One pass computes at a time, in the order sessions ask.
+    /// The buffers of the one pass that computes at a time; `None` during it
+    /// and after a failed one.
+    device: Mutex<Option<PassDevice>>,
+    /// Passes compute in the order sessions ask.
     gate: CancellableGate,
 }
 
@@ -229,21 +229,47 @@ impl Model {
             .fold(config.pass_rows(&config.offline), usize::max);
         let stream = Stream::new()?;
         let weights = load_weights(&config, root, rows, &stream)?;
-        Ok(Self {
-            config,
-            weights,
-            rows,
-            pool: Mutex::new(Vec::new()),
-            gate: CancellableGate::default(),
-        })
+        let device = Mutex::new(Some(PassDevice::new(&config, rows)?));
+        Ok(Self { config, weights, rows, device, gate: CancellableGate::default() })
     }
 
     pub fn config(&self) -> &Config {
         &self.config
     }
 
-    fn lock_pool(&self) -> MutexGuard<'_, Vec<PassDevice>> {
-        self.pool.lock().unwrap_or_else(|e| e.into_inner())
+    fn device(&self) -> MutexGuard<'_, Option<PassDevice>> {
+        self.device.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `work` with the pass buffers when it is the caller's turn, and
+    /// adds the time it took to `compute_ms`.
+    fn on_device<T>(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        compute_ms: &mut f64,
+        work: impl FnOnce(&mut PassDevice) -> Result<T>,
+    ) -> Result<T> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let _lease = match self.gate.acquire(cancelled) {
+            Ok(lease) => lease,
+            Err(_) if cancelled() => return Err(Error::Cancelled),
+            Err(error) => return Err(failed(error)),
+        };
+        let taken = self.device().take();
+        let mut device = match taken {
+            Some(device) => device,
+            None => PassDevice::new(&self.config, self.rows)?,
+        };
+        let begin = Instant::now();
+        let result = work(&mut device);
+        *compute_ms += since(begin);
+        // After a failure the stream may be broken: the buffers are dropped.
+        if result.is_ok() {
+            *self.device() = Some(device);
+        }
+        result
     }
 
     /// The speaker probabilities `[frames][speakers]` of a whole recording,
@@ -533,8 +559,18 @@ impl PassDevice {
     }
 }
 
+/// The speakers a [`Session`] has heard: what tells them apart, in host
+/// memory (about 1 MB). Sessions started from it know them and give them the
+/// same places; it does not change with them.
+#[derive(Debug, Clone)]
+pub struct Speakers {
+    windows: Windows,
+    cache: SpeakerCache,
+}
+
 /// One recording or stream. Feeding the same samples in any split gives the
-/// same probabilities.
+/// same probabilities. A copy goes on from the same audio by itself.
+#[derive(Clone)]
 pub struct Session<'m> {
     model: &'m Model,
     windows: Windows,
@@ -545,7 +581,6 @@ pub struct Session<'m> {
     embeds: Vec<f32>,
     cache: SpeakerCache,
     probabilities: Vec<f32>,
-    device: Option<PassDevice>,
     passes: usize,
     compute_ms: f64,
     finished: bool,
@@ -555,27 +590,40 @@ impl<'m> Session<'m> {
     /// `windows` is one of the model's configuration.
     pub fn new(model: &'m Model, windows: Windows) -> Result<Self> {
         let config = &model.config;
+        let cache = SpeakerCache::new(&config.cache, &windows, config.encoder.hidden);
+        Self::with_speakers(model, &Speakers { windows, cache })
+    }
+
+    /// A new recording or stream in which `speakers` are known, with the
+    /// windows they were heard with. They come from a session of this
+    /// checkpoint.
+    pub fn with_speakers(model: &'m Model, speakers: &Speakers) -> Result<Self> {
+        let config = &model.config;
+        let Speakers { windows, ref cache } = *speakers;
         if windows.chunk == 0 || config.pass_rows(&windows) > model.rows {
             return Err(failed("unsupported windows"));
         }
-        let pooled = model.lock_pool().pop();
-        let device = match pooled {
-            Some(device) => device,
-            None => PassDevice::new(config, model.rows)?,
-        };
+        if !cache.fits(&config.cache, config.encoder.hidden) {
+            return Err(failed("the speakers were heard by another model"));
+        }
         Ok(Self {
             model,
             windows,
             features: FeatureStream::new(&config.features, config.encoder.mel_bins)?,
             mel: Vec::new(),
             embeds: Vec::new(),
-            cache: SpeakerCache::new(&config.cache, &windows, config.encoder.hidden),
+            cache: cache.clone(),
             probabilities: Vec::new(),
-            device: Some(device),
             passes: 0,
             compute_ms: 0.0,
             finished: false,
         })
+    }
+
+    /// The speakers in the audio of the passes so far, after
+    /// [`Self::finish`] in all of it.
+    pub fn speakers(&self) -> Speakers {
+        Speakers { windows: self.windows, cache: self.cache.clone() }
     }
 
     /// The speaker probabilities so far, `[frames][speakers]`, a frame per
@@ -617,9 +665,12 @@ impl<'m> Session<'m> {
         let total = self.features.frames_for(self.features.samples());
         self.features.flush(total, &mut self.mel);
         let e = &self.model.config.encoder;
-        self.mel.resize(self.mel.len().next_multiple_of(e.stacking * e.mel_bins), 0.0);
+        let filled = self.mel.len().next_multiple_of(e.stacking * e.mel_bins);
+        let padding = (filled - self.mel.len()) / e.mel_bins;
+        self.mel.resize(filled, 0.0);
         self.run(true, cancelled)?;
-        self.probabilities.truncate(total * self.model.config.speakers());
+        let frames = self.probabilities.len() - padding * self.model.config.speakers();
+        self.probabilities.truncate(frames);
         Ok(())
     }
 
@@ -641,48 +692,23 @@ impl<'m> Session<'m> {
         }
     }
 
-    /// Runs `work` with the pass buffers when it is this session's turn.
-    fn on_device<T>(
-        &mut self,
-        cancelled: &dyn Fn() -> bool,
-        work: impl FnOnce(&mut Self, &mut PassDevice) -> Result<T>,
-    ) -> Result<T> {
-        if cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let model = self.model;
-        let _lease = match model.gate.acquire(cancelled) {
-            Ok(lease) => lease,
-            Err(_) if cancelled() => return Err(Error::Cancelled),
-            Err(error) => return Err(failed(error)),
-        };
-        let mut device = self.device.take().ok_or_else(|| failed("the session failed before"))?;
-        let begin = Instant::now();
-        let result = work(self, &mut device);
-        self.compute_ms += since(begin);
-        // After a failure the stream may be broken: the buffers are dropped.
-        if result.is_ok() {
-            self.device = Some(device);
-        }
-        result
-    }
-
     /// Projects the whole stacked mel frames pending.
     fn embed(&mut self, cancelled: &dyn Fn() -> bool) -> Result<()> {
-        let e = &self.model.config.encoder;
+        let model = self.model;
+        let e = &model.config.encoder;
         let width = e.stacking * e.mel_bins;
         let whole = self.mel.len() / width * width;
         if whole == 0 {
             return Ok(());
         }
-        let rows = self.model.rows;
-        self.on_device(cancelled, |session, device| {
-            let model = session.model;
-            for block in session.mel[..whole].chunks(rows * width) {
-                session.embeds.extend(device.embed(&model.config, &model.weights, block)?);
+        let embeds = model.on_device(cancelled, &mut self.compute_ms, |device| {
+            let mut embeds = Vec::with_capacity(whole / width * e.hidden);
+            for block in self.mel[..whole].chunks(model.rows * width) {
+                embeds.extend(device.embed(&model.config, &model.weights, block)?);
             }
-            Ok(())
+            Ok(embeds)
         })?;
+        self.embeds.extend(embeds);
         self.mel.drain(..whole);
         Ok(())
     }
@@ -695,9 +721,9 @@ impl<'m> Session<'m> {
         let hidden = config.encoder.hidden;
         let factor = config.encoder.stacking;
         let speakers = config.speakers();
-        let logits = self.on_device(cancelled, |session, device| {
-            let [cache, fifo] = session.cache.rows();
-            let parts = [cache, fifo, &session.embeds[..rows * hidden]];
+        let [cache, fifo] = self.cache.rows();
+        let parts = [cache, fifo, &self.embeds[..rows * hidden]];
+        let logits = model.on_device(cancelled, &mut self.compute_ms, |device| {
             device.run(config, &model.weights, &parts)
         })?;
         self.passes += 1;
@@ -725,17 +751,5 @@ impl<'m> Session<'m> {
         self.cache.update(&self.embeds[..chunk * hidden], &pooled, &model.weights.silence);
         self.probabilities.extend_from_slice(&probabilities[before * factor * speakers..]);
         Ok(())
-    }
-}
-
-impl Drop for Session<'_> {
-    fn drop(&mut self) {
-        let Some(device) = self.device.take() else {
-            return;
-        };
-        let mut pool = self.model.lock_pool();
-        if pool.len() < POOLED_DEVICES {
-            pool.push(device);
-        }
     }
 }

@@ -49,6 +49,12 @@ impl SpeakerCache {
         }
     }
 
+    /// Whether a model with this policy and encoder width can go on from the
+    /// cache.
+    pub fn fits(&self, policy: &CachePolicy, hidden: usize) -> bool {
+        self.policy == *policy && self.hidden == hidden
+    }
+
     /// Frames before the chunk in a pass.
     pub fn frames(&self) -> usize {
         (self.embeds.len() + self.fifo.len()) / self.hidden
@@ -218,6 +224,8 @@ mod tests {
         assert_eq!(cache.rows()[1], [8.0, 9.0, 10.0, 11.0]);
         assert_eq!(cache.frames(), 12);
         assert!(!cache.compressed);
+        assert!(cache.fits(&policy(), 1) && !cache.fits(&policy(), 2));
+        assert!(!cache.fits(&CachePolicy { length: 9, ..policy() }, 1));
     }
 
     #[test]

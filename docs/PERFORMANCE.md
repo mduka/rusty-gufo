@@ -149,6 +149,18 @@ features on the CPU: for the long recording's transcript they took 0.11 s in
 the first requests and 0.34 s in the later ones, those with speakers among
 them. Both models together take 1.9 GB of GPU memory.
 
+In a live session the model takes about 15 ms per second of audio, and the
+transcript follows the commit of a 10 s utterance, sent at five times real
+time, after 19 ms instead of 16 ms. Utterances transcribed after their commit
+wait for the speakers, from the first audio, sent without a pause, to the
+transcript (medians):
+
+| Utterance | Transcript | With speakers |
+| --- | --- | --- |
+| 5 s | 36 ms | 75 ms |
+| 33.5 s | 0.17 s | 0.52 s |
+| 120 s, the longest | 0.57 s | 2.30 s |
+
 ## Qwen3-TTS
 
 The 1.7B models, streamed, seed 42, `max_new_tokens` 64 (5.12 s of audio) of

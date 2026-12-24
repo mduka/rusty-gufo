@@ -10,6 +10,8 @@ GUFO_NEMOTRON_DIARIZATION_MODEL=models/Nemotron-3-Diarization \
   cargo test --profile gpu-test -p gufo-nemotron-diarization --features gpu,models
 cargo test -p gufo-serve --lib speakers                           # words to speakers
 cargo test -p gufo-serve --test asr_speakers                      # diarized_json over a fake model
+cargo test -p gufo-serve --test audio_websocket                   # realtime segments over fake models
+cargo test -p gufo-realtime-voice segments                        # the segment events of a session
 ```
 
 - `host`: the released checkpoint's configuration is supported and others
@@ -21,11 +23,20 @@ cargo test -p gufo-serve --test asr_speakers                      # diarized_jso
   transformers (mean difference below 1e-3, none above 0.1, at most 4 of
   26,800 decisions at the threshold 0.5 on the other side); the speakers
   found are the clips' and nobody else; a stream gives the same bits in any
-  split; audio shorter than a frame, silence and cancellation.
+  split; a live stream goes on with the same bits after its rest was asked
+  for; sessions started from the speakers another one heard
+  (`Session::with_speakers`) give both voices the places they had there,
+  alone and in any order, and leave that state as it is; audio shorter than
+  a frame, silence and cancellation.
 - `speakers` and `asr_speakers` (gufo-serve): which speaker a word gets,
   where segments split, which formats run the model, the buffered and
   streamed answers, silence, failures and the refusal of a model without
-  word times.
+  word times. In 200 random conversations the segments a live item sends
+  bit by bit are those of the whole item, and none is taken back.
+- `audio_websocket` and `segments`: which segments come before the commit
+  and which after it, labels and ids over several items of a connection,
+  items transcribed after their commit, and a session that goes on without
+  speakers when the diarization model fails.
 - The kernel crate's extents test probes every launcher of `launch.toml`.
 
 ## The reference
@@ -53,6 +64,16 @@ on the repository's English and German clips put one after the other:
   `verbose_json` names no speakers.
 - With Qwen3-ASR `gufo serve asr --diarization-model` refuses to start, as
   that model times no words.
+
+Over `/v1/realtime`, the 33.5 s recording:
+
+- Fed as one utterance at twice real time: two speakers, all 8 segments with
+  the right one, 7 of them before the commit, 1.3 to 3.2 s of audio after
+  their last word. The transcript is the one without a diarization model.
+- As four utterances and with server turn detection (five turns, three of
+  them with both voices), live and transcribed after the commit (`language`
+  `de`): both voices keep their labels in every turn.
+- `gufo transcribe --live` prints the same segments.
 
 Not checked: more than two speakers, people talking at the same time, and
 recordings with noise or distant microphones. The clips have two clean

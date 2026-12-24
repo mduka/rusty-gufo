@@ -47,26 +47,33 @@ curl -s localhost:8080/v1/audio/transcriptions \
 ```
 
 `gufo transcribe --diarization-model DIR` prints a line per turn,
-`A: ...`, and `--format json` reports the labelled words and segments.
+`A: ...`, and `--format json` reports the labelled words and segments; with
+`--live` the segments come while the recording is fed. Realtime sessions
+(`/v1/realtime?intent=transcription`) send each segment with its speaker as
+an event ([server](../../SERVER.md#other-model-services)).
 
 - The speech recognition model has to time its words, so the option works with
   [Nemotron 3.5 ASR](../nemotron-3.5-asr/README.md) and is refused with
   Qwen3-ASR.
 - Speakers are anonymous: `A` is the first to say a word, `B` the second and
-  so on. The labels hold within one recording.
+  so on. The labels hold within one recording or one realtime connection.
 - Each word goes to one speaker, the likeliest given its neighbours, so that a
   short doubt inside a sentence does not change the speaker. A segment ends
   with a sentence, a pause of two seconds or a change of the speaker.
 - The model runs over whole recordings, 27 s of new audio at a time, after
-  the transcription, for `response_format=diarized_json` only
-  ([server](../../SERVER.md#other-model-services)).
+  the transcription, for `response_format=diarized_json` only.
+- Realtime sessions and `--live` use the model's low-latency windows: 0.72 s
+  of new audio at a time, decided at most 1.04 s after it is heard. A
+  segment is reported once the next one has begun, or with the end of the
+  utterance, and doesn't change afterwards.
 
 ## Known limits
 
 - **Speech at the same time:** the diarization model hears both speakers, but
   the transcript is one stream of words, so one of them gets the words that
   were recognized and what the other said may be missing.
-- Realtime sessions and `gufo transcribe --live` have no speaker labels.
+- In realtime sessions the first words of a voice are judged before the
+  model has heard more of it, so a recording labelled as a whole can differ.
 - At most eight speakers; the model gives a ninth the place of another.
 - Tested on Strix Halo (`gfx1151`) only.
 

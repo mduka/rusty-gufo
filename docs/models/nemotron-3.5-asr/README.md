@@ -66,8 +66,8 @@ live transcription and prints the text as it arrives.
   (`timestamp_granularities[]` selects one kind). A word lasts from the
   encoder frame that emitted its first token to the end of its last token's,
   in steps of 80 ms. The Gufo extension reports no times.
-- `response_format=diarized_json` labels the segments with speakers when
-  `--diarization-model` names
+- `response_format=diarized_json`, realtime sessions and `gufo transcribe`
+  label the segments with speakers when `--diarization-model` names
   [Nemotron 3 Diarization](../nemotron-3-diarization/README.md).
 - The server decodes uploads as for every ASR model, as Gufo does: WAV,
   FLAC, MP3, Ogg (Vorbis or Opus), WebM (Vorbis or Opus), M4A/MP4 (AAC, ALAC

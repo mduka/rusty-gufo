@@ -264,6 +264,15 @@ pub trait LiveTranscription {
     fn finish(&mut self, on_text: TextDelta<'_>) -> Result<bool, String>;
     /// The transcript reported so far.
     fn text(&self) -> &str;
+    /// The words and segments of [`Self::text`], as
+    /// [`TranscriptionResult::words`] and [`TranscriptionResult::segments`],
+    /// in seconds from the beginning of the stream. Until
+    /// [`Self::finish`] the last word may still grow; the others stay as
+    /// they are. Empty for a model that does not time words
+    /// ([`AsrInfo::times_words`]). Only in rusty-gufo.
+    fn timed(&self) -> (Vec<TranscriptionWord>, Vec<TranscriptionSegment>) {
+        (Vec::new(), Vec::new())
+    }
 }
 
 /// How a live transcription stream is opened (`LiveTranscriptionOptions`).
@@ -342,8 +351,9 @@ pub struct AsrInfo {
     /// Qwen3-ASR per audio chunk, Nemotron ASR per encoder pass in arrival
     /// order. Otherwise the host admits one request at a time.
     pub concurrent: bool,
-    /// The model times the words of offline transcriptions
-    /// ([`TranscriptionResult::words`]), which speaker labels from a
+    /// The model times the words of its transcriptions, offline
+    /// ([`TranscriptionResult::words`]) and live
+    /// ([`LiveTranscription::timed`]), which speaker labels from a
     /// [`Diarizer`] need (only in rusty-gufo).
     pub times_words: bool,
 }
@@ -374,6 +384,25 @@ pub trait Diarizer: Send + Sync {
         pcm16k: &[f32],
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SpeakerActivity, String>;
+
+    /// The speakers of a stream of mono audio at `rate` Hz while it arrives.
+    fn live(&self, rate: u32) -> Result<Box<dyn LiveDiarization + '_>, String>;
+}
+
+/// Who talks when in one audio stream ([`Diarizer::live`]).
+pub trait LiveDiarization {
+    /// Appends samples and returns the activity of the frames they decide,
+    /// which follow those of the calls before. A frame is decided once the
+    /// model has heard some audio after it.
+    fn push(
+        &mut self,
+        samples: &[f32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<SpeakerActivity, String>;
+
+    /// The activity of the frames not decided yet, as if the stream ended
+    /// here. The stream itself goes on as before.
+    fn rest(&self, is_cancelled: &dyn Fn() -> bool) -> Result<SpeakerActivity, String>;
 }
 
 /// A loaded speech recognition model (`AsrRunner`). Requests may come from

@@ -6,6 +6,8 @@
 
 mod config;
 pub mod ffi;
+// rusty-gufo: segments with speakers.
+mod segments;
 #[cfg(test)]
 mod tests;
 mod turns;
@@ -61,6 +63,11 @@ pub(crate) trait Host {
     /// Appends the detector's events and returns whether speech continues.
     fn vad_push(&self, vad: Handle, samples: &[f32], events: &mut Vec<VadEvent>) -> bool;
     fn vad_free(&self, vad: Handle);
+    // rusty-gufo: segments with speakers.
+    /// The item's segments the last runner call completed.
+    fn segments(&self) -> Vec<segments::Segment> {
+        Vec::new()
+    }
 }
 
 /// How handling a client event ends early.
@@ -254,6 +261,8 @@ impl<H: Host> Session<H> {
         if host.cancelled() {
             return Err(Stop::Closed);
         }
+        // rusty-gufo: segments with speakers.
+        self.send_segments(&item)?;
         let place = [("item_id", text(&item)), ("content_index", num_i64(0))];
         let (done, outcome) = match result {
             Ok(transcript) => {

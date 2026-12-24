@@ -10,9 +10,13 @@ Notable user-facing changes are recorded here. Versions follow
   `response_format=diarized_json` then returns the segments of up to eight
   speakers, `A`, `B` and so on, buffered or streamed; `gufo transcribe
   --diarization-model DIR` prints a line per turn and reports the labels
-  with `--format json` (`gufo model install nemotron-3-diarization`). Words
-  said at the same time stay with one speaker, and realtime sessions have no
-  labels ([Nemotron 3 Diarization](docs/models/nemotron-3-diarization/README.md)).
+  with `--format json` (`gufo model install nemotron-3-diarization`).
+  Realtime transcription sessions send
+  `conversation.item.input_audio_transcription.segment` events with one label
+  per speaker for the whole connection, live sessions while audio still
+  arrives, and `gufo transcribe --live` prints its text the same way. Words
+  said at the same time stay with one speaker
+  ([Nemotron 3 Diarization](docs/models/nemotron-3-diarization/README.md)).
 * Nemotron 3.5 ASR reports when each word and each sentence is said:
   `verbose_json` has `segments` and `words` with `native` times, where it
   had `segments: []` and no `words`, and so has `gufo transcribe --format

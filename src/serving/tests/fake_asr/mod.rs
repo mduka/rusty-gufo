@@ -7,8 +7,9 @@
 #![allow(dead_code)]
 
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, Diarizer, LiveTranscriber, LiveTranscription, LiveTranscriptionOptions,
-    SpeakerActivity, TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    AsrInfo, AsrModel, Diarizer, LiveDiarization, LiveTranscriber, LiveTranscription,
+    LiveTranscriptionOptions, SpeakerActivity, TextSink, TranscriptionError, TranscriptionRequest,
+    TranscriptionResult,
 };
 
 type Live = Box<
@@ -67,6 +68,48 @@ where
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SpeakerActivity, String> {
         (self.0)(pcm16k, is_cancelled)
+    }
+
+    fn live(&self, rate: u32) -> Result<Box<dyn LiveDiarization + '_>, String> {
+        Ok(Box::new(FakeActivity { diarize: &self.0, rate, samples: Vec::new(), decided: 0 }))
+    }
+}
+
+/// The activity of all samples so far, a frame decided once the audio goes on
+/// for [`LATER`] seconds.
+struct FakeActivity<'a, F> {
+    diarize: &'a F,
+    rate: u32,
+    samples: Vec<f32>,
+    /// Probabilities decided.
+    decided: usize,
+}
+
+/// Audio a live diarization model hears after a frame before it decides it.
+pub const LATER: f64 = 1.0;
+
+impl<F> LiveDiarization for FakeActivity<'_, F>
+where
+    F: Fn(&[f32], &dyn Fn() -> bool) -> Result<SpeakerActivity, String> + Send + Sync,
+{
+    fn push(
+        &mut self,
+        samples: &[f32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<SpeakerActivity, String> {
+        self.samples.extend_from_slice(samples);
+        let mut rest = self.rest(is_cancelled)?;
+        let seconds = self.samples.len() as f64 / f64::from(self.rate) - LATER;
+        let frames = (seconds.max(0.0) / rest.frame_seconds) as usize;
+        rest.probabilities.truncate((frames * rest.speakers).saturating_sub(self.decided));
+        self.decided += rest.probabilities.len();
+        Ok(rest)
+    }
+
+    fn rest(&self, is_cancelled: &dyn Fn() -> bool) -> Result<SpeakerActivity, String> {
+        let mut activity = (self.diarize)(&self.samples, is_cancelled)?;
+        activity.probabilities.drain(..self.decided);
+        Ok(activity)
     }
 }
 
@@ -165,4 +208,23 @@ pub fn declared(
     + 'static,
 ) -> Box<dyn AsrModel> {
     fake(info, transcribe, None)
+}
+
+/// A model that declares `info` and has live transcriptions from `live`.
+pub fn declared_live(
+    info: AsrInfo,
+    transcribe: impl Fn(
+        &TranscriptionRequest,
+        Option<TextSink<'_>>,
+        &dyn Fn() -> bool,
+    ) -> Result<TranscriptionResult, TranscriptionError>
+    + Send
+    + Sync
+    + 'static,
+    live: impl Fn(LiveTranscriptionOptions<'_>) -> Result<Box<dyn LiveTranscription>, String>
+    + Send
+    + Sync
+    + 'static,
+) -> Box<dyn AsrModel> {
+    fake(info, transcribe, Some(Box::new(live)))
 }

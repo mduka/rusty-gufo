@@ -1,11 +1,15 @@
 //! Speaker labels from a diarization model beside the speech recognition
 //! model (only in rusty-gufo): each word goes to the speaker who talks while
-//! the model hears it, and segments end where the speaker changes.
+//! the model hears it, and segments end where the speaker changes. For a
+//! whole transcription ([`diarize`]) and for the items of a realtime session
+//! while their audio arrives ([`LiveSpeakers`]).
 
+use std::ops::Range;
 use std::time::Instant;
 
 use gufo_ext_asr::{
-    Diarizer, SpeakerActivity, TranscriptionResult, TranscriptionSegment, TranscriptionWord,
+    Diarizer, LiveDiarization, SpeakerActivity, TranscriptionResult, TranscriptionSegment,
+    TranscriptionWord,
 };
 
 /// The probability above which a frame is speech of a speaker.
@@ -38,55 +42,88 @@ pub fn diarize(
     Ok(())
 }
 
-/// Labels the words of `result` with the speakers of `activity`, A for the
-/// first to say a word, B for the second and so on, and splits its segments
-/// where the speaker changes. Nothing is labelled when nobody talks.
+/// Labels the words of `result` with the speakers of `activity` and splits
+/// its segments where the speaker changes. Nothing is labelled when nobody
+/// talks.
 pub fn label_speakers(result: &mut TranscriptionResult, activity: &SpeakerActivity) {
-    let Some(speakers) = assign(&result.words, activity) else {
+    let talking = talking(&activity.probabilities, activity.speakers);
+    let Some(assigned) = assign(&result.words, 0.0, activity, &talking, None) else {
         return;
     };
-    let mut order: Vec<usize> = Vec::new();
-    for (word, speaker) in result.words.iter_mut().zip(speakers) {
-        let place = order.iter().position(|&known| known == speaker).unwrap_or_else(|| {
-            order.push(speaker);
-            order.len() - 1
-        });
-        word.speaker = Some(label(place));
+    let speakers: Vec<_> = assigned.speakers.into_iter().map(Some).collect();
+    let mut labels = Labels::default();
+    for (word, &speaker) in result.words.iter_mut().zip(&speakers) {
+        word.speaker = speaker.map(|speaker| labels.of(speaker));
     }
     // Without the words' places in the transcript there are no segments: the
     // labelled words then stand for themselves.
-    result.segments = segments(result).unwrap_or_default();
+    let pieces = pieces(&result.text, &result.words, &result.segments, &speakers);
+    result.segments = segments(&result.text, &result.words, &pieces.unwrap_or_default());
     result.segment_timestamp_source =
         result.word_timestamp_source.filter(|_| !result.segments.is_empty());
 }
 
-fn label(place: usize) -> String {
-    match u8::try_from(place) {
-        Ok(place @ 0..26) => char::from(b'A' + place).to_string(),
-        _ => format!("S{}", place + 1),
+/// The speakers with a label: A for the first to say a word, B for the
+/// second and so on.
+#[derive(Debug, Default)]
+struct Labels(Vec<usize>);
+
+impl Labels {
+    fn of(&mut self, speaker: usize) -> String {
+        let place = self.0.iter().position(|&known| known == speaker).unwrap_or_else(|| {
+            self.0.push(speaker);
+            self.0.len() - 1
+        });
+        match u8::try_from(place) {
+            Ok(place @ 0..26) => char::from(b'A' + place).to_string(),
+            _ => format!("S{}", place + 1),
+        }
     }
 }
 
-/// The speaker of each word: of all sequences the most likely one, with a
-/// cost for each change. `None` when no speaker ever talks.
-fn assign(words: &[TranscriptionWord], activity: &SpeakerActivity) -> Option<Vec<usize>> {
-    let &SpeakerActivity { frame_seconds, speakers, ref probabilities } = activity;
-    let frames = probabilities.len().checked_div(speakers)?;
-    let talking: Vec<usize> = (0..speakers)
+#[derive(Debug)]
+struct Assigned {
+    /// The speaker of each word.
+    speakers: Vec<usize>,
+    /// The first words, whose speakers no later word can change.
+    settled: usize,
+}
+
+/// The `speakers` who talk in frames of `probabilities`, in their order.
+fn talking(probabilities: &[f32], speakers: usize) -> Vec<usize> {
+    (0..speakers)
         .filter(|&speaker| {
             probabilities.iter().skip(speaker).step_by(speakers).any(|&p| p > SPEECH)
         })
-        .collect();
+        .collect()
+}
+
+/// The speaker of each word, one of those `talking`: of all sequences the
+/// most likely one, with a cost for each change. The words begin `shift`
+/// seconds later in `activity`, and follow one of the speaker `before`.
+/// `None` when no speaker ever talks.
+fn assign(
+    words: &[TranscriptionWord],
+    shift: f64,
+    activity: &SpeakerActivity,
+    talking: &[usize],
+    before: Option<usize>,
+) -> Option<Assigned> {
+    let &SpeakerActivity { frame_seconds, speakers, ref probabilities } = activity;
+    let frames = probabilities.len().checked_div(speakers).filter(|&frames| frames > 0)?;
     if talking.is_empty() {
         return None;
     }
     // Per word and speaker the cost of the best sequence up to it, and the
     // speaker of the word before in that sequence.
-    let mut costs = vec![0.0f64; talking.len()];
-    let mut before: Vec<Vec<usize>> = Vec::with_capacity(words.len());
+    let mut costs: Vec<f64> = talking
+        .iter()
+        .map(|&speaker| if before.is_none_or(|before| before == speaker) { 0.0 } else { CHANGE })
+        .collect();
+    let mut sequences: Vec<Vec<usize>> = Vec::with_capacity(words.len());
     for word in words {
-        let first = ((word.start / frame_seconds) as usize).min(frames - 1);
-        let end = ((word.end / frame_seconds).ceil() as usize).clamp(first + 1, frames);
+        let first = (((word.start + shift) / frame_seconds) as usize).min(frames - 1);
+        let end = (((word.end + shift) / frame_seconds).ceil() as usize).clamp(first + 1, frames);
         let best = lowest(&costs);
         let changed = costs[best] + CHANGE;
         let mut from = Vec::with_capacity(talking.len());
@@ -99,12 +136,21 @@ fn assign(words: &[TranscriptionWord], activity: &SpeakerActivity) -> Option<Vec
             let likely = (sum / (end - first) as f64).max(FLOOR);
             costs[place] = costs[place].min(changed) - likely.ln();
         }
-        before.push(from);
+        sequences.push(from);
     }
     let mut place = lowest(&costs);
-    let mut assigned = vec![0; words.len()];
-    for (speaker, from) in assigned.iter_mut().zip(&before).rev() {
-        *speaker = talking[place];
+    let mut assigned = Assigned { speakers: vec![0; words.len()], settled: 0 };
+    // The places at a word of the best sequences to each later one: where
+    // they meet, whatever follows leaves the words before as they are.
+    let mut open: Vec<usize> = (0..talking.len()).collect();
+    for (index, from) in sequences.iter().enumerate().rev() {
+        if assigned.settled == 0 && open.iter().all(|&other| other == open[0]) {
+            assigned.settled = index + 1;
+        }
+        for other in &mut open {
+            *other = from[*other];
+        }
+        assigned.speakers[index] = talking[place];
         place = from[place];
     }
     Some(assigned)
@@ -115,40 +161,220 @@ fn lowest(costs: &[f64]) -> usize {
     (1..costs.len()).fold(0, |best, place| if costs[place] < costs[best] { place } else { best })
 }
 
-/// The segments of labelled words: the model's own, also ended where the
-/// speaker changes. `None` when a word is not found in the transcript.
-fn segments(result: &TranscriptionResult) -> Option<Vec<TranscriptionSegment>> {
-    let text = result.text.as_str();
-    let mut starts = result.segments.iter().skip(1).map(|segment| segment.start).peekable();
+/// Words of one speaker without the end of a segment in between.
+#[derive(Debug, Default)]
+struct Piece {
+    /// Its bytes of the transcript, up to the next piece.
+    text: Range<usize>,
+    words: Range<usize>,
+    speaker: Option<usize>,
+    /// It begins where a segment of the model does.
+    segment: bool,
+}
+
+/// The model's `segments` of `words`, also ended where the speaker changes.
+/// `None` when a word is not found in `text`.
+fn pieces(
+    text: &str,
+    words: &[TranscriptionWord],
+    segments: &[TranscriptionSegment],
+    speakers: &[Option<usize>],
+) -> Option<Vec<Piece>> {
+    let mut starts = segments.iter().map(|segment| segment.start).peekable();
     let mut at = 0;
-    // Each segment's words and the place of its first in the transcript.
-    let mut open: Vec<(usize, &[TranscriptionWord])> = Vec::new();
-    for (index, word) in result.words.iter().enumerate() {
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (index, (word, &speaker)) in words.iter().zip(speakers).enumerate() {
         let begin = at + text[at..].find(&word.text)?;
         at = begin + word.text.len();
-        let mut ended = false;
+        let mut segment = false;
         while starts.next_if(|&start| word.start >= start).is_some() {
-            ended = true;
+            segment = true;
         }
-        match open.last_mut() {
-            Some((_, words)) if !ended && words[0].speaker == word.speaker => {
-                *words = &result.words[index - words.len()..=index];
+        match pieces.last_mut() {
+            Some(piece) if !segment && piece.speaker == speaker => piece.words.end = index + 1,
+            last => {
+                if let Some(piece) = last {
+                    piece.text.end = begin;
+                }
+                pieces.push(Piece {
+                    text: begin..text.len(),
+                    words: index..index + 1,
+                    speaker,
+                    segment,
+                });
             }
-            _ => open.push((begin, &result.words[index..=index])),
         }
     }
-    let ends = open.iter().skip(1).map(|&(begin, _)| begin).chain([text.len()]);
-    Some(
-        open.iter()
-            .zip(ends)
-            .map(|(&(begin, words), end)| TranscriptionSegment {
+    Some(pieces)
+}
+
+/// The segments of `pieces`, with the speaker of their labelled words.
+fn segments(
+    text: &str,
+    words: &[TranscriptionWord],
+    pieces: &[Piece],
+) -> Vec<TranscriptionSegment> {
+    pieces
+        .iter()
+        .map(|piece| {
+            let words = &words[piece.words.clone()];
+            TranscriptionSegment {
                 start: words[0].start,
                 end: words[words.len() - 1].end,
-                text: text[begin..end].trim_end().to_owned(),
+                text: text[piece.text.clone()].trim_end().to_owned(),
                 speaker: words[0].speaker.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Speaker labels for the items of a realtime session, one after the other
+/// and each while its audio arrives. A speaker keeps their label for the
+/// whole session: the diarization model hears the items as one stream.
+pub struct LiveSpeakers<'a> {
+    stream: Box<dyn LiveDiarization + 'a>,
+    rate: u32,
+    labels: Labels,
+    /// Samples pushed and frames decided over all items.
+    samples: u64,
+    decided: usize,
+    item: Item,
+}
+
+/// The item being transcribed.
+#[derive(Default)]
+struct Item {
+    /// Where its audio begins in the stream, in seconds.
+    start: f64,
+    /// From the frame on that holds its beginning.
+    activity: SpeakerActivity,
+    /// The speakers who talk in it, in their order.
+    talking: Vec<usize>,
+    /// Its words in the segments returned so far, the end of their text and
+    /// the last one's speaker.
+    words: usize,
+    text: usize,
+    speaker: Option<usize>,
+}
+
+impl Item {
+    /// Appends frames that follow the stream's first `decided` ones, except
+    /// those of the items before.
+    fn hear(&mut self, heard: &SpeakerActivity, decided: usize) {
+        if heard.probabilities.is_empty() {
+            return;
+        }
+        let earlier =
+            self.first_frame(heard.frame_seconds).saturating_sub(decided) * heard.speakers;
+        self.activity.frame_seconds = heard.frame_seconds;
+        self.activity.speakers = heard.speakers;
+        let new = heard.probabilities.get(earlier..).unwrap_or_default();
+        self.activity.probabilities.extend(new);
+        self.talking.extend(talking(new, heard.speakers));
+        self.talking.sort_unstable();
+        self.talking.dedup();
+    }
+
+    /// The stream's frame that holds the item's beginning.
+    fn first_frame(&self, frame_seconds: f64) -> usize {
+        (self.start / frame_seconds) as usize
+    }
+}
+
+impl<'a> LiveSpeakers<'a> {
+    /// Labels for a session whose audio arrives at `rate` Hz.
+    pub fn new(diarizer: &'a dyn Diarizer, rate: u32) -> Result<Self, String> {
+        Ok(Self {
+            stream: diarizer.live(rate)?,
+            rate,
+            labels: Labels::default(),
+            samples: 0,
+            decided: 0,
+            item: Item::default(),
+        })
+    }
+
+    /// The samples from here on belong to a new item.
+    pub fn begin(&mut self) {
+        let start = self.samples as f64 / f64::from(self.rate);
+        self.item = Item { start, ..Item::default() };
+    }
+
+    /// Appends samples of the item.
+    pub fn push(&mut self, samples: &[f32], is_cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+        let heard = self.stream.push(samples, is_cancelled)?;
+        self.samples += samples.len() as u64;
+        self.item.hear(&heard, self.decided);
+        self.decided += heard.probabilities.len().checked_div(heard.speakers).unwrap_or(0);
+        Ok(())
+    }
+
+    /// The item's next segments, given its transcript so far with all its
+    /// words and the model's segments. While the item is not `finished`, only
+    /// those that later words leave as they are. Without anyone who talks
+    /// there are none.
+    pub fn segments(
+        &mut self,
+        text: &str,
+        (words, segments_of_model): (&[TranscriptionWord], &[TranscriptionSegment]),
+        finished: bool,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<TranscriptionSegment>, String> {
+        let words = &words[self.item.words.min(words.len())..];
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        if finished {
+            // The next item's audio decides these frames for good.
+            self.item.hear(&self.stream.rest(is_cancelled)?, self.decided);
+        }
+        let activity = &self.item.activity;
+        let shift = self.item.start
+            - self.item.first_frame(activity.frame_seconds) as f64 * activity.frame_seconds;
+        let ready = if finished {
+            words.len()
+        } else {
+            // The last word may still grow, and the model decides who said a
+            // word a little later than the word is recognized.
+            let frames = activity.probabilities.len().checked_div(activity.speakers).unwrap_or(0);
+            let heard = frames as f64 * activity.frame_seconds - shift;
+            words[..words.len() - 1].iter().take_while(|word| word.end <= heard).count()
+        };
+        let &Item { ref talking, speaker, .. } = &self.item;
+        let Some(assigned) = assign(&words[..ready], shift, activity, talking, speaker) else {
+            return Ok(Vec::new());
+        };
+        let settled = if finished { ready } else { assigned.settled };
+        let mut speakers = vec![None; words.len()];
+        for (speaker, assigned) in speakers.iter_mut().zip(&assigned.speakers[..settled]) {
+            *speaker = Some(*assigned);
+        }
+        let text = text.get(self.item.text..).unwrap_or_default();
+        let Some(mut pieces) = pieces(text, words, segments_of_model, &speakers) else {
+            return Ok(Vec::new());
+        };
+        // A piece is complete when the next one begins: with a segment of the
+        // model or a word of a known speaker.
+        let complete = (0..pieces.len())
+            .take_while(|&index| {
+                pieces[index].words.end <= settled
+                    && pieces
+                        .get(index + 1)
+                        .map_or(finished, |next| next.segment || next.words.start < settled)
             })
-            .collect(),
-    )
+            .count();
+        pieces.truncate(complete);
+        if let Some(last) = pieces.last() {
+            self.item.words += last.words.end;
+            self.item.text += last.text.end;
+            self.item.speaker = last.speaker;
+        }
+        let mut rows = segments(text, words, &pieces);
+        for (row, piece) in rows.iter_mut().zip(&pieces) {
+            row.speaker = piece.speaker.map(|speaker| self.labels.of(speaker));
+        }
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -265,5 +491,193 @@ mod tests {
         label_speakers(&mut other, &activity(1, &[&[0]]));
         assert!(other.segments.is_empty() && other.segment_timestamp_source.is_none());
         assert!(other.words.iter().all(|word| word.speaker.as_deref() == Some("A")));
+    }
+
+    /// A stream at 100 Hz whose samples name who talks, a bit per speaker;
+    /// frames of a tenth of a second, each decided a second after its end.
+    /// No two probabilities are equal, so that no two sequences are.
+    #[derive(Default)]
+    struct Stream {
+        samples: Vec<f32>,
+        decided: usize,
+    }
+
+    const RATE: u32 = 100;
+    /// Samples of a frame, and frames of a word.
+    const FRAME: usize = 10;
+    const WORD: usize = 5;
+
+    impl Stream {
+        fn from(&self, first: usize, end: usize) -> SpeakerActivity {
+            let frames =
+                self.samples.as_chunks::<FRAME>().0.iter().enumerate().take(end).skip(first);
+            let probability = |frame: usize, speaker: usize, talks: bool| {
+                let vary = ((frame * 3 + speaker) as f32 * 0.618_034).fract();
+                if talks { 0.6 + 0.35 * vary } else { 0.02 + 0.02 * vary }
+            };
+            let probabilities = frames.flat_map(|(index, frame)| {
+                let bits = frame[FRAME / 2] as u32;
+                [0, 1, 2].map(|speaker| probability(index, speaker, bits >> speaker & 1 == 1))
+            });
+            SpeakerActivity {
+                frame_seconds: 0.1,
+                speakers: 3,
+                probabilities: probabilities.collect(),
+            }
+        }
+    }
+
+    impl LiveDiarization for Stream {
+        fn push(
+            &mut self,
+            samples: &[f32],
+            is_cancelled: &dyn Fn() -> bool,
+        ) -> Result<SpeakerActivity, String> {
+            if is_cancelled() {
+                return Err("cancelled".into());
+            }
+            self.samples.extend_from_slice(samples);
+            let end = (self.samples.len() / FRAME).saturating_sub(10).max(self.decided);
+            let first = std::mem::replace(&mut self.decided, end);
+            Ok(self.from(first, end))
+        }
+
+        fn rest(&self, _: &dyn Fn() -> bool) -> Result<SpeakerActivity, String> {
+            Ok(self.from(self.decided, usize::MAX))
+        }
+    }
+
+    struct Streams;
+
+    impl Diarizer for Streams {
+        fn model_id(&self) -> &str {
+            "stream"
+        }
+
+        fn diarize(&self, _: &[f32], _: &dyn Fn() -> bool) -> Result<SpeakerActivity, String> {
+            Err("only live".into())
+        }
+
+        fn live(&self, rate: u32) -> Result<Box<dyn LiveDiarization + '_>, String> {
+            assert_eq!(rate, RATE);
+            Ok(Box::new(Stream::default()))
+        }
+    }
+
+    /// An item: half a second of audio per word, a speaker each; a word that
+    /// ends with a full stop ends a sentence.
+    fn item(words: &[(&str, u32)]) -> (Vec<f32>, TranscriptionResult) {
+        let audio = words.iter().flat_map(|&(_, bits)| [bits as f32; WORD * FRAME]).collect();
+        let place = |index: usize| index as f64 * 0.5;
+        let timed: Vec<_> = (0..words.len())
+            .map(|index| word(place(index), place(index + 1), words[index].0))
+            .collect();
+        let sentences =
+            (0..words.len()).filter(|&index| index == 0 || words[index - 1].0.ends_with('.'));
+        let text = words.iter().map(|(text, _)| *text).collect::<Vec<_>>().join(" ");
+        let starts: Vec<f64> = sentences.map(place).collect();
+        (audio, result(&text, timed, &starts))
+    }
+
+    /// The item with its first `words`, as a live transcription reports it.
+    fn first_words(result: &TranscriptionResult, words: usize) -> TranscriptionResult {
+        let texts: Vec<&str> = result.words[..words].iter().map(|w| w.text.as_str()).collect();
+        let end = result.words[..words].last().map_or(0.0, |word| word.end);
+        TranscriptionResult {
+            text: texts.join(" "),
+            words: result.words[..words].to_vec(),
+            segments: result.segments.iter().filter(|s| s.start < end).cloned().collect(),
+            ..result.clone()
+        }
+    }
+
+    /// Transcribes an item live, a word recognized with its audio, and
+    /// returns its segments with the words there were when each came.
+    fn live(
+        speakers: &mut LiveSpeakers<'_>,
+        words: &[(&str, u32)],
+    ) -> Vec<(usize, TranscriptionSegment)> {
+        let (audio, result) = item(words);
+        let mut rows = Vec::new();
+        speakers.begin();
+        for (index, samples) in audio.chunks(WORD * FRAME).enumerate() {
+            speakers.push(samples, &|| false).unwrap();
+            let now = first_words(&result, index + 1);
+            let timed = (&now.words[..], &now.segments[..]);
+            let next = speakers.segments(&now.text, timed, false, &|| false).unwrap();
+            rows.extend(next.into_iter().map(|row| (index + 1, row)));
+        }
+        let timed = (&result.words[..], &result.segments[..]);
+        let last = speakers.segments(&result.text, timed, true, &|| false).unwrap();
+        rows.extend(last.into_iter().map(|row| (0, row)));
+        rows
+    }
+
+    #[test]
+    fn live_segments_come_once_nothing_can_change_them() {
+        let mut speakers = LiveSpeakers::new(&Streams, RATE).unwrap();
+        let words = [("Kommst", 4), ("du.", 4), ("Ja", 1), ("gleich", 1), ("gut", 4), ("dann", 4)];
+        let rows = live(&mut speakers, &words);
+        let brief: Vec<_> = rows
+            .iter()
+            .map(|(words, row)| (*words, row.speaker.as_deref().unwrap(), row.text.as_str()))
+            .collect();
+        // "du." ends at 1.0 s and is decided at 2.0 s, with the fourth word.
+        // The change after "gleich" stands once "dann" is decided, a word
+        // after "gut", with the eighth. The finish (0) needs no more audio.
+        assert_eq!(brief, [(4, "A", "Kommst du."), (0, "B", "Ja gleich"), (0, "A", "gut dann")]);
+        assert_eq!((rows[1].1.start, rows[1].1.end), (1.0, 2.0));
+        let words = [words.as_slice(), &[("bis", 4), ("morgen", 4)]].concat();
+        let mut speakers = LiveSpeakers::new(&Streams, RATE).unwrap();
+        let came: Vec<usize> =
+            live(&mut speakers, &words).iter().map(|(words, _)| *words).collect();
+        assert_eq!(came, [4, 8, 0]);
+    }
+
+    #[test]
+    fn speakers_keep_their_label_over_the_items_of_a_session() {
+        let mut speakers = LiveSpeakers::new(&Streams, RATE).unwrap();
+        let said = |rows: Vec<(usize, TranscriptionSegment)>| -> Vec<(String, f64, String)> {
+            rows.into_iter().map(|(_, row)| (row.speaker.unwrap(), row.start, row.text)).collect()
+        };
+        assert_eq!(said(live(&mut speakers, &[("eins", 2)])), [("A".into(), 0.0, "eins".into())]);
+        // An item that ends inside a frame: the next begins there.
+        speakers.push(&[0.0; 3], &|| false).unwrap();
+        let rows = said(live(&mut speakers, &[("zwei.", 1), ("drei", 1), ("vier", 2)]));
+        assert_eq!(
+            rows,
+            [
+                ("B".into(), 0.0, "zwei.".into()),
+                ("B".into(), 0.5, "drei".into()),
+                ("A".into(), 1.0, "vier".into())
+            ]
+        );
+        // Nobody talks: no segments, whatever the text says.
+        assert!(live(&mut speakers, &[("hm", 0), ("hm", 0)]).is_empty());
+        assert!(live(&mut speakers, &[]).is_empty());
+        assert!(speakers.push(&[0.0], &|| true).is_err());
+    }
+
+    #[test]
+    fn live_labels_are_those_of_the_whole_item() {
+        let mut random = 11u32;
+        let mut next = |below: u32| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) % below
+        };
+        let names = ["ja", "nein.", "gut", "so.", "eben"];
+        for _ in 0..200 {
+            // Up to three talk at once. A word nobody says could go to a
+            // speaker only heard later, whom a live session does not know.
+            let words: Vec<(&str, u32)> =
+                (0..next(30) + 1).map(|_| (names[next(5) as usize], next(7) + 1)).collect();
+            let (audio, mut whole) = item(&words);
+            let activity = Stream { samples: audio, decided: 0 }.from(0, usize::MAX);
+            label_speakers(&mut whole, &activity);
+            let mut speakers = LiveSpeakers::new(&Streams, RATE).unwrap();
+            let rows: Vec<_> =
+                live(&mut speakers, &words).into_iter().map(|(_, row)| row).collect();
+            assert_eq!(rows, whole.segments, "{words:?}");
+        }
     }
 }

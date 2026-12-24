@@ -6,14 +6,18 @@
 //! with optional server turn detection (`server_vad`).
 
 use std::any::Any;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use gufo_core::text::Result;
-use gufo_ext_asr::{LiveTranscription, LiveTranscriptionOptions, TranscriptionRequest};
+use gufo_ext_asr::{
+    LiveTranscription, LiveTranscriptionOptions, TranscriptionRequest, TranscriptionSegment,
+};
 use gufo_ext_tts::ConditioningMode;
-use gufo_realtime_voice::{GufoRealtimeVadEvent, RunFailure, Transcription, TranscriptionHost};
+use gufo_realtime_voice::{
+    GufoRealtimeVadEvent, RunFailure, Segment, Transcription, TranscriptionHost,
+};
 use gufo_speech_stream::{Call, FAILED, KEEP_READING, Service, Session};
 
 use crate::asr_service::AsrService;
@@ -24,6 +28,7 @@ use crate::audio_tts_api::{
 use crate::http::websocket::{WebSocket, upgrade_websocket};
 use crate::http::{HttpRequest, HttpResponse};
 use crate::logging;
+use crate::speakers::LiveSpeakers;
 use crate::transcription_audio::{self, AudioBuffer};
 use crate::tts_service::TtsService;
 use crate::voice_activity::{MIN_SPEECH_MS, VadSettings, VoiceActivity};
@@ -175,6 +180,78 @@ struct AsrHost<'a> {
     socket: &'a WebSocket<'a>,
     service: &'a AsrService,
     id: &'a str,
+    /// Labels of the session's speakers when there is a diarization model.
+    speakers: RefCell<Option<LiveSpeakers<'a>>>,
+    segments: RefCell<Segments>,
+}
+
+/// The labelled segments of a session that wait to be sent, and how many
+/// there were before.
+#[derive(Default)]
+struct Segments {
+    ready: Vec<Segment>,
+    sent: usize,
+}
+
+impl<'a> AsrHost<'a> {
+    fn new(socket: &'a WebSocket<'a>, service: &'a AsrService, id: &'a str) -> Self {
+        let host = Self {
+            socket,
+            service,
+            id,
+            speakers: RefCell::default(),
+            segments: RefCell::default(),
+        };
+        match service.live_speakers(REALTIME_RATE) {
+            Some(Ok(speakers)) => *host.speakers.borrow_mut() = Some(speakers),
+            Some(Err(error)) => host.without_speakers(&error),
+            None => {}
+        }
+        host
+    }
+
+    fn without_speakers(&self, error: &str) {
+        logging::error(
+            "asr",
+            &format!("request={} event=diarization_failed error=\"{error}\"", self.id),
+        );
+    }
+
+    /// Labels the item's words with `work`, whose segments then wait for the
+    /// session. A diarization model that fails leaves the rest of the
+    /// session without speakers, not without its transcripts.
+    fn label(
+        &self,
+        work: impl FnOnce(
+            &mut LiveSpeakers<'a>,
+        ) -> std::result::Result<Vec<TranscriptionSegment>, String>,
+    ) {
+        let mut speakers = self.speakers.borrow_mut();
+        let Some(live) = speakers.as_mut() else {
+            return;
+        };
+        match work(live) {
+            Ok(rows) => {
+                let mut segments = self.segments.borrow_mut();
+                for row in rows {
+                    let id = format!("seg_{}", segments.sent + segments.ready.len());
+                    segments.ready.push(Segment {
+                        id,
+                        speaker: row.speaker.unwrap_or_default(),
+                        text: row.text,
+                        start: row.start,
+                        end: row.end,
+                    });
+                }
+            }
+            Err(error) => {
+                *speakers = None;
+                if !self.socket.cancelled() {
+                    self.without_speakers(&error);
+                }
+            }
+        }
+    }
 }
 
 /// The message of a panic payload; Gufo's host reports a `std::exception`'s
@@ -262,6 +339,13 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
             match self.service.transcribe(&request, Some(&mut text), &|| socket.cancelled()) {
                 Ok(result) => {
                     chunks = result.chunks;
+                    self.label(|speakers| {
+                        let cancelled = || socket.cancelled();
+                        speakers.begin();
+                        speakers.push(&audio.samples, &cancelled)?;
+                        let timed = (&result.words[..], &result.segments[..]);
+                        speakers.segments(&result.text, timed, true, &cancelled)
+                    });
                     Ok(result.text)
                 }
                 Err(failure) => Err(RunFailure::Failed(failure.message)),
@@ -278,6 +362,10 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
             is_cancelled: Some(Box::new(move || socket.cancelled())),
             ..LiveTranscriptionOptions::default()
         };
+        self.label(|speakers| {
+            speakers.begin();
+            Ok(Vec::new())
+        });
         match run(|| self.service.create_live_transcription(options).map_err(RunFailure::Failed)) {
             Ok(live) => Ok(live),
             Err(RunFailure::Failed(message) | RunFailure::Threw(message)) => Err(message),
@@ -290,7 +378,17 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
         samples: &[f32],
         on_text: &mut dyn FnMut(&[u8]) -> bool,
     ) -> std::result::Result<(), RunFailure> {
-        run(|| live_outcome(live.push(samples, &mut |text: &str| on_text(text.as_bytes())), || ()))
+        let cancelled = || self.socket.cancelled();
+        run(|| {
+            let pushed = live.push(samples, &mut |text: &str| on_text(text.as_bytes()));
+            live_outcome(pushed, || {
+                self.label(|speakers| {
+                    speakers.push(samples, &cancelled)?;
+                    let (words, segments) = live.timed();
+                    speakers.segments(live.text(), (&words, &segments), false, &cancelled)
+                });
+            })
+        })
     }
 
     fn live_finish(
@@ -300,7 +398,14 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
     ) -> std::result::Result<String, RunFailure> {
         run(|| {
             let finished = live.finish(&mut |text: &str| on_text(text.as_bytes()));
-            live_outcome(finished, || live.text().to_owned())
+            live_outcome(finished, || {
+                self.label(|speakers| {
+                    let (words, segments) = live.timed();
+                    let cancelled = || self.socket.cancelled();
+                    speakers.segments(live.text(), (&words, &segments), true, &cancelled)
+                });
+                live.text().to_owned()
+            })
         })
     }
 
@@ -327,10 +432,16 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
         }));
         vad.speaking()
     }
+
+    fn segments(&self) -> Vec<Segment> {
+        let mut segments = self.segments.borrow_mut();
+        segments.sent += segments.ready.len();
+        std::mem::take(&mut segments.ready)
+    }
 }
 
 fn asr_session(socket: &WebSocket, service: &AsrService, id: &str) {
-    let host = AsrHost { socket, service, id };
+    let host = AsrHost::new(socket, service, id);
     let mut session =
         Transcription::new(id.to_owned(), service.model_id(), service.supports_live(), host);
     // A panic closes the session as failed, as at Gufo's C boundary

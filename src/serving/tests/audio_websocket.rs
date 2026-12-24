@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, LiveTranscription, LiveTranscriptionOptions, TextDelta, TextSink,
-    TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    AsrInfo, AsrModel, LiveTranscription, LiveTranscriptionOptions, SpeakerActivity, TextDelta,
+    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionSegment,
+    TranscriptionWord,
 };
 use gufo_ext_tts::SynthesisResult;
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
@@ -702,6 +703,213 @@ fn realtime_live_transcription() {
             client.event("input_audio_buffer.cleared");
         }
         server.stop();
+    });
+}
+
+/// A live transcription that recognizes a word, "w0", "w1" and so on, every
+/// half second of audio; every second one ends a sentence.
+#[derive(Default)]
+struct WordsLive {
+    samples: usize,
+    text: String,
+}
+
+/// The words and sentences of `seconds` of audio.
+fn words_of(seconds: f64) -> TranscriptionResult {
+    let row = |first: usize, last: usize, text: String| TranscriptionSegment {
+        start: first as f64 * 0.5,
+        end: (last + 1) as f64 * 0.5,
+        text,
+        speaker: None,
+    };
+    let word = |index: usize| format!("w{index}{}", if index % 2 == 1 { "." } else { "" });
+    let rows: Vec<_> =
+        (0..(seconds * 2.0) as usize).map(|index| row(index, index, word(index))).collect();
+    let sentence = |words: &[TranscriptionSegment]| {
+        let texts: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
+        TranscriptionSegment {
+            end: words[words.len() - 1].end,
+            text: texts.join(" "),
+            ..words[0].clone()
+        }
+    };
+    let segments: Vec<_> = rows.chunks(2).map(sentence).collect();
+    TranscriptionResult {
+        text: segments.iter().map(|row| row.text.as_str()).collect::<Vec<_>>().join(" "),
+        words: rows
+            .into_iter()
+            .map(|TranscriptionSegment { start, end, text, speaker }| TranscriptionWord {
+                start,
+                end,
+                text,
+                speaker,
+            })
+            .collect(),
+        segments,
+        ..TranscriptionResult::default()
+    }
+}
+
+impl WordsLive {
+    fn result(&self) -> TranscriptionResult {
+        words_of(self.samples as f64 / 24000.0)
+    }
+}
+
+impl LiveTranscription for WordsLive {
+    fn push(&mut self, samples: &[f32], on_text: TextDelta<'_>) -> Result<bool, String> {
+        self.samples += samples.len();
+        let now = self.result().text;
+        let added = now[self.text.len()..].to_owned();
+        self.text = now;
+        Ok(added.is_empty() || on_text(&added))
+    }
+
+    fn finish(&mut self, _: TextDelta<'_>) -> Result<bool, String> {
+        Ok(true)
+    }
+
+    fn text(&self) -> &str {
+        &self.text
+    }
+
+    fn timed(&self) -> (Vec<TranscriptionWord>, Vec<TranscriptionSegment>) {
+        let TranscriptionResult { words, segments, .. } = self.result();
+        (words, segments)
+    }
+}
+
+/// Stops the server at the end of a test, also of a failed one.
+struct Stop<'a>(&'a HttpServer);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// A session with a diarization model names the speaker of each segment,
+/// live and after the commit, with one label per speaker for the whole
+/// session (only in rusty-gufo).
+#[test]
+fn realtime_transcription_names_speakers() {
+    let info = AsrInfo { times_words: true, ..fake_asr::qwen() };
+    let model = fake_asr::declared_live(
+        info,
+        |request, _, _| Ok(words_of(request.pcm16k.len() as f64 / 16000.0)),
+        |_: LiveTranscriptionOptions<'_>| -> Result<Box<dyn LiveTranscription>, String> {
+            Ok(Box::new(WordsLive::default()))
+        },
+    );
+    // The first speaker's samples are positive, the second's negative; a
+    // much louder one breaks the model.
+    let diarizer = fake_asr::diarizer(|samples, _| {
+        if samples.iter().any(|sample| sample.abs() > 0.9) {
+            return Err("the diarization model is gone".into());
+        }
+        let talks = |talks: bool| if talks { 0.95f32 } else { 0.02 };
+        Ok(SpeakerActivity {
+            frame_seconds: 0.25,
+            speakers: 2,
+            probabilities: samples
+                .as_chunks::<6000>()
+                .0
+                .iter()
+                .flat_map(|frame| [talks(frame[3000] > 0.0), talks(frame[3000] < 0.0)])
+                .collect(),
+        })
+    });
+    let service = AsrService::new(model, AsrServiceOptions::default())
+        .and_then(|service| service.with_diarizer(diarizer))
+        .expect("service");
+    let server = HttpServer::new(
+        "127.0.0.1",
+        0,
+        None,
+        HttpServices { asr: Some(Arc::new(service)), ..HttpServices::default() },
+        HttpServerOptions { api_key: "test".into(), ..HttpServerOptions::default() },
+    )
+    .expect("server");
+    server.start().expect("start");
+    let port = server.port();
+    // Half a second of each value, then the commit.
+    let say = |client: &mut Client, values: &[f32]| {
+        for &value in values {
+            let audio = encode_audio_base64(&encode_pcm16(&[value; 12000]));
+            client.text(&format!(r#"{{"type":"input_audio_buffer.append","audio":"{audio}"}}"#));
+        }
+        client.text(r#"{"type":"input_audio_buffer.commit"}"#);
+    };
+    const PREFIX: &str = "conversation.item.input_audio_transcription.";
+    /// Speaker, text, start, end and id.
+    type Row = (String, String, f64, f64, String);
+    /// The segments of an item, how many came before its commit, and its
+    /// transcript.
+    fn item(client: &mut Client) -> (Vec<Row>, usize, String) {
+        let (mut segments, mut before) = (Vec::new(), 0);
+        loop {
+            let event = client.next();
+            let kind = event.member_str("type", "");
+            match kind.strip_prefix(PREFIX) {
+                Some("segment") => {
+                    assert_eq!(event.member_size("content_index", 9), 0);
+                    segments.push((
+                        event.member_str("speaker", ""),
+                        event.member_str("text", ""),
+                        event.member_double("start", -1.0),
+                        event.member_double("end", -1.0),
+                        event.member_str("id", ""),
+                    ));
+                }
+                Some("completed") => return (segments, before, event.member_str("transcript", "")),
+                Some("delta") => {}
+                _ if kind == "input_audio_buffer.committed" => before = segments.len(),
+                _ => assert_eq!(kind, "conversation.item.created", "{:?}", event.dump()),
+            }
+        }
+    }
+    let row = |speaker: &str, text: &str, start, end, id: &str| {
+        (speaker.to_owned(), text.to_owned(), start, end, id.to_owned())
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.run(false));
+        let _stop = Stop(&server);
+        let mut client = Client::connect(port, "/v1/realtime?intent=transcription");
+        client.event("session.created");
+        // The second speaker begins; the first follows inside a sentence.
+        say(&mut client, &[-0.5, -0.5, -0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+        let (segments, live, transcript) = item(&mut client);
+        assert_eq!(transcript, "w0 w1. w2 w3. w4 w5. w6 w7.");
+        assert_eq!(
+            segments,
+            [
+                row("A", "w0 w1.", 0.0, 1.0, "seg_0"),
+                row("A", "w2", 1.0, 1.5, "seg_1"),
+                row("B", "w3.", 1.5, 2.0, "seg_2"),
+                row("B", "w4 w5.", 2.0, 3.0, "seg_3"),
+                row("B", "w6 w7.", 3.0, 4.0, "seg_4"),
+            ]
+        );
+        // The commit comes with the activity up to 3 s, whose last word the
+        // next one could still give to another speaker.
+        assert_eq!(live, 3, "segments that came while audio arrived");
+        // Transcribed after the commit: the speakers keep their labels.
+        client.text(
+            r#"{"type":"session.update","session":{"audio":{"input":{"transcription":{"language":"de"}}}}}"#,
+        );
+        client.event("session.updated");
+        say(&mut client, &[0.5, 0.5, -0.5]);
+        let (segments, _, transcript) = item(&mut client);
+        assert_eq!(transcript, "w0 w1. w2");
+        assert_eq!(
+            segments,
+            [row("B", "w0 w1.", 0.0, 1.0, "seg_5"), row("A", "w2", 1.0, 1.5, "seg_6")]
+        );
+        // Without the diarization model the session goes on without speakers.
+        for loud in [1.0, 0.5] {
+            say(&mut client, &[loud, 0.5]);
+            assert_eq!(item(&mut client), (Vec::new(), 0, "w0 w1.".into()));
+        }
     });
 }
 

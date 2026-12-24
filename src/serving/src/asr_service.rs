@@ -10,7 +10,7 @@ use gufo_ext_asr::{
 };
 
 use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
-use crate::speakers;
+use crate::speakers::{self, LiveSpeakers};
 
 /// The public ID when neither the operator nor the model names one.
 const DEFAULT_MODEL_ID: &str = "qwen3-asr-1.7b";
@@ -77,7 +77,8 @@ impl AsrService {
         })
     }
 
-    /// Labels the speakers of [`Self::transcribe_speakers`] with `diarizer`;
+    /// Labels the speakers of [`Self::transcribe_speakers`] and of realtime
+    /// sessions ([`Self::live_speakers`]) with `diarizer`;
     /// refuses a model whose words have no times (only in rusty-gufo).
     pub fn with_diarizer(mut self, diarizer: Box<dyn Diarizer>) -> Result<Self, String> {
         if !self.model.info().times_words || self.model.input_sample_rate() != AUDIO_SAMPLE_RATE {
@@ -165,6 +166,12 @@ impl AsrService {
             Ok(result)
         };
         self.metered(labelled, is_cancelled)
+    }
+
+    /// Speaker labels for a realtime session whose audio arrives at `rate`
+    /// Hz, when there is a diarization model.
+    pub fn live_speakers(&self, rate: u32) -> Option<Result<LiveSpeakers<'_>, String>> {
+        self.diarizer.as_deref().map(|diarizer| LiveSpeakers::new(diarizer, rate))
     }
 
     fn metered(

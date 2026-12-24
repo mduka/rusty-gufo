@@ -101,7 +101,8 @@ impl<H: Host> Session<H> {
             sent
         });
         match result {
-            Ok(_) => Ok(()),
+            // rusty-gufo: segments with speakers.
+            Ok(_) => self.send_segments(&item),
             Err(Failure::Threw(what)) => Err(what.into()),
             Err(Failure::Failed(failure)) => {
                 self.clear_input();

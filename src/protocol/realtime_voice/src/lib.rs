@@ -3,7 +3,9 @@
 //! tests) are taken verbatim, without the C ABI. The server runs the
 //! transcription session (`/v1/realtime?intent=transcription`) through
 //! [`transcription::ffi`], a safe Rust interface where Gufo's `ffi.rs` passes
-//! C callbacks and handles. The ABI tests stay with the C ABI.
+//! C callbacks and handles. The ABI tests stay with the C ABI. The events for
+//! segments with speakers (`transcription/segments.rs`) are rusty-gufo's own;
+//! the verbatim files reach them at the lines marked `rusty-gufo:`.
 
 #![forbid(unsafe_code)]
 
@@ -14,4 +16,6 @@
 mod session;
 pub mod transcription;
 
-pub use transcription::ffi::{GufoRealtimeVadEvent, RunFailure, Transcription, TranscriptionHost};
+pub use transcription::ffi::{
+    GufoRealtimeVadEvent, RunFailure, Segment, Transcription, TranscriptionHost,
+};

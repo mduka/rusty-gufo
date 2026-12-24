@@ -808,10 +808,31 @@ curl -s localhost:8080/v1/audio/transcriptions \
 Each word goes to the speaker who most likely says it, and a segment ends
 with a sentence or where the speaker changes. Words said at the same time are
 transcribed as one stream, so only one of the speakers gets them. The
-diarization model runs after the transcription and only for `diarized_json`;
-`Server-Timing` reports its time as `diarization`. The option needs a speech
-recognition model that times words, so `gufo serve` refuses it with
-Qwen3-ASR. Realtime sessions stay without speakers.
+diarization model runs after an upload's transcription and only for
+`diarized_json`; `Server-Timing` reports its time as `diarization`. The
+option needs a speech recognition model that times words, so `gufo serve`
+refuses it with Qwen3-ASR.
+
+Realtime transcription sessions then name the speakers too, in OpenAI's
+`conversation.item.input_audio_transcription.segment` events:
+
+```json
+{"type":"conversation.item.input_audio_transcription.segment","item_id":"item_r1_1","content_index":0,"id":"seg_0","speaker":"A","text":"Kommst du morgen?","start":0.56,"end":1.84,"event_id":"event_r1_9"}
+```
+
+`start` and `end` are seconds from the beginning of the item's audio. The
+segments of an item come in their order and before its `.completed`, whose
+transcript and deltas stay as without the model. In a live session a segment
+is sent while audio still arrives, once nothing later can change it: the
+next one has begun, and the diarization model has heard about a second of
+audio after the segment's last word. The other sessions send an item's
+segments after its commit. As with the deltas, segments of audio that is
+then discarded, by `input_audio_buffer.clear` or a failed live
+transcription, are void: the next audio takes the item's id. A speaker keeps
+their label for the whole connection, whoever commits the turns. An item in
+which nobody seems to talk has no segments, and if the diarization model
+fails, the session goes on without speakers (`event=diarization_failed` in
+the log).
 
 `verbose_json`, the streamed `transcript.text.done` event and
 `gufo transcribe --format json` (schema `gufo.transcription.v1`) carry the
@@ -875,7 +896,7 @@ an English name and may be left out for automatic detection, which
 minutes of audio within `--max-request-bytes`; `prompt`
 and `max_tokens` have no effect and `--context` is unused. `verbose_json`
 gives the times of words and sentences, and `--diarization-model` adds
-speakers to `diarized_json`. Realtime
+speakers to `diarized_json` and to realtime sessions. Realtime
 sessions with the language unset or English and without a prompt are
 transcribed live, text every 0.56 s while audio arrives; the others after
 the commit, as in Gufo.

@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gufo_ext_asr::{LiveTranscription, TextDelta, TranscriptionResult};
+use gufo_ext_asr::{
+    LiveTranscription, TextDelta, TranscriptionResult, TranscriptionSegment, TranscriptionWord,
+};
 
 use crate::metrics::{Counter, FloatCounter, Histogram, IntGauge, Metrics};
 
@@ -245,5 +247,9 @@ impl LiveTranscription for MeteredLiveTranscription<'_> {
 
     fn text(&self) -> &str {
         self.inner.text()
+    }
+
+    fn timed(&self) -> (Vec<TranscriptionWord>, Vec<TranscriptionSegment>) {
+        self.inner.timed()
     }
 }

@@ -10,7 +10,9 @@ mod support;
 
 use std::sync::OnceLock;
 
+use gufo_ext_asr::Diarizer;
 use gufo_nemotron_asr::safetensors::SafetensorsFile;
+use gufo_nemotron_diarization::diarizer::NemotronDiarizer;
 use gufo_nemotron_diarization::model::{Error, Model, Session};
 use gufo_nemotron_diarization::turns::{THRESHOLD, Turn, turns};
 
@@ -105,4 +107,93 @@ fn short_audio_and_cancellation() {
     let (samples, _) = support::conversation();
     assert_eq!(model().diarize(&samples, &|| true).unwrap_err(), Error::Cancelled);
     assert_eq!(model().diarize(&samples[..16_000], &never).unwrap().len(), 100 * SPEAKERS);
+}
+
+/// The seconds each speaker talks in `probabilities`.
+fn spoken(probabilities: &[f32]) -> Vec<f32> {
+    let mut seconds = vec![0.0; SPEAKERS];
+    for turn in turns(probabilities, SPEAKERS, THRESHOLD) {
+        seconds[turn.speaker] += (turn.end - turn.first) as f32 / 100.0;
+    }
+    seconds
+}
+
+/// Known voices keep their places in every session started from them, in
+/// whatever order they talk there.
+#[test]
+fn sessions_start_from_the_speakers_of_another() {
+    let (samples, parts) = support::conversation();
+    let clip = |index: usize| &samples[parts[index].0..parts[index].1];
+    let config = model().config();
+    for windows in [config.offline, config.streaming_mode("low_latency").unwrap()] {
+        let mut known = Session::new(model(), windows).unwrap();
+        known.push(clip(0), &never).unwrap();
+        known.push(clip(1), &never).unwrap();
+        known.finish(&never).unwrap();
+        let speakers = known.speakers();
+        let run = |mut session: Session<'static>, clip: &[f32]| {
+            session.push(clip, &never).unwrap();
+            session.finish(&never).unwrap();
+            session.take_probabilities()
+        };
+        let from = || Session::with_speakers(model(), &speakers).unwrap();
+        // The German voice is the second known one, and the first of a
+        // session that knows nobody.
+        let german = run(from(), clip(3));
+        let seconds = spoken(&german);
+        assert!(seconds[1] > 3.0 && seconds[0] < 0.2, "{seconds:?}");
+        let alone = spoken(&run(Session::new(model(), windows).unwrap(), clip(3)));
+        assert!(alone[0] > 3.0 && alone[1] < 0.2, "{alone:?}");
+        let english = spoken(&run(from(), clip(2)));
+        assert!(english[0] > 3.0 && english[1] < 0.2, "{english:?}");
+        // The state is as before: the same audio gives the same bits.
+        assert_eq!(run(from(), clip(3)), german);
+        println!("{windows:?}: german {seconds:?}, english {english:?}");
+    }
+}
+
+/// A copy of a session ends or goes on without the session noticing.
+#[test]
+fn a_live_stream_goes_on_after_its_rest() {
+    let (samples, parts) = support::conversation();
+    // The last stacked frame is not whole.
+    let samples = &samples[..samples.len() - 3 * 160];
+    let diarizer = NemotronDiarizer::load(&support::model_root()).unwrap();
+    let whole = {
+        let windows = model().config().streaming_mode("low_latency").unwrap();
+        let mut session = Session::new(model(), windows).unwrap();
+        session.push(samples, &never).unwrap();
+        session.finish(&never).unwrap();
+        session.take_probabilities()
+    };
+    let mut live = diarizer.live(16_000).unwrap();
+    let mut decided = Vec::new();
+    for block in samples.chunks(1600) {
+        decided.extend(live.push(block, &never).unwrap().probabilities);
+        if decided.len() % 7 == 0 {
+            live.rest(&never).unwrap();
+        }
+    }
+    let rest = live.rest(&never).unwrap();
+    assert_eq!((rest.frame_seconds, rest.speakers), (0.01, SPEAKERS));
+    assert!(rest.probabilities.len() < 200 * SPEAKERS, "{}", rest.probabilities.len());
+    assert_eq!([decided, rest.probabilities].concat(), whole);
+
+    // At a realtime session's rate, up to the end of the first turn: the
+    // rest holds the turn's last second.
+    let mut live = diarizer.live(24_000).unwrap();
+    let turn = &samples[parts[0].0..parts[0].1];
+    let resampled: Vec<f32> = (0..turn.len() * 3 / 2)
+        .map(|index| {
+            let at = index as f32 / 1.5;
+            let (low, part) = (at as usize, at.fract());
+            turn[low] * (1.0 - part) + turn.get(low + 1).unwrap_or(&0.0) * part
+        })
+        .collect();
+    let mut heard = live.push(&resampled, &never).unwrap().probabilities;
+    heard.extend(live.rest(&never).unwrap().probabilities);
+    assert_eq!(heard.len(), turn.len() / 160 * SPEAKERS);
+    let seconds = spoken(&heard);
+    assert!(seconds[0] * 16_000.0 > turn.len() as f32 / 2.0, "{seconds:?}");
+    assert!(seconds[1..].iter().all(|&seconds| seconds == 0.0), "{seconds:?}");
 }
