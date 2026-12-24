@@ -28,7 +28,7 @@ use std::time::Instant;
 use crate::checkpoint::CheckpointId;
 use crate::error::{Error, Result};
 use crate::ledger::{ResourceCategory, ResourceCharge, ResourceLedger, ResourceReservation};
-use crate::memory::Region;
+use crate::memory::{HostMemory, Region};
 use crate::signal::Signal;
 use crate::stop::StopToken;
 use crate::types::{ComponentDescriptor, Rows, Token, first_chunk_row};
@@ -1606,56 +1606,51 @@ impl StoreShared {
         Ok(())
     }
 
-    /// Streams `source` into `target` through two lanes of `staging`
-    /// (`half` bytes each): a helper thread checksums and writes one lane
-    /// while this thread reads the next, and `access` is held across both
-    /// (Gufo #1549). The payload's checksum, or `None` when no helper
-    /// thread could start, before anything was read: the caller then writes
-    /// one piece at a time. Gufo keeps one helper for the whole publication;
-    /// this one lives for one payload, so lanes borrow staging only while
-    /// it is written.
-    #[allow(clippy::too_many_arguments)]
+    /// Streams `source` into `target` through two lanes of staging: a helper
+    /// thread checksums and writes one lane where it lies while this thread
+    /// reads the next, and `access` is held across both (Gufo #1549). The
+    /// payload's checksum, or `None` when no helper thread could start,
+    /// before anything was read: the caller then writes one piece at a time.
+    /// Gufo keeps one helper for the whole publication; this one lives for
+    /// one payload, so it borrows the store and the file only while they are
+    /// written.
     fn write_lanes(
         &self,
         st: &mut IoState,
         target: &File,
         source: &mut DiskWriteSource<'_>,
         total: u64,
-        staging: &mut [u8],
-        half: usize,
+        lanes: &[Region; 2],
         access: Option<&DiskStagingAccess<'_>>,
     ) -> Result<Option<u64>> {
-        type Done<'l> = (&'l mut [u8], u64, Result<()>, WriteCost);
-        // Takes the written lane back, with its checksum and its write's
+        type Done = (u64, Result<()>, WriteCost);
+        // Waits for the lane in flight, if any: its checksum and its write's
         // outcome.
-        fn settle<'l>(
+        fn settle(
             st: &mut IoState,
-            done: &std::sync::mpsc::Receiver<Done<'l>>,
-            lanes: &mut [Option<&'l mut [u8]>; 2],
-            in_flight: &mut Option<usize>,
+            done: &std::sync::mpsc::Receiver<Done>,
+            in_flight: &mut bool,
             crc: &mut u64,
         ) -> Result<()> {
-            let Some(lane) = in_flight.take() else {
+            if !std::mem::take(in_flight) {
                 return Ok(());
-            };
-            let (bytes, next, written, cost) =
+            }
+            let (next, written, cost) =
                 done.recv().map_err(|_| Error::Runtime("cache write helper stopped".into()))?;
-            lanes[lane] = Some(bytes);
             cost.add_to(&mut st.publication_stats);
             *crc = next;
             written
         }
         std::thread::scope(|scope| {
-            let (work, work_rx) = std::sync::mpsc::channel::<(&mut [u8], usize, u64)>();
-            let (done_tx, done) = std::sync::mpsc::channel::<Done<'_>>();
+            let (work, work_rx) = std::sync::mpsc::channel::<(Region, u64)>();
+            let (done_tx, done) = std::sync::mpsc::channel::<Done>();
             let helper = std::thread::Builder::new().name("cache-disk-write".into()).spawn_scoped(
                 scope,
                 move || {
-                    for (lane, len, crc) in work_rx {
+                    for (piece, mut crc) in work_rx {
                         let mut cost = WriteCost::default();
-                        let crc = timed(&mut cost.checksum_ns, || disk_checksum(&lane[..len], crc));
-                        let written = self.write_all(&mut cost, target, &lane[..len]);
-                        if done_tx.send((lane, crc, written, cost)).is_err() {
+                        let written = self.write_piece(&mut cost, target, &piece, &mut crc);
+                        if done_tx.send((crc, written, cost)).is_err() {
                             return;
                         }
                     }
@@ -1664,13 +1659,9 @@ impl StoreShared {
             if helper.is_err() {
                 return Ok(None);
             }
-            let (first, rest) = staging.split_at_mut(half);
-            let mut lanes = [Some(first), Some(&mut rest[..half])];
             let mut crc = 0u64;
             let mut offset = 0u64;
-            let mut current = 0usize;
-            // The lane the helper writes, if any.
-            let mut in_flight: Option<usize> = None;
+            let mut in_flight = false;
             while offset < total {
                 if let Some(access) = access
                     && let Err(error) = (access.acquire)()
@@ -1679,29 +1670,22 @@ impl StoreShared {
                     return Err(error);
                 }
                 let filled = (|| -> Result<()> {
-                    loop {
-                        let piece = (half as u64).min(total - offset) as usize;
-                        let lane = lanes[current]
-                            .take()
-                            .ok_or(Error::Logic("cache write lane in flight"))?;
-                        let read = (source.read)(offset, &mut lane[..piece]);
-                        if let Err(error) = read {
-                            lanes[current] = Some(lane);
-                            return Err(error);
+                    for lane in lanes {
+                        if offset == total {
+                            break;
                         }
-                        offset += piece as u64;
-                        settle(st, &done, &mut lanes, &mut in_flight, &mut crc)?;
-                        work.send((lane, piece, crc))
+                        let piece = lane.prefix((lane.len() as u64).min(total - offset) as usize)?;
+                        (source.read)(offset, &piece)?;
+                        offset += piece.len() as u64;
+                        settle(st, &done, &mut in_flight, &mut crc)?;
+                        work.send((piece, crc))
                             .map_err(|_| Error::Runtime("cache write helper stopped".into()))?;
-                        in_flight = Some(current);
-                        current ^= 1;
-                        if current == 0 || offset >= total {
-                            return Ok(());
-                        }
+                        in_flight = true;
                     }
+                    Ok(())
                 })();
                 // Both lanes are on file before the staging access goes.
-                let settled = settle(st, &done, &mut lanes, &mut in_flight, &mut crc);
+                let settled = settle(st, &done, &mut in_flight, &mut crc);
                 if let Some(access) = access {
                     (access.release)();
                 }
@@ -1710,6 +1694,22 @@ impl StoreShared {
             }
             Ok(Some(crc))
         })
+    }
+
+    /// Continues `crc` over a staging piece and appends the piece to `file`.
+    fn write_piece(
+        &self,
+        cost: &mut WriteCost,
+        file: &File,
+        piece: &Region,
+        crc: &mut u64,
+    ) -> Result<()> {
+        let mut written = Ok(());
+        piece.read(&mut |bytes| {
+            *crc = timed(&mut cost.checksum_ns, || disk_checksum(bytes, *crc));
+            written = self.write_all(cost, file, bytes);
+        })?;
+        written
     }
 
     fn create(&self, st: &mut IoState, name: &str) -> Result<File> {
@@ -1754,7 +1754,7 @@ impl StoreShared {
         st: &mut IoState,
         area: Area,
         payload: &DiskPayload,
-        staging: &mut [u8],
+        staging: Option<&Region>,
         access: Option<&DiskStagingAccess<'_>>,
     ) -> Result<()> {
         let private_file = area == Area::Private;
@@ -1775,14 +1775,14 @@ impl StoreShared {
         if self.verification_cached(key, &identity) {
             return Ok(());
         }
-        let mut allocated = Vec::new();
+        let allocated;
         let _charge;
-        let staging = if staging.is_empty() {
-            _charge = charge(&self.ledger, 65536)?;
-            allocated.resize(65536, 0);
-            &mut allocated[..]
-        } else {
+        let staging = if let Some(staging) = staging {
             staging
+        } else {
+            _charge = charge(&self.ledger, 65536)?;
+            allocated = HostMemory::region(65536);
+            &allocated
         };
         let mut remaining = payload.bytes;
         let mut crc = 0;
@@ -1793,31 +1793,27 @@ impl StoreShared {
                 (access.release)();
                 return Err(error);
             }
-            let piece = remaining.min(staging.len() as u64) as usize;
-            let read = timed(&mut st.publication_stats.filesystem_ns, || {
-                self.io.read(&file, &mut staging[..piece], ReadKind::Payload)
-            });
-            let n = match read {
-                Err(error) if error.kind() == ErrorKind::Interrupted => {
-                    if let Some(access) = access {
-                        (access.release)();
-                    }
-                    continue;
+            let outcome = (|| -> Result<std::io::Result<usize>> {
+                let piece = staging.prefix(remaining.min(staging.len() as u64) as usize)?;
+                let mut read = Ok(0);
+                timed(&mut st.publication_stats.filesystem_ns, || {
+                    piece.write(&mut |bytes| read = self.io.read(&file, bytes, ReadKind::Payload))
+                })?;
+                if let Ok(n) = read {
+                    timed(&mut st.publication_stats.checksum_ns, || {
+                        piece.prefix(n)?.read(&mut |bytes| crc = disk_checksum(bytes, crc))
+                    })?;
                 }
-                Ok(n) if n != 0 => n,
-                _ => {
-                    if let Some(access) = access {
-                        (access.release)();
-                    }
-                    return self.dependency_failure(private_file, payload.file);
-                }
-            };
-            crc =
-                timed(&mut st.publication_stats.checksum_ns, || disk_checksum(&staging[..n], crc));
+                Ok(read)
+            })();
             if let Some(access) = access {
                 (access.release)();
             }
-            remaining -= n as u64;
+            match outcome? {
+                Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                Ok(n) if n != 0 => remaining -= n as u64,
+                _ => return self.dependency_failure(private_file, payload.file),
+            }
         }
         let after = timed(&mut st.publication_stats.filesystem_ns, || fsio::stat(&file));
         match after {
@@ -1894,7 +1890,7 @@ impl StoreShared {
         m: &DiskManifest,
         buffers: &[DiskWriteBuffer<'_>],
         sources: &mut [DiskWriteSource<'_>],
-        staging: &mut [u8],
+        staging: Option<&Region>,
         access: Option<&DiskStagingAccess<'_>>,
     ) -> Result<()> {
         Self::require_recovered(st)?;
@@ -1930,7 +1926,7 @@ impl StoreShared {
         // Streamed checksums are final only after the payloads are written:
         // validate the manifest and reserve its encoding before admitting
         // any disk writes, and encode it once they are durable.
-        let streamed = !staging.is_empty();
+        let streamed = staging.is_some();
         let mut bytes = Vec::new();
         let manifest_bytes = if streamed {
             let total = validate_and_size(m)?;
@@ -1989,7 +1985,7 @@ impl StoreShared {
                     if d.source.is_none()
                         && source.bytes == d.payload.bytes
                         && source.alignment != 0
-                        && staging.len() >= source.alignment
+                        && staging.is_some_and(|staging| staging.len() >= source.alignment)
                         && source.bytes.is_multiple_of(source.alignment as u64) =>
                 {
                     d.source = Some(i);
@@ -2254,13 +2250,14 @@ impl StoreShared {
                         .and_then(|source| sources.get_mut(source))
                         .ok_or(Error::Logic("missing publication source"))?;
                     let total = d.payload.bytes;
+                    let staging = staging.ok_or(Error::Logic("missing publication staging"))?;
                     let half = (staging.len() / 2) / source.alignment * source.alignment;
                     // With room for two pieces of 64 KiB or more, read one
                     // while the other is checksummed and written.
                     let mut crc = None;
                     if half >= 64 << 10 && total > half as u64 {
-                        crc =
-                            self.write_lanes(st, &target, source, total, staging, half, access)?;
+                        let lanes = [staging.prefix(half)?, staging.sub(half, half)?];
+                        crc = self.write_lanes(st, &target, source, total, &lanes, access)?;
                     }
                     let crc = match crc {
                         Some(crc) => crc,
@@ -2275,19 +2272,21 @@ impl StoreShared {
                                     (access.release)();
                                     return Err(error);
                                 }
-                                let piece = (piece_bytes as u64).min(total - offset) as usize;
+                                let bytes = (piece_bytes as u64).min(total - offset);
                                 let result = (|| -> Result<()> {
-                                    (source.read)(offset, &mut staging[..piece])?;
-                                    crc = timed(&mut st.publication_stats.checksum_ns, || {
-                                        disk_checksum(&staging[..piece], crc)
-                                    });
-                                    self.write_file(st, &target, &staging[..piece])
+                                    let piece = staging.prefix(bytes as usize)?;
+                                    (source.read)(offset, &piece)?;
+                                    let mut cost = WriteCost::default();
+                                    let written =
+                                        self.write_piece(&mut cost, &target, &piece, &mut crc);
+                                    cost.add_to(&mut st.publication_stats);
+                                    written
                                 })();
                                 if let Some(access) = access {
                                     (access.release)();
                                 }
                                 result?;
-                                offset += piece as u64;
+                                offset += bytes;
                             }
                             crc
                         }
@@ -3005,11 +3004,12 @@ impl DiskStore {
         buffers: &[DiskWriteBuffer<'_>],
     ) -> Result<()> {
         let mut st = self.shared.lock_io();
-        self.shared.publish(&mut st, manifest_file, manifest, buffers, &mut [], &mut [], None)
+        self.shared.publish(&mut st, manifest_file, manifest, buffers, &mut [], None, None)
     }
 
-    /// Publishes from sources through one caller-admitted staging piece; no
-    /// payload-sized allocation. Waiting for the I/O lock honours `stop`: it
+    /// Publishes from sources through caller-admitted host staging, from which
+    /// the pieces are checksummed and written; no payload-sized allocation
+    /// and no copy of a piece. Waiting for the I/O lock honours `stop`: it
     /// sleeps until the lock is released or `stop` is requested, where Gufo
     /// retries every 1 ms.
     #[allow(clippy::too_many_arguments)]
@@ -3018,7 +3018,7 @@ impl DiskStore {
         manifest_file: DiskFileId,
         manifest: &DiskManifest,
         sources: &mut [DiskWriteSource<'_>],
-        staging: &mut [u8],
+        staging: &Region,
         observation: Option<&mut DiskPublicationStats>,
         access: Option<&DiskStagingAccess<'_>>,
         stop: &StopToken,
@@ -3058,7 +3058,15 @@ impl DiskStore {
                     return Err(Error::Cancelled("cache publication cancelled"));
                 }
             }
-            self.shared.publish(&mut st, manifest_file, manifest, &[], sources, staging, access)
+            self.shared.publish(
+                &mut st,
+                manifest_file,
+                manifest,
+                &[],
+                sources,
+                Some(staging),
+                access,
+            )
         })();
         let observed = difference(&st.publication_stats, &before);
         if let Some(observation) = observation {

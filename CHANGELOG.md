@@ -22,6 +22,21 @@ Notable user-facing changes are recorded here. Versions follow
   and drafts of such requests do. The first wide pass allocates its rollback
   state, which the load counts, and with sessions that leave less memory the
   load narrows the pass instead of refusing them.
+* The log line of a request answered with a 4xx or 5xx status names its
+  `error_code=`, as in Gufo; it was missing on every route whose answer is
+  sent whole.
+* After a HIP fault that leaves a stream refusing all further work on a device
+  that still answers the health probe, `gufo serve llm` reports the device as
+  lost (503 `device_lost` on requests, `/health` and `/ready`) and exits with
+  status 75 for its supervisor. Until now `/health` stayed 200 while every
+  request failed for good.
+* After a lost device `gufo serve` waits 250 ms before it shuts down, so the
+  requests that failed with it receive their 503 or terminal error event. The
+  shutdown could close their connections first.
+* `event=persistence_incomplete`, logged when a queued write of the disk
+  cache does not complete, always names its `reason` (`superseded`,
+  `retired`, `dependency_lost`, `stopped` or `failed` with the `error`)
+  instead of `retired` alone ([KV cache](docs/KV-CACHE.md)).
 * Sampling takes less host time per token under `min_p` without top-k and
   top-p, with penalties, and in requests with `logprobs`; tokens and log
   probabilities do not change.

@@ -996,21 +996,18 @@ impl StreamedStore {
             lock(&piece).take();
         };
         let access = DiskStagingAccess { acquire: &acquire, release: &release };
-        let staging = &self.staging;
         let mut writes: Vec<DiskWriteSource<'_>> = Vec::with_capacity(sources.len());
         for source in sources.iter() {
             writes.push(DiskWriteSource {
                 private_file: source.private_file,
                 file: source.file,
                 bytes: source.bytes,
-                read: Box::new(move |offset, piece: &mut [u8]| {
+                read: Box::new(move |offset, piece: &Region| {
                     check_stop(stop)?;
                     let mut costs = TransferTiming::default();
                     let result = (|| {
                         let mut stream = self.stream(&mut costs, self.write_lease.as_ref())?;
-                        let destination = staging.sub(0, piece.len())?;
-                        settle(source.read(offset, &destination, stream.as_mut())?, &mut costs)?;
-                        destination.copy_to(piece)?;
+                        settle(source.read(offset, piece, stream.as_mut())?, &mut costs)?;
                         check_stop(stop)?;
                         costs.bytes += piece.len() as u64;
                         costs.pieces += 1;
@@ -1026,14 +1023,14 @@ impl StreamedStore {
         // checksummed and written, and still release the staging access and
         // recheck `model_idle` every two pieces for foreground restores
         // (Gufo #1549).
-        let mut host = vec![0; self.staging.len().min(2 * self.piece_bytes)];
+        let staging = self.staging.prefix(self.staging.len().min(2 * self.piece_bytes))?;
         lock(timing).allocator_ns += elapsed(start);
         let mut costs = DiskPublicationStats::default();
         let published = self.disk.publish_stream(
             file,
             manifest,
             &mut writes,
-            &mut host,
+            &staging,
             Some(&mut costs),
             Some(&access),
             stop,
@@ -1933,9 +1930,34 @@ pub struct PersistenceQueueStats {
     pub timing: TransferTiming,
 }
 
-/// Called with a checkpoint and whether its publication succeeded; false
-/// also for superseded work. Runs outside the queue lock.
-pub type PersistenceCompleted = Arc<dyn Fn(CheckpointId, bool) + Send + Sync>;
+/// Why a queued write did not publish its checkpoint.
+#[derive(Debug, Clone, Copy)]
+pub enum Unpublished<'a> {
+    /// A newer queued write covers it, or it was discarded before it began.
+    Superseded,
+    /// A write whose files it shares did not publish them.
+    DependencyLost,
+    /// The queue stopped.
+    Stopped,
+    /// The store refused or failed the write.
+    Failed(&'a Error),
+}
+
+impl std::fmt::Display for Unpublished<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Superseded => f.write_str("superseded"),
+            Self::DependencyLost => f.write_str("dependency_lost"),
+            Self::Stopped => f.write_str("stopped"),
+            Self::Failed(error) => write!(f, "failed error=\"{error}\""),
+        }
+    }
+}
+
+/// Called with a checkpoint and whether it was published. Runs outside the
+/// queue lock.
+pub type PersistenceCompleted =
+    Arc<dyn Fn(CheckpointId, std::result::Result<(), Unpublished<'_>>) + Send + Sync>;
 
 /// Asked to free disk capacity for a job refused for want of it; true
 /// retries the write.
@@ -2528,13 +2550,14 @@ impl QueueShared {
                     let id = doomed.manifest.checkpoint;
                     drop(doomed);
                     if let Some(completed) = &self.config.completed {
-                        completed(id, false);
+                        completed(id, Err(Unpublished::DependencyLost));
                     }
                     self.change(|state| state.discard_callbacks -= 1);
                     continue;
                 }
             };
             let mut succeeded = false;
+            let mut failure = None;
             let mut timing = TransferTiming::default();
             // Yield to the model only for a bounded time. Under continuous
             // load the model is never idle, and a job that never starts
@@ -2574,10 +2597,14 @@ impl QueueShared {
                         {
                             continue;
                         }
+                        failure = Some(Error::DiskExhausted);
                         break;
                     }
                     // Non-capacity failures never evict another checkpoint.
-                    Err(_) => break,
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
                 }
             }
             // As for discarded jobs, dependents take over or see the loss
@@ -2596,7 +2623,13 @@ impl QueueShared {
             if let Some(completed) = &self.config.completed {
                 // Publication stays durable and discoverable at restart even
                 // if optional serving metadata cannot be admitted now.
-                completed(job.manifest.checkpoint, succeeded);
+                let outcome = match &failure {
+                    _ if succeeded => Ok(()),
+                    // A stop also ends the write it interrupts.
+                    Some(error) if !token.stop_requested() => Err(Unpublished::Failed(error)),
+                    _ => Err(Unpublished::Stopped),
+                };
+                completed(job.manifest.checkpoint, outcome);
             }
             self.change(|state| {
                 if succeeded {
@@ -2802,7 +2835,7 @@ impl PersistenceQueue {
         drop(state);
         if let Some(completed) = &shared.config.completed {
             for id in superseded {
-                completed(id, false);
+                completed(id, Err(Unpublished::Superseded));
             }
         }
         shared.notify();
@@ -2860,7 +2893,7 @@ impl PersistenceQueue {
         shared.notify();
         drop(discarded);
         if let Some(completed) = &shared.config.completed {
-            completed(id, false);
+            completed(id, Err(Unpublished::Superseded));
         }
         shared.change(|state| state.discard_callbacks -= 1);
         true

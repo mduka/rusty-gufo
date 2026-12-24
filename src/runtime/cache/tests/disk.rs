@@ -14,8 +14,8 @@ use gufo_cache::disk::{
 };
 use gufo_cache::{
     CheckpointId, ComponentDescriptor, ComponentId, ComponentKind, ComponentPosition, Error,
-    LedgerStep, LineageId, ResourceCategory, ResourceLedger, ResourceLimits, Rows, StopToken,
-    Token,
+    HostMemory, LedgerStep, LineageId, Region, ResourceCategory, ResourceLedger, ResourceLimits,
+    Rows, StopToken, Token,
 };
 
 fn ledger() -> ResourceLedger {
@@ -1054,39 +1054,36 @@ fn capacity_before_payload_reads() {
     let next_size = encode_manifest(&next).expect("encode").len() as u64;
     let copied = std::cell::Cell::new(0usize);
     let faults = IoFaults::new();
-    let mut staging = [0u8; 4096];
-    let publish_next =
-        |store: &DiskStore, staging: &mut [u8], chunk: &[u8], next: &DiskManifest| {
-            let mut sources = [
-                DiskWriteSource {
-                    private_file: false,
-                    file: id(1),
-                    bytes: chunk.len() as u64,
-                    read: Box::new(|offset, destination: &mut [u8]| {
-                        destination.copy_from_slice(
-                            &chunk[offset as usize..offset as usize + destination.len()],
-                        );
-                        copied.set(copied.get() + destination.len());
-                        Ok(())
-                    }),
-                    alignment: 1,
-                },
-                DiskWriteSource {
-                    private_file: true,
-                    file: id(13),
-                    bytes: 16,
-                    read: Box::new(|offset, destination: &mut [u8]| {
-                        destination.copy_from_slice(
-                            &state[offset as usize..offset as usize + destination.len()],
-                        );
-                        copied.set(copied.get() + destination.len());
-                        Ok(())
-                    }),
-                    alignment: 1,
-                },
-            ];
-            store.publish_stream(id(8), next, &mut sources, staging, None, None, &StopToken::none())
-        };
+    let staging = HostMemory::region(4096);
+    let publish_next = |store: &DiskStore, staging: &Region, chunk: &[u8], next: &DiskManifest| {
+        let mut sources = [
+            DiskWriteSource {
+                private_file: false,
+                file: id(1),
+                bytes: chunk.len() as u64,
+                read: Box::new(|offset, destination: &Region| {
+                    destination
+                        .copy_from(&chunk[offset as usize..offset as usize + destination.len()])?;
+                    copied.set(copied.get() + destination.len());
+                    Ok(())
+                }),
+                alignment: 1,
+            },
+            DiskWriteSource {
+                private_file: true,
+                file: id(13),
+                bytes: 16,
+                read: Box::new(|offset, destination: &Region| {
+                    destination
+                        .copy_from(&state[offset as usize..offset as usize + destination.len()])?;
+                    copied.set(copied.get() + destination.len());
+                    Ok(())
+                }),
+                alignment: 1,
+            },
+        ];
+        store.publish_stream(id(8), next, &mut sources, staging, None, None, &StopToken::none())
+    };
     for limit in [capacity, capacity + next_size] {
         let store =
             DiskStore::open_with_faults(&ledger, &path, limit, faults.clone()).expect("open");
@@ -1101,7 +1098,7 @@ fn capacity_before_payload_reads() {
         // Eviction can retry the same checkpoint several times. None of those
         // refusals reads shared files or copies new payloads.
         for _ in 0..3 {
-            let result = publish_next(&store, &mut staging, &chunk, &next);
+            let result = publish_next(&store, &staging, &chunk, &next);
             assert!(matches!(result, Err(Error::DiskExhausted)), "{result:?}");
             assert_eq!(store.stats().managed_bytes, capacity);
         }
@@ -1115,7 +1112,7 @@ fn capacity_before_payload_reads() {
             DiskStore::open_with_faults(&ledger, &path, capacity + next_size + 16, faults.clone())
                 .expect("open");
         faults.payload_bytes.store(0, Ordering::SeqCst);
-        publish_next(&store, &mut staging, &chunk, &next).expect("publish stream");
+        publish_next(&store, &staging, &chunk, &next).expect("publish stream");
         assert!(store.open_snapshot(CheckpointId(7)).expect("open").is_some());
         assert!(store.open_snapshot(CheckpointId(8)).expect("open").is_some());
         assert_eq!(faults.payload_bytes.load(Ordering::SeqCst), chunk.len() as u64);
@@ -1149,7 +1146,7 @@ fn capacity_before_payload_reads() {
             id(9),
             &corrupted,
             &mut sources,
-            &mut staging,
+            &staging,
             None,
             None,
             &StopToken::none(),
@@ -1669,16 +1666,16 @@ fn publish_tokens(store: &DiskStore, m: &DiskManifest, stream: bool) {
         private_file: true,
         file,
         bytes: TOKEN_STATE.len() as u64,
-        read: Box::new(|offset, destination: &mut [u8]| {
+        read: Box::new(|offset, destination: &Region| {
             let offset = offset as usize;
-            destination.copy_from_slice(&TOKEN_STATE[offset..offset + destination.len()]);
+            destination.copy_from(&TOKEN_STATE[offset..offset + destination.len()])?;
             Ok(())
         }),
         alignment: 1,
     }];
-    let mut staging = [0u8; 4096];
+    let staging = HostMemory::region(4096);
     store
-        .publish_stream(name, &streamed, &mut sources, &mut staging, None, None, &StopToken::none())
+        .publish_stream(name, &streamed, &mut sources, &staging, None, None, &StopToken::none())
         .expect("publish");
 }
 
@@ -1897,15 +1894,17 @@ fn double_buffered_stream_write_and_empty_source_inheritance() {
         ..DiskManifest::default()
     };
     parent.compatibility[0] = 1;
-    let mut staging = vec![0u8; 128 << 10];
+    let staging = HostMemory::region(128 << 10);
     let mut sources = [DiskWriteSource {
         private_file: false,
         file: id(100),
         bytes: CHUNK_BYTES as u64,
-        read: Box::new(|offset, destination: &mut [u8]| {
+        read: Box::new(|offset, destination: &Region| {
             let offset = offset as usize;
-            destination.copy_from_slice(&payload[offset..offset + destination.len()]);
-            Ok(())
+            // The pieces take turns in the two lanes of the staging itself.
+            assert!(destination.same_memory(&staging));
+            assert_eq!(destination.offset(), offset % (128 << 10));
+            destination.copy_from(&payload[offset..offset + destination.len()])
         }),
         alignment: 16,
     }];
@@ -1934,7 +1933,7 @@ fn double_buffered_stream_write_and_empty_source_inheritance() {
             id(10),
             &parent,
             &mut sources,
-            &mut staging,
+            &staging,
             Some(&mut stats),
             Some(&access),
             &StopToken::none(),
@@ -1955,7 +1954,7 @@ fn double_buffered_stream_write_and_empty_source_inheritance() {
     let mut child = parent.clone();
     child.checkpoint = CheckpointId(11);
     store
-        .publish_stream(id(11), &child, &mut [], &mut staging, None, None, &StopToken::none())
+        .publish_stream(id(11), &child, &mut [], &staging, None, None, &StopToken::none())
         .expect("publish");
     let child_description =
         store.describe(CheckpointId(11)).expect("describe").expect("description");

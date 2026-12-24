@@ -13,7 +13,7 @@ use gufo_cache::disk::{
 use gufo_cache::streaming::{
     CopyRows, ModelYield, PersistenceDependency, PersistenceJob, PersistenceQueue,
     PersistenceQueueConfig, PersistenceSource, PrefetchCursor, StagingAllocator, StreamedStore,
-    TransferTiming, minimum_staging_bytes,
+    TransferTiming, Unpublished, minimum_staging_bytes,
 };
 use gufo_cache::testing::{FakeAdapter, FakeSlot, FakeStream, TARGET};
 use gufo_cache::{
@@ -1252,8 +1252,8 @@ fn newest_pending_frontier_survives() {
             config.yield_limit = Duration::from_secs(3600);
             config.completed = {
                 let (query, discarded) = (query.clone(), discarded.clone());
-                Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
-                    if checkpoint == CheckpointId(2) && !succeeded {
+                Some(Arc::new(move |checkpoint: CheckpointId, outcome| {
+                    if checkpoint == CheckpointId(2) && outcome.is_err() {
                         // Replacement callbacks may query the queue; neither
                         // runs under the queue lock.
                         let queue = query.get().and_then(Weak::upgrade).expect("queue");
@@ -1427,9 +1427,9 @@ fn discard_pending_releases_pins_and_drain_waits_for_its_callback() {
     config.yield_limit = Duration::from_secs(3600);
     config.completed = {
         let (entered, release) = (entered.clone(), release.clone());
-        Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
+        Some(Arc::new(move |checkpoint: CheckpointId, outcome| {
             if checkpoint == CheckpointId(2) {
-                assert!(!succeeded);
+                assert!(matches!(outcome, Err(Unpublished::Superseded)));
                 entered.wait();
                 release.wait();
             }
@@ -1644,7 +1644,7 @@ fn completion_queue(
     depth: usize,
     idle: &Idle,
     started: &Arc<AtomicBool>,
-    completions: &Arc<Mutex<Vec<(u64, bool)>>>,
+    completions: &Arc<Mutex<Vec<(u64, String)>>>,
 ) -> PersistenceQueue {
     let mut config = {
         let (idle, started, changed) = (idle.clone(), started.clone(), idle.changed.clone());
@@ -1661,8 +1661,9 @@ fn completion_queue(
     config.yield_limit = Duration::from_secs(3600);
     config.completed = {
         let completions = completions.clone();
-        Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
-            completions.lock().expect("completions").push((checkpoint.0, succeeded));
+        Some(Arc::new(move |checkpoint: CheckpointId, outcome| {
+            let outcome = outcome.map_or_else(|reason| reason.to_string(), |()| "published".into());
+            completions.lock().expect("completions").push((checkpoint.0, outcome));
         }))
     };
     PersistenceQueue::new(ledger, streams.clone(), config).expect("queue")
@@ -1712,7 +1713,8 @@ fn dependent_write_waits_for_its_ancestor() {
     assert!(!dependency.written() && !dependency.lost());
     idle.store(true, Ordering::Relaxed);
     queue.drain();
-    assert_eq!(*completions.lock().expect("completions"), [(1, true), (2, true), (3, true)]);
+    let published = [1, 2, 3].map(|id| (id, "published".to_owned()));
+    assert_eq!(*completions.lock().expect("completions"), published);
     assert!(dependency.written() && dependency.writer() == CheckpointId(2));
     assert!(open(&disk, CheckpointId(2)).is_some() && open(&disk, CheckpointId(3)).is_some());
     assert_restores(&streams, &child, 3);
@@ -1761,7 +1763,15 @@ fn failed_ancestor_fails_its_dependents() {
     let stats = queue.stats();
     assert!(stats.pending == 0 && stats.pinned_bytes == 0);
     assert!(stats.failed == 2 && stats.completed == 1);
-    assert_eq!(*completions.lock().expect("completions"), [(1, true), (2, false), (3, false)]);
+    assert_eq!(
+        *completions.lock().expect("completions"),
+        [
+            (1, "published".to_owned()),
+            (2, "failed error=\"copy failed\"".to_owned()),
+            // It took over the source that failed its parent.
+            (3, "failed error=\"copy failed\"".to_owned()),
+        ]
+    );
     assert!(open(&disk, CheckpointId(1)).is_some());
     assert!(open(&disk, CheckpointId(2)).is_none() && open(&disk, CheckpointId(3)).is_none());
 }
@@ -1909,8 +1919,8 @@ fn recording_queue(
     config.yield_limit = Duration::from_secs(3600);
     config.completed = {
         let superseded = superseded.clone();
-        Some(Arc::new(move |checkpoint: CheckpointId, succeeded: bool| {
-            if !succeeded {
+        Some(Arc::new(move |checkpoint: CheckpointId, outcome| {
+            if outcome.is_err() {
                 superseded.lock().expect("superseded").push(checkpoint);
             }
         }))

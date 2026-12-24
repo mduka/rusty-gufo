@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError};
 
 use crate::error::{ErrorKind, HipError, LaunchError, check};
@@ -60,8 +60,7 @@ pub fn device_memory_raw() -> Result<(usize, usize), HipError> {
     Ok((free.min(REPORTED_FREE_CAP.load(Ordering::Relaxed)), total))
 }
 
-static REPORTED_FREE_CAP: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(usize::MAX);
+static REPORTED_FREE_CAP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Caps the free memory [`device_memory`] reports, process-wide; `usize::MAX`
 /// lifts the cap. For tests of what callers do without device headroom.
@@ -167,14 +166,46 @@ impl Drop for StreamInner {
     }
 }
 
+/// Streams alive that a sticky device fault poisoned.
+static POISONED: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a live stream of this process refuses all work after a sticky
+/// device fault: its owner can compute nothing until it is rebuilt, whatever
+/// the device still does on other streams.
+pub(crate) fn any_poisoned() -> bool {
+    POISONED.load(Ordering::Acquire) != 0
+}
+
+/// The sticky error that poisoned a stream, counted in [`POISONED`] for as
+/// long as the stream lives.
+struct Poison(Cell<Option<HipError>>);
+
+impl Poison {
+    fn set(&self, error: HipError) {
+        if self.0.get().is_none() {
+            self.0.set(Some(error));
+            POISONED.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for Poison {
+    fn drop(&mut self) {
+        if self.0.get().is_some() {
+            POISONED.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// An in-order HIP stream.
 ///
 /// `Send` but not `Sync`: one thread enqueues at a time, so launch order is
 /// that thread's program order. After a sticky device fault the stream is
-/// poisoned and refuses further work; the engine owning it must be rebuilt.
+/// poisoned and refuses further work; the engine owning it must be rebuilt,
+/// and until then a [`crate::DeviceProbe`] reports the context as lost.
 pub struct Stream {
     inner: Arc<StreamInner>,
-    poison: Cell<Option<HipError>>,
+    poison: Poison,
     recorder: RefCell<Option<RecorderSlot>>,
     _not_sync: PhantomData<Cell<()>>,
 }
@@ -190,7 +221,7 @@ impl Stream {
         let id = NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             inner: Arc::new(StreamInner { raw, id, capturing: AtomicBool::new(false) }),
-            poison: Cell::new(None),
+            poison: Poison(Cell::new(None)),
             recorder: RefCell::new(None),
             _not_sync: PhantomData,
         })
@@ -211,12 +242,12 @@ impl Stream {
 
     /// The sticky error that poisoned this stream, if any.
     pub fn poisoned(&self) -> Option<HipError> {
-        self.poison.get()
+        self.poison.0.get()
     }
 
     /// Fails fast when an earlier sticky error poisoned the stream.
     pub fn ensure_healthy(&self) -> Result<(), HipError> {
-        match self.poison.get() {
+        match self.poison.0.get() {
             None => Ok(()),
             Some(cause) => Err(HipError { kind: ErrorKind::Poisoned, ..cause }),
         }
@@ -227,9 +258,8 @@ impl Stream {
     pub fn observe<T>(&self, result: Result<T, HipError>) -> Result<T, HipError> {
         if let Err(error) = &result
             && error.is_sticky()
-            && self.poison.get().is_none()
         {
-            self.poison.set(Some(*error));
+            self.poison.set(*error);
         }
         result
     }
@@ -2015,6 +2045,7 @@ mod tests {
 
     #[test]
     fn a_failed_event_creation_enqueues_nothing() {
+        let _faults = fault::sticky();
         // Event creation fails, then synchronisation would fail too. The
         // event comes first, so no copy is in flight.
         let (stream, device, mut pinned) = setup();
@@ -2036,6 +2067,7 @@ mod tests {
 
     #[test]
     fn an_unconfirmed_copy_locks_the_buffer_for_good() {
+        let _faults = fault::sticky();
         let (stream, device, mut pinned) = setup();
         fault::inject("hipEventRecord", 2);
         fault::inject("hipStreamSynchronize", 700);
@@ -2049,6 +2081,7 @@ mod tests {
 
     #[test]
     fn a_failed_wait_locks_the_buffer_for_good() {
+        let _faults = fault::sticky();
         let (stream, device, mut pinned) = setup();
         stream.download_async(device.as_slice(), &mut pinned).unwrap();
         fault::inject("hipEventSynchronize", 700);

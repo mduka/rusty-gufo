@@ -111,6 +111,7 @@ Against Gufo v0.44.0, and for inference against each model's reference above, fo
 | Component-cache backing | Pinned 64 KiB pages in segments of at least 128 MiB, committed ahead of each prefill on a helper thread until 2 GiB (prompts of at least 512 tokens) or the model's short target are free (1 GiB for dense Qwen and DeepSeek V4 Flash, 512 MiB for the others; Gufo: 2 GiB or 1 GiB), or by a capture that finds no free space. Before readiness the server commits free warm backing of `--cache-ram-warm-bytes`, by default the model's (2 GiB for dense Qwen and DeepSeek V4 Flash, 512 MiB for the others; Gufo commits a fixed 2 GiB), and after 30 s without cache work free segments beyond it go back to the system (Gufo keeps what it committed until exit). The backing events (`backing_prepared`, `backing_grown`, `backing_released`, `backing_limited`) and `transfer_resources` reach the server log for every model; Gufo's Flash-Next routes them to its log, its other runners pass no-op log hooks. Pages HIP refuses to register are used pageable. Not ported: the io_uring long-term page pin (`long_term_pinned_bytes` stays 0). |
 | RAM cache on state pages (Gufo #1251, #1272, #1275) | Where sessions map their state as rows are written and the GPU heap covers host memory, the cache's segments take state pages the CPU maps at their GPU address and lends whole free pages to sessions at the host floor, as Gufo's. Under host pressure whole free state pages go back to the driver first, then pinned segments, and growth commits the state pages again at their addresses behind the remap barrier, as Gufo's; pinned segments given back leave the pool and come back as new segments (Gufo keeps their blocks reserved and recommits them first), and relief stops evicting once nothing it can give back is left. Transfers to and from state pages take the stream path as for registered pinned pages, the snapshot kernel at the pages' own address (their device alias, as Gufo's `CopySnapshot` finds it) where its alignment and size rule holds and `hipMemcpyAsync` otherwise, never Gemma 4's gather. |
 | Shared session state (Gufo #1258, #1264, #1974, #2114) | As Gufo's, for Qwen3.8 27B, Flash-Next and DeepSeek V4 Flash: sessions that do not all fit at full context share the demand-mapped state of those that do, requests reserve their tokens and wait in arrival order, reclaim trims tails and drops idle frontiers (disk writes reading rows in place last, up to 30 s), decoders claim ahead, pause, and the youngest is stopped with 503 `memory_pressure`; 507 `insufficient_memory_permanent`, `/props` `max_prompt_tokens` and `/metrics` `gufo_shared_state_*` as Gufo's, and admission counts paused requests against the sessions, as Gufo's does since #1974. The load narrows wide copy verification until the sessions fit, as Gufo's. The 27B and dense Qwen3.5 share one activation scratch and one DFlash2 drafter per model where Gufo builds an executor arena (about 2.3 GB of prompt-batch scratch at 4,096 rows, its own BLAS handles) and a draft backend per session, so a session claims less here: near the boundary one more session can fit at full context (where Gufo would already share state), the RAM admission's host term is higher by those allocations, and a load creates its sessions in microseconds, before the state-page pool's 8 GiB warm-up has run, where Gufo's slower session creation lets the pool refill it between sessions (a four-session 27B DFlash2 load ends with about 6 GiB pooled here and about 21 GiB in Gufo; the same requests get the same replies). |
+| Sticky HIP faults | A HIP stream refuses all work after an error that leaves its context unusable (214, 700, 702, 710, 719, 999), and the device probe reports the context as lost while such a stream lives, so the server answers 503 `device_lost` and exits with status 75 for its supervisor. Gufo's streams keep no such state: its server carries on when the probe's own copy still succeeds. Errors of a call alone leave both serving. After any loss `gufo serve` waits 250 ms before the shutdown, so the requests that failed with the device get their answers; Gufo raises `SIGTERM` before it sends the answer, which closes the connection first when the shutdown wins. |
 | Remap barrier (Gufo #1308) | As Gufo's, a settle waits for the device; instead of keeping it idle for 400 us it has the kernel driver flush the process's GPU translations (it frees the 4 MiB block the previous flush allocated and allocates the next) and fails, settling nothing, when three attempts fail, as Gufo #1429 does (Gufo 0.36.0 waits for the idle time only; Gufo 0.38.0 flushes as well and, since Gufo #1455, skips the idle time where the flush runs, as here). The flush alone reaches every remapped address for kernels and the copy engine, quiet and beside another process (`remap_probes`), so a settle takes 0.07 ms instead of 0.48 ms with the idle time (gfx1151, 2,000 settles each). A region whose growth met a failed settle keeps the pages it mapped, unpublished, and owes their barrier and clear to its next call, and so after a failed access change or clear (owing the access too); Gufo #1429 and #1531 give back every page the device may not use yet. Its device synchronisation waits until no graph capture runs (a synchronisation invalidates another thread's capture), and a settle on a thread that captures settles nothing, so the remapped rows stay unpublished until a later settle; Gufo synchronises regardless. Gufo's idle time does not reach them while another process keeps the GPU busy (its own `idle2.hip` on gfx1151: 20 of 100 remaps new, the other 80 still old after 500 ms; with the flush 100 of 100), a gap of in-tree amdgpu drivers before Linux commit 566ed98e48be. The barrier's kernel-read probes are GPU tests (`gufo-hip --test remap_probes`). |
 | Address reuse (Gufo #1544) | As Gufo's: the driver may hand a range given back to the next reservation in the process, so gufo-mem's `address_space` keeps one stamp of the ranges given back, which only rises; gufo-hip's ranges raise it to their last unmap before they free their addresses. A region created before a barrier ran since settles first, a scratch arena settles before the first pages it maps there (resident or transient), the park notes a remap for a page at a new chunk and the lendable range for the first page it commits. `PagePark::park` runs a barrier still pending before it returns the page, since the cache reads payloads on other threads, and refuses the page when that barrier fails. Rust's scratch arenas and lendable ranges keep their addresses for the process (Gufo's give them back), and Gufo's expert stream store has no Rust counterpart. GPU tests: `gufo-hip --test address_reuse`. |
 | Threads sharing the page pool (Gufo #1562) | As Gufo's: remap-barrier holds belong to their thread and count (`release` ends one, a settle or `release_all` all of this thread's, another thread's calls none; a thread that holds itself waits only for another thread's settle; 64 fixed places, a 65th holder waits for one); `PagePool::aliases_for_copy` takes a copy run's scratch aliases at once and, past its first settle, waits up to `PagePool::ALIAS_WAIT` (250 ms, one budget per write) for other threads to give theirs back or queue them, then takes those free, so runs shorten instead of failing, as they do around stuck aliases (`copy_run_limit`); an alias dropped unqueued is given back (`CopySource`); a rewrite queues its copies and clears only after its access change; a settle that cannot take the settle lock returns at once when it has no work of its own, no remap pending and no alias to unmap, and a later settle of an alias request waits for another thread's only while the request's wait lasts and some alias is free; a region that unmaps pages cancels the work a running settle took into them and waits only for work it launched; `settle_barrier` runs the barrier alone and none of the queued work; `settle_remaps` ends this thread's holds also when another thread's barrier answered them; a write that fails ends its holds. Rust launches a settle's copies as one `fix_pages` batch under a `launch` lock, and a region that cancels launched work waits for that lock (Gufo synchronises the pool's stream); the settle lock is a flag and condition variable, so the bounded wait does not poll (Gufo's timed mutex); `count_fixups` notifies alias waiters only while some wait. Gufo's `AllocatesNothing` and `AllocationFailureTakesNoAlias` have no Rust counterpart: a counting allocator needs `unsafe` gufo-mem may not hold, and Rust aborts on a failed allocation. Host tests: `gufo-mem --test shared_pages` (the fault and sharing tests on the fake backend), `--test remap_barrier`; GPU: `gufo-hip --test state_region`. |
@@ -306,8 +307,8 @@ On the device (2026-12-22), against the C++ build of v0.44.0:
 - Speech recognition: the ASR device tests and `model_services.py` pass
   (11 of 11 on both sides, also with Nemotron 3.5 ASR), and
   `tools/serving/serve-diff.py --asr` finds its 62 records, the new cases
-  included, equal; their log lines differ, as rusty-gufo's completion lines
-  of 4xx and 5xx answers carry no `error_code=` yet.
+  included, equal; their log lines differed, as rusty-gufo's completion
+  lines of 4xx and 5xx answers carried no `error_code=` then.
 - Command lines: `--speculative off` and `none` turn Inkling 2 Mini's
   DFlash2 drafting off on both sides, with the same outputs (the Loom
   package at hand has no drafter), `--reasoning-effort` reaches the
@@ -316,8 +317,8 @@ On the device (2026-12-22), against the C++ build of v0.44.0:
   while DeepSeek V4 Flash measures.
 - `pi_agent.py` (3 of 3), `openai_sdk.py`'s prefill scheduling and logprobs
   cases, `gufo diagnose` and the device probe pass. `device_loss.py` passes
-  7 of 10 cases, as before the sync: rusty-gufo treats HIP error 719 as
-  sticky (the recoverable and probe-timeout cases), and the
+  7 of 10 cases, as before the sync: rusty-gufo treats HIP error 719, which
+  the recoverable and probe-timeout cases injected then, as sticky, and the
   blocked-writer-watchdog case fails on C++ too.
 - Flash-Next's dynamic YaRN restore check (`component_adapter.rs`, Gufo's
   `CheckDynamicYarn`) measures a mean logit distance of 0.71665 since
@@ -388,7 +389,7 @@ outputs equal):
 | `serve-nemochonk-mtp` | 1.005 | 1.002 | 0.964 | 0.977 | pass, with a warning: first token up to 1.007 |
 | `serve-nemochonk-mtp-t08` | 0.995 | 0.968 | 0.965 | 0.977 | pass |
 | `serve-q4-ar-mixed` | 1.001 | 1.000 | – | 0.976 | fail: first token of the shortest prompt in a burst, 1.038 |
-| `serve-q4-ar-prefix-disk` | 1.019 | 1.009 | – | 0.975 | fail: first token and time per output token of a lone request |
+| `serve-q4-ar-prefix-disk` | 0.995 | 1.007 | – | 0.975 | pass, with a warning: a lone request 1.007, its decoding 1.008 |
 | `serve-q4-mtp-lines` | 1.008 | 1.006 | 0.980 | 0.974 | fail: copies of numbered lines, alone (decoding 1.011) |
 | `serve-fn-mtp-lines` | 1.078 | 1.007 | 0.987 | 0.991 | fail: first token of a lone request |
 
@@ -397,10 +398,12 @@ outputs equal):
 - `serve-q4-ar-mixed`: v0.43.0's runs gave the same 1.040 for that prompt;
   the longer prompts of the burst get their first token 1 to 2 % sooner
   than Gufo's.
-- `serve-q4-ar-prefix-disk`: rusty-gufo before the sync against Gufo
-  v0.43.0 fails alike (1.012 and 1.010), so the sync did not cause it. In
-  the bursts the first tokens come 1 to 5 % sooner. Without a disk tier a
-  lone request's times equal Gufo's ([open work](#open-work)).
+- `serve-q4-ar-prefix-disk` ran again once disk writes went out of their
+  pinned staging, as Gufo's; copying each piece into a second host buffer
+  first, a lone request's first token took 1.019 and its output tokens 1.009
+  of Gufo's time. In the bursts the first tokens come 1 to 4 % sooner. What
+  is left of the decoding ([open work](#open-work)) is not there without a
+  disk tier.
 - `serve-q4-mtp-lines` and `serve-fn-mtp-lines` were measured with wide copy
   verification, which came after the sync; before it, a lone request of the
   former decoded at 1.8 times Gufo's time per token. `q4-ar`, `q4-mtp`,
@@ -772,12 +775,10 @@ not the runtime it loads; check that with `ldd`.
   ([against v0.44.0](#against-gufo-v0440),
   [against v0.43.0](#against-gufo-v0430)).
 - **Disk tier beside a lone request:** with `--cache-disk`, a lone request's
-  first token comes 1 to 2 % later than Gufo's and its decode takes 0.8 %
-  longer (`serve-q4-ar-prefix-disk`), though both sides write the same
-  checkpoints. The disk write copies every piece from pinned staging into a
-  host buffer before it checksums and writes it, and starts its helper
-  thread for each payload; Gufo writes from the staging itself, with one
-  helper for a publication. Whether that costs the time is not measured.
+  decode takes 0.8 % longer than Gufo's (`serve-q4-ar-prefix-disk`), though
+  both sides write the same checkpoints. rusty-gufo starts the writer's
+  helper thread for each payload, Gufo one for a publication; whether that
+  costs the time is not measured.
 - **qwen4exp batches:** the fused indexer on the side stream (Gufo #2088)
   waits for buffers of its own ([not carried over](#not-carried-over)), and
   no model test runs Q8_0 experts, so the batches' Q8_0 expert pairs

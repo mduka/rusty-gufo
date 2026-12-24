@@ -30,7 +30,8 @@ use gufo_cache::retention::{
 };
 use gufo_cache::streaming::{
     PersistenceDependency, PersistenceJob, PersistenceQueue, PersistenceQueueConfig,
-    PersistenceQueueStats, PersistenceSource, StreamedStore, TransferTiming, minimum_staging_bytes,
+    PersistenceQueueStats, PersistenceSource, StreamedStore, TransferTiming, Unpublished,
+    minimum_staging_bytes,
 };
 use gufo_cache::{
     Adapter, BorrowedLocation, BorrowedRows, Checkpoint, CheckpointId, CheckpointPurpose,
@@ -2536,9 +2537,9 @@ fn persistence_completed(
     model: &ModelTree,
     disk_step: usize,
     id: CheckpointId,
-    success: bool,
+    outcome: std::result::Result<(), Unpublished<'_>>,
 ) {
-    if success {
+    if outcome.is_ok() {
         reclamation.wait();
     }
     let mut guard = lock(state);
@@ -2575,7 +2576,7 @@ fn persistence_completed(
     // catalog's and the index's tries; release the store's copy on every
     // exit, including a failed track (Gufo #1476).
     let _release = ReleaseTokens(store, id);
-    if !success {
+    if let Err(reason) = outcome {
         // A descendant still needs what the queue handed on: the write
         // that took its sources pins itself there when it publishes.
         // Optional: an unpinned descendant write may fail.
@@ -2591,9 +2592,9 @@ fn persistence_completed(
         logging::info(
             "cache",
             &format!(
-                "{SCHEMA} event=persistence_incomplete checkpoint_id={} tokens={tokens}{}",
+                "{SCHEMA} event=persistence_incomplete checkpoint_id={} tokens={tokens} reason={}",
                 id.0,
-                if retired { " reason=retired" } else { "" }
+                if retired { "retired".to_owned() } else { reason.to_string() }
             ),
         );
         return;
@@ -3222,7 +3223,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
             let completed_step = options.min_checkpoint_step_tokens;
             let completed_demotion = demotion.clone();
             let completed_settled = write_settled.clone();
-            config.completed = Some(Arc::new(move |id, success| {
+            config.completed = Some(Arc::new(move |id, outcome| {
                 persistence_completed(
                     &completed_state,
                     &completed_store,
@@ -3231,7 +3232,7 @@ impl<R: TextModelRunner> ComponentTextCache<R> {
                     &completed_model,
                     completed_step,
                     id,
-                    success,
+                    outcome,
                 );
                 // Wake acquires waiting for this write after it left
                 // `pending_durable` and, on success, was tracked and indexed.

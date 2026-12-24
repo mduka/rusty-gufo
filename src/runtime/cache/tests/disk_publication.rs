@@ -18,8 +18,8 @@ use gufo_cache::disk::{
     encode_manifest,
 };
 use gufo_cache::{
-    CheckpointId, ComponentDescriptor, ComponentPosition, Error, LedgerStep, LineageId,
-    ResourceLedger, ResourceLimits, Rows, StopToken,
+    CheckpointId, ComponentDescriptor, ComponentPosition, Error, HostMemory, LedgerStep, LineageId,
+    Region, ResourceLedger, ResourceLimits, Rows, StopToken,
 };
 use rustix::io::Errno;
 
@@ -641,10 +641,10 @@ fn streamed_manifest_admission_and_retry() {
                 private_file: b.private_file,
                 file: b.file,
                 bytes: b.bytes.len() as u64,
-                read: Box::new(|offset, destination: &mut [u8]| {
+                read: Box::new(|offset, destination: &Region| {
                     reads.fetch_add(1, Ordering::SeqCst);
                     let start = offset as usize;
-                    destination.copy_from_slice(&b.bytes[start..start + destination.len()]);
+                    destination.copy_from(&b.bytes[start..start + destination.len()])?;
                     faults
                         .fail_manifest_encode
                         .store(fail_after_read.load(Ordering::SeqCst), Ordering::SeqCst);
@@ -654,8 +654,8 @@ fn streamed_manifest_admission_and_retry() {
             })
             .collect()
     };
-    let mut staging = [0u8; 4];
-    let publish = |store: &DiskStore, staging: &mut [u8]| {
+    let staging = HostMemory::region(4);
+    let publish = |store: &DiskStore, staging: &Region| {
         store.publish_stream(
             id(100),
             &f.manifest,
@@ -676,7 +676,7 @@ fn streamed_manifest_admission_and_retry() {
         {
             let store = open(total - 1);
             reads.store(0, Ordering::SeqCst);
-            assert!(matches!(publish(&store, &mut staging), Err(Error::DiskExhausted)));
+            assert!(matches!(publish(&store, &staging), Err(Error::DiskExhausted)));
             assert_eq!(reads.load(Ordering::SeqCst), 0);
             assert_eq!(managed(&path), 0);
         }
@@ -690,7 +690,7 @@ fn streamed_manifest_admission_and_retry() {
             for attempt in 0..2 {
                 reads.store(0, Ordering::SeqCst);
                 fail_after_read.store(true, Ordering::SeqCst);
-                let result = publish(&store, &mut staging);
+                let result = publish(&store, &staging);
                 faults.fail_manifest_encode.store(false, Ordering::SeqCst);
                 fail_after_read.store(false, Ordering::SeqCst);
                 assert!(matches!(result, Err(Error::Alloc)), "{result:?}");
@@ -718,15 +718,15 @@ fn streamed_manifest_admission_and_retry() {
                     }
                 }));
             }
-            assert!(publish(&store, &mut staging).is_err());
+            assert!(publish(&store, &staging).is_err());
             store.set_crash_hook(Box::new(|_| {}));
             assert!(store.entries().is_empty() && managed(&path) == total);
             reads.store(0, Ordering::SeqCst);
             faults.fail_sync.store(0, Ordering::SeqCst);
-            assert!(publish(&store, &mut staging).is_err());
+            assert!(publish(&store, &staging).is_err());
             faults.fail_sync.store(-1, Ordering::SeqCst);
             assert!(reads.load(Ordering::SeqCst) == 0 && store.entries().is_empty());
-            publish(&store, &mut staging).expect("publish");
+            publish(&store, &staging).expect("publish");
             assert!(reads.load(Ordering::SeqCst) > 0);
             assert_eq!(store.stats().managed_bytes, total);
             assert_eq!(managed(&path), total);
@@ -904,15 +904,15 @@ fn failures() {
                     private_file: false,
                     file: id(300),
                     bytes: BYTES as u64,
-                    read: Box::new(|offset: u64, destination: &mut [u8]| {
+                    read: Box::new(|offset: u64, destination: &Region| {
                         let start = offset as usize;
-                        destination.copy_from_slice(&payload[start..start + destination.len()]);
+                        destination.copy_from(&payload[start..start + destination.len()])?;
                         Ok(())
                     }),
                     alignment: 16,
                 }]
             };
-            let mut staging = vec![0u8; 128 << 10];
+            let staging = HostMemory::region(128 << 10);
             let (_streamed_dir, streamed) = temp();
             let store = open(&ledger, &streamed, 1 << 20, &faults);
             faults.fail_write.store(1, Ordering::SeqCst);
@@ -923,7 +923,7 @@ fn failures() {
                         id(301),
                         &manifest,
                         &mut sources(),
-                        &mut staging,
+                        &staging,
                         None,
                         None,
                         &StopToken::none(),
@@ -945,7 +945,7 @@ fn failures() {
                     id(301),
                     &manifest,
                     &mut sources(),
-                    &mut staging,
+                    &staging,
                     None,
                     None,
                     &StopToken::none(),

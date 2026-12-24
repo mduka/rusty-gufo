@@ -16,6 +16,7 @@ import time
 CASES = {
     "recoverable": ("usable", "/v1/completions", False),
     "probe-timeout": ("timeout", "/v1/completions", False),
+    "sticky-fault": ("sticky", "/v1/completions", False),
     "loss-buffered": ("loss", "/v1/completions", False),
     "loss-stream-completions": ("loss", "/v1/completions", True),
     "loss-stream-chat": ("loss", "/v1/chat/completions", True),
@@ -197,7 +198,7 @@ def run_case(args, name):
                 (output / "armed").touch()
                 record["failure"] = request(port, "POST", path, body)
                 response = record["failure"]
-                if mode == "loss":
+                if mode in ("loss", "sticky"):
                     require("GPU context lost; restart required" in response["body"],
                             "missing stable device-loss message")
                     if stream:
@@ -230,9 +231,11 @@ def run_case(args, name):
                     process.terminate()
                     record["exit_code"] = process.wait(timeout=13)
 
-            require((output / "injected").exists() and (output / "probed").exists(),
+            # A poisoned stream is a loss without asking the device.
+            require((output / "injected").exists() and
+                    (output / "probed").exists() == (mode != "sticky"),
                     "failure/probe hooks were not exercised")
-            if mode == "loss":
+            if mode in ("loss", "sticky"):
                 require(record["exit_code"] == 75, "expected EX_TEMPFAIL (75)")
                 text = log_path.read_text()
                 require(text.count("event=device_lost remedy=") == 1 and

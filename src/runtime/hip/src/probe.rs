@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::sync::Mutex;
 
 use crate::error::{HipError, check};
-use crate::stream::require_build_runtime;
+use crate::stream::{any_poisoned, require_build_runtime};
 use crate::sys;
 
 /// One word of the probe buffer: the probe copies the first into the second.
@@ -19,7 +19,8 @@ pub enum DeviceProbeStatus {
     /// The probe may be queued behind long kernels on the shared hardware
     /// queues; poll again.
     Pending,
-    /// A hard HIP error: the context is lost.
+    /// A hard HIP error, or a live stream that an earlier sticky fault left
+    /// refusing all work: only a new process recovers.
     Lost,
 }
 
@@ -64,8 +65,14 @@ impl DeviceProbe {
     }
 
     /// Submits a copy unless one is outstanding, then reports its state
-    /// without waiting.
+    /// without waiting. While a stream is poisoned the context counts as
+    /// lost without a copy: its owner would fail every later request on a
+    /// device that still answers. Gufo's streams keep no such state, so its
+    /// server carries on after a fault whose probe succeeds.
     pub fn poll(&self) -> DeviceProbeStatus {
+        if any_poisoned() {
+            return DeviceProbeStatus::Lost;
+        }
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
         if !probe.pending {
             // A device-to-device copy, not a memset: on Windows, HIP stages
@@ -132,18 +139,41 @@ pub fn exit_immediately(status: i32) -> ! {
 #[cfg(all(test, feature = "gpu"))]
 mod tests {
     use super::*;
+    use crate::{Stream, fault};
 
-    #[test]
-    fn probe_reports_a_usable_device() {
-        let probe = DeviceProbe::new().expect("probe");
-        let status = loop {
+    fn settled(probe: &DeviceProbe) -> DeviceProbeStatus {
+        loop {
             match probe.poll() {
                 DeviceProbeStatus::Pending => std::thread::yield_now(),
                 status => break status,
             }
-        };
-        assert_eq!(status, DeviceProbeStatus::Usable);
+        }
+    }
+
+    #[test]
+    fn probe_reports_a_usable_device() {
+        let _faults = fault::sticky();
+        let probe = DeviceProbe::new().expect("probe");
+        assert_eq!(settled(&probe), DeviceProbeStatus::Usable);
         // A completed probe submits a fresh copy on the next poll.
         assert_ne!(probe.poll(), DeviceProbeStatus::Lost);
+    }
+
+    #[test]
+    fn a_poisoned_stream_counts_as_a_lost_context_while_it_lives() {
+        let _faults = fault::sticky();
+        let probe = DeviceProbe::new().expect("probe");
+        let (other, faulted) = (Stream::new().expect("stream"), Stream::new().expect("stream"));
+        // An error of the call alone leaves the stream usable.
+        fault::inject("hipStreamSynchronize", 1);
+        assert!(faulted.synchronize().is_err());
+        assert_eq!(settled(&probe), DeviceProbeStatus::Usable);
+        fault::inject("hipStreamSynchronize", 719);
+        assert!(faulted.synchronize().is_err());
+        assert_eq!(probe.poll(), DeviceProbeStatus::Lost);
+        other.synchronize().expect("other streams still run");
+        // Its owner rebuilt, the device is usable again.
+        drop(faulted);
+        assert_eq!(settled(&probe), DeviceProbeStatus::Usable);
     }
 }

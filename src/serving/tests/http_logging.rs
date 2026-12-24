@@ -68,7 +68,8 @@ fn request_logging() {
     // A successful poll is quiet at the default level; statuses never are.
     assert!(!log.contains("path=/health"), "{log}");
     assert!(log.contains("[WARN] [http] request="), "{log}");
-    assert!(log.contains("path=/not-a-route status=404"), "{log}");
+    let refused = log.lines().find(|line| line.contains("path=/not-a-route status=404"));
+    assert!(refused.is_some_and(|line| line.contains(" error_code=not_found")), "{log}");
     assert!(log.contains("event=listening"), "{log}");
     assert!(!log.contains("private-query"), "{log}");
     assert!(!log.contains("private-prompt"), "{log}");

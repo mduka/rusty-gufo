@@ -404,12 +404,18 @@ fn restart_exit_status(code: GenerationErrorCode) -> i32 {
 /// Leaves through the `SIGTERM` shutdown, so a supervisor restarts the
 /// server, and bounds that teardown: joining requests or freeing device
 /// memory may block on the dead device. The watchdog is armed before
-/// logging or shutdown, so neither can prevent the exit.
+/// logging, so a blocked log cannot prevent the exit. The shutdown closes
+/// every connection at once, so it waits for the requests the failure took
+/// down to send their answers, which name it.
 fn shutdown_for_restart(code: GenerationErrorCode) {
+    const ANSWERS: std::time::Duration = std::time::Duration::from_millis(250);
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
     let status = restart_exit_status(code);
     let watchdog = std::thread::Builder::new().name("gufo-restart".into()).spawn(move || {
-        std::thread::sleep(TIMEOUT);
+        std::thread::sleep(ANSWERS);
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM);
+        std::thread::sleep(TIMEOUT - ANSWERS);
         gufo_hip::exit_immediately(status)
     });
     if watchdog.is_err() {
@@ -423,7 +429,6 @@ fn shutdown_for_restart(code: GenerationErrorCode) {
             TIMEOUT.as_secs()
         ),
     );
-    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::TERM);
 }
 
 /// The primary served ID (empty when none was given, so the model's default

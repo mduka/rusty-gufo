@@ -315,6 +315,8 @@ pub(super) fn dispatch_request(
     };
     response.headers.push(("X-Request-ID".into(), request.request_id.clone()));
     let status = response.status;
+    // Read before the body leaves with the response.
+    let error_code = error_code(&response);
     let mut connected = true;
     if let Some(handler) = response.websocket.take() {
         // The session runs on this thread inside the call; the request is
@@ -402,8 +404,8 @@ pub(super) fn dispatch_request(
             response.log_details += &format!(" error_code={}", log.error_code);
         }
     }
-    if response.status >= 400 {
-        log_error_code(&mut response);
+    if let Some(code) = error_code {
+        response.log_details += &format!(" error_code={code}");
     }
     logging::log_request(
         &request.request_id,
@@ -418,13 +420,13 @@ pub(super) fn dispatch_request(
     fatal_failure(shared);
 }
 
-/// Appends the error body's `code` to the log details of a failed response.
-fn log_error_code(response: &mut HttpResponse) {
-    if let Ok(body) = json::parse(&response.body)
-        && let Some(error) = body.find("error")
-    {
-        response.log_details += &format!(" error_code={}", error.member_str("code", ""));
+/// The `code` of a failed response's error body, for the request log.
+fn error_code(response: &HttpResponse) -> Option<String> {
+    if response.status < 400 {
+        return None;
     }
+    let body = json::parse(&response.body).ok()?;
+    Some(body.find("error")?.member_str("code", ""))
 }
 
 /// A failure of the handler or of a started response (a C++ exception at

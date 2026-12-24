@@ -16,6 +16,7 @@
 #include <thread>
 
 namespace {
+constexpr int kOutOfMemory = 2;
 constexpr int kLaunchFailure = 719;
 constexpr int kNotReady = 600;
 std::atomic<bool> failed{false};
@@ -85,8 +86,10 @@ extern "C" int hipMemcpyAsync(void* dst, const void* src, std::size_t bytes,
     // Input/sampling uploads are generation work. Snapshot copies are
     // optional best-effort work whose failures may be swallowed before the
     // scheduler; racing their worker must not consume this single injected
-    // model error.
-    return kLaunchFailure;
+    // model error. A launch failure poisons the stream in rusty-gufo, which
+    // is a loss by itself; an error of the call alone leaves the verdict to
+    // the probe, which finds the device lost or usable.
+    return Exists("sticky") ? kLaunchFailure : kOutOfMemory;
   }
   return Next<int (*)(void*, const void*, std::size_t, int, void*)>(
       "hipMemcpyAsync")(dst, src, bytes, kind, stream);

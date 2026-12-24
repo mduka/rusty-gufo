@@ -409,7 +409,8 @@ python3 tests/functional/device_loss.py \
   --sessions 2 --context 4096 --think off --speculative off
 ```
 
-It checks recoverable HIP errors, a pending probe's five-second timeout,
+It checks recoverable HIP errors, a pending probe's five-second timeout, a
+sticky fault that poisons a stream of a device that still answers,
 buffered/streaming error contracts, idle loss without any HTTP traffic, arrival
 while an idle probe stays pending, cleanup avoidance and exit status 75.
 Buffered failures return JSON 503. Streams commit HTTP 200 at admission, so a

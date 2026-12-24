@@ -129,7 +129,7 @@ fn disk_capture_queue_refusal_is_logged() {
     for line in &incomplete {
         assert!(
             line.contains("event=persistence_incomplete checkpoint_id=")
-                && line.ends_with(" tokens=8"),
+                && line.contains(" tokens=8 reason="),
             "{line}"
         );
     }

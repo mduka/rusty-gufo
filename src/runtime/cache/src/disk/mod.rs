@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::checkpoint::{CheckpointId, CheckpointPurpose, LineageId};
 use crate::identity::Identity;
 use crate::ledger::ResourceCharge;
+use crate::memory::Region;
 use crate::types::{ComponentDescriptor, ComponentPosition, Token};
 
 #[cfg(feature = "testing")]
@@ -259,8 +260,9 @@ pub struct DiskWriteBuffer<'a> {
     pub bytes: &'a [u8],
 }
 
-/// Fills `destination` with the source's bytes from `offset`.
-pub type SourceRead<'a> = Box<dyn FnMut(u64, &mut [u8]) -> crate::Result<()> + 'a>;
+/// Fills `destination`, a piece of the publication's staging, with the
+/// source's bytes from `offset`.
+pub type SourceRead<'a> = Box<dyn FnMut(u64, &Region) -> crate::Result<()> + 'a>;
 
 /// Produces exactly one requested piece (`offset`, destination), settling
 /// device work before returning. New payload checksums may be zero in the

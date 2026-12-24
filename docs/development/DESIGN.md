@@ -275,7 +275,9 @@ remain a review item.
 
 - `Stream`: `Send`, not `Sync`, so launch order is program order. After a
   sticky device fault the stream is poisoned and every further operation
-  fails fast; the owning engine is recreated.
+  fails fast; the owning engine is recreated. While a poisoned stream lives,
+  `DeviceProbe` reports the context as lost, so a server whose engine is not
+  recreated exits for its supervisor instead of failing every request.
 - `DeviceBuffer<T>`: the single owner of mutable memory of one stream, freed
   in stream order. `DeviceTensor<T>`: immutable memory readable on every
   stream (weights). `DeviceSlice`/`DeviceSliceMut`: borrowed views with

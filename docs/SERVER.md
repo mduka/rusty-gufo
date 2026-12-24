@@ -2035,11 +2035,12 @@ running work holds and checks the host's available memory (a
 `/proc/meminfo` read).
 
 After a generation failure the scheduler also runs a bounded device probe
-(at most 5 s), before invalidating request state.
-Only a hard HIP error from the probe
-marks the device lost. A probe still pending after 5 s may be queued behind
-long kernels, so it logs `event=device_probe_timeout` and counts as usable. A
-usable device leaves the original failure unchanged. A lost device logs
+(at most 5 s), before invalidating request state. Only a hard HIP error from
+the probe, or a device fault that left one of the process's HIP streams
+refusing all further work, marks the device lost. A probe still pending after
+5 s may be queued behind long kernels, so it logs `event=device_probe_timeout`
+and counts as usable. A usable device leaves the original failure unchanged. A
+lost device logs
 `event=device_lost remedy=restart reason=<driver error>` once and makes the
 loss permanent for the process:
 
@@ -2058,9 +2059,10 @@ loss permanent for the process:
   requests return 503 `device_lost`;
 - `gufo serve rerank` returns 503 `device_lost` from the request whose model
   reports a lost device, and from every later rerank request;
-- `gufo serve` logs `event=device_lost_shutdown`, runs the `SIGTERM` shutdown
-  and exits with status 75 (`EX_TEMPFAIL`), also when an external `SIGTERM`
-  stops it after the loss. Teardown can block on the dead device, so the
+- `gufo serve` logs `event=device_lost_shutdown`, leaves the failed requests
+  250 ms to send their answers, runs the `SIGTERM` shutdown and exits with
+  status 75 (`EX_TEMPFAIL`), also when an external `SIGTERM` stops it after
+  the loss. Teardown can block on the dead device, so the
   process exits with status 75 after 10 s regardless.
 
 A panic on the scheduler thread (a bug, not a device fault) takes the same
