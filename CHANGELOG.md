@@ -14,6 +14,14 @@ Notable user-facing changes are recorded here. Versions follow
   `serve` samples at the model card's temperature 1 and min-p 0.005.
   Tokens, drafts, encoder rows and answers equal the C++ build's
   ([NemoChonk Nano](docs/models/nemochonk-nano/README.md)).
+* Qwen4 35B-A3B and Qwen3.8 Flash-Next verify long copies in wide passes, as
+  in Gufo (#1459, #2140): a request decoding alone, greedy or sampled without
+  a seed, with MTP or DFlash2, checks up to 64 tokens copied from its context
+  in one pass instead of eight, once two whole copies in a row held, and a
+  rejected copy returns it to eight. Greedy tokens do not change; the steps
+  and drafts of such requests do. The first wide pass allocates its rollback
+  state, which the load counts, and with sessions that leave less memory the
+  load narrows the pass instead of refusing them.
 * Sampling takes less host time per token under `min_p` without top-k and
   top-p, with penalties, and in requests with `logprobs`; tokens and log
   probabilities do not change.
@@ -741,8 +749,7 @@ Notable user-facing changes are recorded here. Versions follow
   smallest YaRN factor that covers it; a prompt prefilled in several passes
   gives the outputs of one pass, and verification rows before the 2,048-key
   budget those of plain decoding; up to four prompt checkpoints land inside
-  a prefill pass; a long prompt-lookup copy verifies in one pass of up to 64
-  rows; decoding overlaps the shared expert with the routed experts, more
+  a prefill pass; decoding overlaps the shared expert with the routed experts, more
   kernels are fused, and GGUFs with Q8_0 PLE n-gram tables load.
 * DeepSeek V4 Flash follows Gufo 0.34.0: `serve llm` without `--context`
   gives each session the GGUF's native context, message text that spells a

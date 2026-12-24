@@ -349,12 +349,8 @@ ab serve-q4-mtp-scripts-t08 6 1 GUFO_QWEN4_MODEL -- \
   --request '{"reasoning_effort": "none"}' --temperature 0.8 \
   --server-args "--speculative mtp --seed 42" --concurrency 1,8
 # Greedy MTP replies that copy a file shown with `cat -n` line numbers: the
-# drafts copy the prompt's lines without their numbers (Gufo #2140). Gufo
-# also verifies such copies in wide passes, which rusty-gufo's qwen4exp does
-# not run (docs/development/PARITY.md, the chained recurrent state row), so
-# this workload shows that gap as slower decoding: in the functional check
-# of #2140, a copied function took 28 verification rounds here and 11 in
-# Gufo, with the same tokens.
+# drafts copy the prompt's lines without their numbers (Gufo #2140), and a
+# request decoding alone verifies them in passes of up to 64 rows (#1459).
 number_lines() { # text: each line behind its number, as `cat -n` prints it
   local n=0 line
   while IFS= read -r line; do
@@ -425,6 +421,9 @@ Change nothing and add nothing else."
 ab serve-q4-mtp-lines 6 3 GUFO_QWEN4_MODEL -- \
   serve --model "$QW4" --name mtp-lines --prompt "$LINES" --prompt-repeat 1 --max-tokens 512 \
   --request '{"reasoning_effort": "none"}' --server-args "--speculative mtp" --concurrency 1,4
+ab serve-fn-mtp-lines 6 3 GUFO_FLASH_NEXT_MODEL GUFO_FLASH_NEXT_MTP_MODEL -- \
+  serve --model "$FN" --name mtp-lines --prompt "$LINES" --prompt-repeat 1 --max-tokens 512 \
+  --request '{"reasoning_effort": "none"}' --server-args "--speculative mtp --mtp-model $MTP" --concurrency 1,4
 # Prompts of about 8,200, 1,550, 400 and 60 tokens arrive together and
 # prefill shortest first (Gufo #1861): each one's time to the first token.
 ab serve-q4-ar-mixed 6 3 GUFO_QWEN4_MODEL -- \

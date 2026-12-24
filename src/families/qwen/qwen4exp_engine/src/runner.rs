@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use gufo_core::gguf::{Gguf, open_error};
 use gufo_core::gguf_identity;
 use gufo_core::text::{Error, Result};
+use gufo_mem::{FitKind, fit_sessions};
 use gufo_qwen::chat_template::{ChatTemplate, is_qwen38_named};
 use gufo_qwen4exp_kernels::Qwen4expOps;
 use sha2::{Digest, Sha256};
@@ -215,9 +216,104 @@ pub(crate) fn load_model(
     Ok(Loaded { model, use_mtp, component_identity })
 }
 
+/// How the configured sessions fit beside the rollback rows of one copy
+/// width (`CopyRowFit`).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CopyRowFit {
+    kind: FitKind,
+    /// The sessions share what the ones at full context hold: the shared
+    /// pages need no memory beyond those.
+    from_held: bool,
+}
+
+impl CopyRowFit {
+    pub const REFUSED: Self = Self { kind: FitKind::Refused, from_held: false };
+
+    /// `sessions` sessions of `session_bytes`, `demand_bytes` of them mapped
+    /// as written, in `capacity` (`FitCopyRowWidth`).
+    pub fn new(
+        sessions: usize,
+        session_bytes: usize,
+        demand_bytes: usize,
+        capacity: usize,
+    ) -> Self {
+        let fit = fit_sessions(sessions, session_bytes, demand_bytes, capacity);
+        let demand = demand_bytes.min(session_bytes);
+        let fixed = sessions * (session_bytes - demand);
+        let held = (fit.full_sessions * session_bytes).checked_sub(fixed);
+        Self {
+            kind: fit.kind,
+            from_held: fit.kind == FitKind::Shared && held.is_some_and(|held| held >= demand),
+        }
+    }
+}
+
+/// The widest wide copy verification of at most `max_rows` rows, in steps of
+/// eight, beside which every session fits at full context; else the widest
+/// whose sessions share the state of the ones at full context; else the
+/// widest that shares at all; eight, no wide verification, when none does
+/// (`SelectCopyRows`).
+pub(crate) fn select_copy_rows(max_rows: u32, mut fit: impl FnMut(u32) -> CopyRowFit) -> u32 {
+    let (mut held, mut shared) = (None, None);
+    for rows in (1..=(max_rows / 8).max(1)).rev().map(|eights| eights * 8) {
+        let fit = fit(rows);
+        match fit.kind {
+            FitKind::Fits => return rows,
+            FitKind::Shared if fit.from_held => held = held.or(Some(rows)),
+            FitKind::Shared => shared = shared.or(Some(rows)),
+            FitKind::Refused => {}
+        }
+    }
+    held.or(shared).unwrap_or(8)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB: usize = 1 << 20;
+    const GIB: usize = 1 << 30;
+
+    /// The width beside `sessions` sessions of `bytes`, `demand` of them
+    /// mapped as written, in `free` bytes with rollback segments of
+    /// `segment` bytes each.
+    fn width(sessions: usize, bytes: usize, demand: usize, free: usize, segment: usize) -> u32 {
+        select_copy_rows(64, |rows| {
+            let deferred = (rows as usize / 8 - 1) * segment;
+            CopyRowFit::new(sessions, bytes, demand, free - deferred)
+        })
+    }
+
+    /// The cases of Gufo's `TestSelectCopyRows`.
+    #[test]
+    fn the_copy_width_leaves_the_sessions_their_memory() {
+        // Every session fits at full context at the widest, or at a
+        // narrower width.
+        assert_eq!(width(2, 10 * GIB, 8 * GIB, 21 * GIB - 100 * MIB, 70 * MIB), 64);
+        assert_eq!(width(2, 10 * GIB, 8 * GIB, 20 * GIB + 200 * MIB, 100 * MIB), 24);
+        // From 48 rows on only one session of four would fit at full
+        // context: two share more.
+        assert_eq!(width(4, 10 * GIB, 8 * GIB, 20 * GIB + 300 * MIB, 70 * MIB), 40);
+        // A width whose sessions already share what the full ones hold
+        // stays, though a narrower one would hold one session more.
+        assert_eq!(width(4, 8704 * MIB, 8 * GIB, 26112 * MIB, 70 * MIB), 64);
+        assert_eq!(width(4, 12 * GIB, 8 * GIB, 36 * GIB + 100 * MIB, 70 * MIB), 64);
+        assert_eq!(width(4, 8 * GIB, 8 * GIB, 16 * GIB + 100 * MIB, 70 * MIB), 64);
+        // One full context, whatever the width: the widest.
+        assert_eq!(width(2, 10 * GIB, 8 * GIB, 14 * GIB, 70 * MIB), 64);
+
+        let shared = |from_held| CopyRowFit { kind: FitKind::Shared, from_held };
+        let mixed = select_copy_rows(64, |rows| match rows {
+            0..=24 => shared(true),
+            25..=48 => shared(false),
+            _ => CopyRowFit::REFUSED,
+        });
+        assert_eq!(mixed, 24);
+        assert_eq!(select_copy_rows(64, |_| CopyRowFit::REFUSED), 8);
+        // Widths are multiples of eight, at least eight.
+        assert_eq!(select_copy_rows(20, |_| CopyRowFit::default()), 16);
+        assert_eq!(select_copy_rows(0, |_| CopyRowFit::default()), 8);
+    }
 
     /// The digest of the model file's own MTP block, as Gufo's
     /// `crypto::Sha256Hex(artifact + ":mtp")` spells it.

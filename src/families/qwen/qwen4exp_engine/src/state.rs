@@ -11,8 +11,8 @@ use std::sync::{Arc, OnceLock};
 use gufo_hip::scratch_arena::{self, ScratchArena};
 use gufo_hip::vmm::SessionState;
 use gufo_hip::{
-    Bf16, DeviceBuffer, DeviceCopy, DeviceIndices, F16, GraphCache, HipError, IndexSpec,
-    PinnedBuffer, Stream,
+    Bf16, DeviceBuffer, DeviceCopy, DeviceIndices, DeviceSliceMut, F16, GraphCache, HipError,
+    IndexSpec, PinnedBuffer, Stream,
 };
 use gufo_mem::{RegionShape, StateBufferId, StateDeclaration};
 use gufo_qwen::vision::VisionInput;
@@ -105,16 +105,16 @@ pub(crate) struct SessionStateLayout {
 /// the context that take pages as positions are written, charged to the
 /// session's account; the raw indexer ring; the pooled block keys, one row
 /// per compressed block, backed whole; the PLE history; and for an MTP
-/// session the kept trunk rows, the MTP block's caches, its residual and the
-/// draft table. Gufo also declares its 40-byte control block
-/// ([`CONTROL_BYTES`]) and keeps `max(max_speculative, max_copy_rows)` trunk
-/// rows for its wide copy verification, which rusty does not run: it keeps
-/// `max_speculative`.
+/// session the `kept_rows` kept trunk rows ([`Executor::kept_rows`]), the MTP
+/// block's caches, its residual and the draft table. Gufo also declares its
+/// 40-byte control block ([`CONTROL_BYTES`]).
+///
+/// [`Executor::kept_rows`]: crate::executor::Executor::kept_rows
 pub(crate) fn declare_session_state(
     c: &Config,
     max_context: u32,
     max_batch: u32,
-    max_speculative: u32,
+    kept_rows: u32,
     mtp_enabled: bool,
     draft: Option<DraftTableShape>,
 ) -> Result<SessionStateLayout, String> {
@@ -153,7 +153,7 @@ pub(crate) fn declare_session_state(
         c.ple_layer.map(|_| state.fixed(c.ple_conv_history() as usize * c.hc_dim() as usize * 4));
     let mtp = if mtp_enabled {
         let hc = c.hc_dim() as usize * 4;
-        let target_hidden = state.fixed(max_speculative as usize * hc);
+        let target_hidden = state.fixed(kept_rows as usize * hc);
         let attention = attention(&mut state)?;
         let h = state.fixed(hc);
         let draft = draft.map(|shape| {
@@ -1165,9 +1165,9 @@ pub(crate) struct Control {
     /// (rows, rows of the hidden source).
     hidden_rows: HashMap<(u32, u32), Slot>,
     /// The pending-rollback word of the fused Gated DeltaNet launches
-    /// (`gdn_keep`): always 0, since this engine's verifications never
-    /// leave their rollback to the next pass (Gufo's do so only after a
-    /// wide verification, `ForwardWide`, which is not ported).
+    /// (`gdn_keep`): always 0. Gufo leaves the rollback within a wide
+    /// verification's first segment to the next pass, which reads this word;
+    /// this engine restores it at once, as every other segment's.
     gdn_keep: DeviceIndices,
     /// The chain words of a chained decode pass (`gdn_chain`,
     /// [`k::GdnChain::begin`]).
@@ -1204,12 +1204,12 @@ impl Control {
 
     /// Uploads the first trunk position of an `n`-row launch.
     pub fn set_position(&mut self, stream: &Stream, n: u32, value: u32) -> Result<(), String> {
-        let spec = IndexSpec::below(self.position_bound(n)?);
+        let spec = IndexSpec::below(position_bound(self.max_context, n)?);
         Self::slot(stream, &mut self.positions, n, spec)?.set(stream, [value])
     }
 
     pub fn set_mtp_position(&mut self, stream: &Stream, n: u32, value: u32) -> Result<(), String> {
-        let spec = IndexSpec::below(self.position_bound(n)?);
+        let spec = IndexSpec::below(position_bound(self.max_context, n)?);
         Self::slot(stream, &mut self.mtp_positions, n, spec)?.set(stream, [value])
     }
 
@@ -1271,13 +1271,57 @@ impl Control {
     pub fn hidden_row(&self, n: u32, source_rows: u32) -> Option<&DeviceIndices> {
         self.hidden_rows.get(&(n, source_rows)).map(|s| &s.indices)
     }
+}
 
-    fn position_bound(&self, n: u32) -> Result<u32, String> {
-        self.max_context
-            .checked_sub(n)
-            .map(|b| b + 1)
-            .ok_or_else(|| "batch exceeds the session context".into())
+/// Position and pooled blocks of one later segment of a wide copy
+/// verification (`wide_controls_`), as [`Control`] holds the session's own.
+/// Their bounds follow the context of the session that verifies.
+pub(crate) struct SegmentControl {
+    max_context: u32,
+    positions: HashMap<u32, Slot>,
+    blocks: Slot,
+}
+
+impl SegmentControl {
+    fn new(stream: &Stream, c: &Config, max_context: u32) -> Result<Self, HipError> {
+        let blocks = Slot::new(stream, IndexSpec::below(max_context / c.compress_ratio + 1))?;
+        Ok(Self { max_context, positions: HashMap::new(), blocks })
     }
+
+    /// Uploads the segment's first position and the blocks pooled before
+    /// it, for a session of `max_context` rows.
+    pub fn set(
+        &mut self,
+        stream: &Stream,
+        c: &Config,
+        max_context: u32,
+        n: u32,
+        (position, blocks): (u32, u32),
+    ) -> Result<(), String> {
+        if self.max_context != max_context {
+            *self = Self::new(stream, c, max_context)
+                .map_err(|e| format!("wide verification controls: {e}"))?;
+        }
+        let spec = IndexSpec::below(position_bound(max_context, n)?);
+        Control::slot(stream, &mut self.positions, n, spec)?.set(stream, [position])?;
+        self.blocks.set(stream, [blocks])
+    }
+
+    pub fn position(&self, n: u32) -> Option<&DeviceIndices> {
+        self.positions.get(&n).map(|s| &s.indices)
+    }
+
+    pub fn blocks(&self) -> &DeviceIndices {
+        &self.blocks.indices
+    }
+}
+
+/// The bound of the first position of an `n`-row launch.
+fn position_bound(max_context: u32, n: u32) -> Result<u32, String> {
+    max_context
+        .checked_sub(n)
+        .map(|b| b + 1)
+        .ok_or_else(|| "batch exceeds the session context".into())
 }
 
 /// One rollback row: every linear layer's conv history and recurrent-state
@@ -1287,6 +1331,126 @@ pub(crate) struct RollbackRow {
     /// (conv offset, state offset) per linear layer, by layer index.
     pub layers: Vec<Option<(usize, usize)>>,
     pub ple: Option<usize>,
+}
+
+impl RollbackRow {
+    /// Row `row` of a verification's rollback rows: row 0 holds every
+    /// layer's full state, later ones their update rows
+    /// ([`gdn_rollback_row_floats`]).
+    pub fn new(stream: &Stream, c: &Config, row: u32) -> Result<Self, String> {
+        let conv = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
+        let state = gdn_rollback_row_floats(row, c);
+        let mut layers = Vec::with_capacity(c.num_layers as usize);
+        let mut next = 0usize;
+        for il in 0..c.num_layers {
+            if c.is_linear_layer(il) {
+                layers.push(Some((next, next + conv)));
+                next += conv + state;
+            } else {
+                layers.push(None);
+            }
+        }
+        let ple = c.ple_layer.map(|_| next);
+        // Exactly sized, as C++'s `AllocateDevice`: every verification
+        // writes these rows, and kernels run slower on pool memory.
+        let buffer = stream
+            .alloc_persistent::<f32>(Self::floats(c, row).max(1))
+            .map_err(|e| format!("rollback allocation: {e}"))?;
+        Ok(Self { buffer, layers, ple })
+    }
+
+    /// Floats of row `row`.
+    pub fn floats(c: &Config, row: u32) -> usize {
+        let conv = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
+        let linear = (0..c.num_layers).filter(|&il| c.is_linear_layer(il)).count();
+        let ple = c.ple_layer.map_or(0, |_| c.ple_conv_history() as usize * c.hc_dim() as usize);
+        linear * (conv + gdn_rollback_row_floats(row, c)) + ple
+    }
+
+    /// Copies layer `il`'s history and state into this row, which holds
+    /// full states.
+    pub fn keep_linear(
+        &mut self,
+        stream: &Stream,
+        il: usize,
+        layer: &LinearState,
+    ) -> Result<(), String> {
+        let (conv_at, state_at) = self.layers[il].ok_or("rollback row of a linear layer")?;
+        let (conv, state) = (&layer.conv_state, &layer.state);
+        let copy = |from: &DeviceBuffer<f32>, to: DeviceSliceMut<'_, f32>| {
+            stream.copy(from.as_slice(), to).map_err(|e| format!("segment state: {e}"))
+        };
+        copy(conv, self.buffer.slice_mut(conv_at..conv_at + conv.len()))?;
+        copy(state, self.buffer.slice_mut(state_at..state_at + state.len()))
+    }
+
+    /// Copies layer `il`'s history and state back from this row, which
+    /// holds full states.
+    pub fn restore_linear(
+        &self,
+        stream: &Stream,
+        il: usize,
+        layer: &mut LinearState,
+    ) -> Result<(), String> {
+        let (conv_at, state_at) = self.layers[il].ok_or("rollback row of a linear layer")?;
+        let copy = |at: usize, to: &mut DeviceBuffer<f32>| {
+            let from = self.buffer.slice(at..at + to.len());
+            stream.copy(from, to.as_mut_slice()).map_err(|e| format!("state rollback: {e}"))
+        };
+        copy(conv_at, &mut layer.conv_state)?;
+        copy(state_at, &mut layer.state)
+    }
+
+    /// Copies the PLE history into this row.
+    pub fn keep_ple(&mut self, stream: &Stream, history: &DeviceBuffer<f32>) -> Result<(), String> {
+        let at = self.ple.ok_or("rollback row without PLE history")?;
+        let row = self.buffer.slice_mut(at..at + history.len());
+        stream.copy(history.as_slice(), row).map_err(|e| format!("segment PLE history: {e}"))
+    }
+
+    /// Copies the PLE history back from this row.
+    pub fn restore_ple(
+        &self,
+        stream: &Stream,
+        history: &mut DeviceBuffer<f32>,
+    ) -> Result<(), String> {
+        let at = self.ple.ok_or("rollback row without PLE history")?;
+        let row = self.buffer.slice(at..at + history.len());
+        stream.copy(row, history.as_mut_slice()).map_err(|e| format!("PLE rollback: {e}"))
+    }
+}
+
+/// What a wide copy verification ([`Executor::forward_wide`]) keeps for the
+/// rollback of one segment after its first (`WideSegment`): the recurrent
+/// state and histories the segment starts from, for a rollback that keeps
+/// every row before it, and the rollback rows of its own proper prefixes.
+/// The executor owns them, since only one session verifies wide at a time.
+///
+/// [`Executor::forward_wide`]: crate::executor::Executor::forward_wide
+pub(crate) struct WideSegment {
+    /// Shaped as rollback row 0: every layer's history and full state.
+    pub start: RollbackRow,
+    pub rows: Vec<RollbackRow>,
+    pub control: SegmentControl,
+}
+
+impl WideSegment {
+    pub fn new(stream: &Stream, c: &Config, max_context: u32) -> Result<Self, String> {
+        Ok(Self {
+            start: RollbackRow::new(stream, c, 0)?,
+            rows: (0..ROLLBACK_ROWS)
+                .map(|row| RollbackRow::new(stream, c, row))
+                .collect::<Result<_, _>>()?,
+            control: SegmentControl::new(stream, c, max_context)
+                .map_err(|e| format!("wide verification controls: {e}"))?,
+        })
+    }
+
+    /// Device bytes of one segment's rows (`WideSegmentFloats`).
+    pub fn bytes(c: &Config) -> usize {
+        let rows: usize = (0..ROLLBACK_ROWS).map(|row| RollbackRow::floats(c, row)).sum();
+        (RollbackRow::floats(c, 0) + rows) * 4
+    }
 }
 
 /// Per-sequence device state: recurrent state, KV and indexer caches, PLE
@@ -1308,6 +1472,12 @@ pub struct Session {
     pub(crate) ngram_counters: Arc<NgramCounters>,
     pub(crate) spec_base: u32,
     pub(crate) spec_tokens: u32,
+    /// The executor's wide copy verification this session ran last
+    /// ([`Executor::copy_passes`]): the rollback rows of its later segments
+    /// are the executor's, and hold its last one only.
+    ///
+    /// [`Executor::copy_passes`]: crate::executor::Executor::copy_passes
+    pub(crate) copy_pass: u64,
     pub(crate) mtp: Option<MtpState>,
     pub(crate) control: Control,
     /// Host shadow of the pooled indexer blocks.
@@ -1362,13 +1532,13 @@ impl Session {
         c: &Config,
         max_context: u32,
         max_batch: u32,
-        max_speculative: u32,
+        kept_rows: u32,
         mtp_enabled: bool,
         draft: Option<DraftTableShape>,
     ) -> Result<Self, String> {
         let index_capacity = indexer_capacity(c, max_batch, max_context);
         let layout =
-            declare_session_state(c, max_context, max_batch, max_speculative, mtp_enabled, draft)?;
+            declare_session_state(c, max_context, max_batch, kept_rows, mtp_enabled, draft)?;
         let mut state =
             SessionState::create(stream, &layout.declaration, true).map_err(|e| e.to_string())?;
         let bytes = state.allocated_bytes() + CONTROL_BYTES;
@@ -1452,6 +1622,7 @@ impl Session {
             ngram_counters: Arc::default(),
             spec_base: 0,
             spec_tokens: 0,
+            copy_pass: 0,
             mtp,
             control: Control::new(stream, c, max_context).map_err(|e| e.to_string())?,
             blocks: 0,
@@ -1607,6 +1778,14 @@ impl Session {
         self.mutation_epoch
     }
 
+    /// The trunk rows an MTP session keeps for the draft block, `None`
+    /// without one: the session's own count, whatever width the executor
+    /// verifies now.
+    pub(crate) fn kept_rows(&self, c: &Config) -> Option<u32> {
+        let rows = |mtp: &MtpState| (mtp.target_hidden.len() / c.hc_dim() as usize) as u32;
+        self.mtp.as_ref().filter(|_| self.mtp_enabled).map(rows)
+    }
+
     /// Replaces the cancellation check and clears an earlier cancellation
     /// (`SetCancellationCheck`).
     pub fn set_cancellation_check(&mut self, check: Option<Cancel>) {
@@ -1719,31 +1898,9 @@ impl Session {
         if depth >= max_verify || depth > ROLLBACK_ROWS || self.spec_tokens != 0 {
             return Err("invalid rollback allocation depth".into());
         }
-        let conv = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
-        let ple = match c.ple_layer {
-            Some(_) => c.ple_conv_history() as usize * c.hc_dim() as usize,
-            None => 0,
-        };
         self.ngram_snapshots.resize(depth as usize, NgramHistory::default());
         for row in self.rollback.len() as u32..depth {
-            let state = gdn_rollback_row_floats(row, c);
-            let mut layers = Vec::with_capacity(c.num_layers as usize);
-            let mut next = 0usize;
-            for il in 0..c.num_layers {
-                if c.is_linear_layer(il) {
-                    layers.push(Some((next, next + conv)));
-                    next += conv + state;
-                } else {
-                    layers.push(None);
-                }
-            }
-            let ple_offset = (ple != 0).then_some(next);
-            // Exactly sized, as C++'s `AllocateDevice`: every verification
-            // writes these rows, and kernels run slower on pool memory.
-            let buffer = stream
-                .alloc_persistent::<f32>((next + ple).max(1))
-                .map_err(|e| format!("rollback allocation: {e}"))?;
-            self.rollback.push(RollbackRow { buffer, layers, ple: ple_offset });
+            self.rollback.push(RollbackRow::new(stream, c, row)?);
         }
         Ok(())
     }

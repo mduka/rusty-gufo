@@ -44,7 +44,16 @@ through an MTP block with separate projections in batches as in their own
 steps, and its batched catch-up runs (the engine's library test
 `separate_mtp_projections`, the shared drafter's rows split). Both batches
 refused separate projections before, so every batch of such a model fell
-back to one session at a time; compact sampled
+back to one session at a time. A wide copy verification
+(`wide_verification.rs`, the engine's part of Gufo's
+`wide_verification_test`, on the model) gives every row of chains of 9 to 64
+tokens the bits of consecutive verifications of at most eight, from short
+prompts, across the indexer's token budget and past it; a rollback to any
+kept prefix leaves their state, snapshot payload and next logits, and the
+device selections of greedy, penalized and sampled rows equal the full rows'.
+Requests that repeat a passage of their prompt, with MTP and with DFlash2,
+verify it wide and decode the greedy tokens, plain and penalized, they decode
+at the ordinary width. Compact sampled
 verification under a grammar decides each row as its full row does
 (`grammar_verification.rs`, on the model's rows; `verification.rs`, on
 synthetic ones):
@@ -53,7 +62,8 @@ synthetic ones):
 cargo test -p gufo-qwen4exp --lib
 cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib invalid_routing::flash_next
 cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib separate_mtp_projections
-cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu --test batch
+cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
+  --test batch --test wide_verification
 cargo test --profile gpu-test -p gufo-qwen38-flash-next --features gpu \
   --test quality --test serving --test snapshot --test checkpoint -- --ignored --nocapture
 ```

@@ -7,6 +7,7 @@
 //! the draft K/V; the carried residual is valid only after a full forward
 //! from a known trunk row.
 
+use std::ops::Range;
 use std::sync::Arc;
 
 use gufo_core::sampling::{LogitCandidate, SamplerState, TokenId};
@@ -49,6 +50,14 @@ pub fn can_compact_mtp_verification(sampler: &SamplerState) -> bool {
         && sampler.forced_token().is_none()
 }
 
+/// Whether the sampled rows of a wide copy verification of `rows` rows stay
+/// compact (`CanCompactWideVerification`): each row's penalty history holds
+/// the copied tokens before it as well.
+pub fn can_compact_wide_verification(sampler: &SamplerState, rows: usize) -> bool {
+    can_compact_mtp_verification(sampler)
+        && sampler.penalties().len() + rows + 8 <= COMPACT_PENALTY_LIMIT
+}
+
 /// The best draft logits, descending with the lowest ID first on ties
 /// (`MtpCandidateLogits`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -89,7 +98,7 @@ pub struct ArgmaxCandidate {
 /// Where the draft block's hidden input rows come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HiddenSource {
-    /// The session's kept trunk rows (`max_speculative` of them).
+    /// The session's kept trunk rows ([`Session::kept_rows`]).
     Kept,
     /// The residual of the trunk batch that just ran, still in scratch
     /// (the row set's rows): prefill catches up at once.
@@ -135,7 +144,6 @@ impl Executor {
         source: HiddenSource,
     ) -> Result<(), String> {
         let c = self.config().clone();
-        let options = self.options();
         let n = tokens.len() as u32;
         if session.owner != self.id || tokens.iter().any(|&t| t < 0 || t as u32 >= c.vocab_size) {
             return Err("invalid MTP session or token".into());
@@ -150,7 +158,7 @@ impl Executor {
         // catch-up runs on the wide set.
         let scratch_rows = self.core.widths.scratch_rows as u32;
         let source_rows = match source {
-            HiddenSource::Kept => options.max_speculative,
+            HiddenSource::Kept => session.kept_rows(&c).ok_or("no MTP block loaded")?,
             HiddenSource::Trunk => scratch_rows,
         };
         if n == 0
@@ -247,7 +255,8 @@ impl Executor {
     /// Greedy tokens and their logits of the first `predictions.len()`
     /// verification rows, which stay on the device (`GreedyMtpPredictions`).
     /// Under penalties row r selects with the sampler's history after
-    /// `drafts[..r]`, in the sampler's FP64 arithmetic.
+    /// `drafts[..r]`, in the sampler's FP64 arithmetic; the more rows of a
+    /// wide copy verification take several launches then.
     pub fn greedy_mtp_predictions(
         &mut self,
         predictions: &mut [ArgmaxCandidate],
@@ -256,13 +265,20 @@ impl Executor {
     ) -> Result<(), String> {
         let rows = predictions.len();
         let config = sampler.config();
+        let wide = self.core.copies.rows as usize;
         if rows == 0
-            || rows > self.core.options.max_logit_rows as usize
-            || (config.penalties_enabled() && rows > PENALTY_ROWS)
+            || rows > wide.max(self.core.options.max_logit_rows as usize)
+            || (config.penalties_enabled() && rows > wide.max(PENALTY_ROWS))
             || drafts.len() + 1 < rows
             || !self.speculative()
         {
             return Err("invalid greedy MTP verification request".into());
+        }
+        if config.penalties_enabled() && rows > PENALTY_ROWS {
+            return self.in_pieces(sampler, rows, drafts, |executor, sampler, range| {
+                let drafts = &drafts[range.start..range.end.min(drafts.len())];
+                executor.greedy_mtp_predictions(&mut predictions[range], sampler, drafts)
+            });
         }
         let vocab = self.config().vocab_size as usize;
         if config.penalties_enabled() {
@@ -371,6 +387,36 @@ impl Executor {
             .map_err(|e| format!("greedy MTP predictions download: {e}"))
     }
 
+    /// Runs `piece` over the first `rows` rows of a wide copy verification,
+    /// at most [`COMPACT_VERIFICATION_ROWS`] at a time: each piece's rows are
+    /// the selected ones while it runs, and its sampler has no grammar and
+    /// the penalty history of the drafts before it.
+    fn in_pieces(
+        &mut self,
+        sampler: &SamplerState,
+        rows: usize,
+        drafts: &[i32],
+        mut piece: impl FnMut(&mut Self, &SamplerState, Range<usize>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let selected = self.core.selected.ok_or("wide verification without its rows")?;
+        let mut tentative = sampler.without_constraint();
+        let mut run = || -> Result<(), String> {
+            for first in (0..rows).step_by(COMPACT_VERIFICATION_ROWS) {
+                let range = first..rows.min(first + COMPACT_VERIFICATION_ROWS);
+                self.core.selected = Some(selected + first as u32);
+                piece(self, &tentative, range.clone())?;
+                for &draft in drafts.iter().take(range.end).skip(first) {
+                    let draft = TokenId::try_from(draft).map_err(|e| e.to_string())?;
+                    tentative.accept(draft).map_err(|e| e.to_string())?;
+                }
+            }
+            Ok(())
+        };
+        let result = run();
+        self.core.selected = Some(selected);
+        result
+    }
+
     /// The first `predictions.len()` gathered argmax rows (`mtp_argmax`),
     /// after the stream's queued work.
     pub(crate) fn download_argmax(
@@ -395,22 +441,47 @@ impl Executor {
     /// `drafts[..r]` penalizes, with their original logits. One transfer
     /// serves every row; no full row reaches the host. Under a grammar, a
     /// row whose drafts before it the grammar admits takes only the tokens
-    /// of the bitmask the grammar has cached for its state into its 64.
+    /// of the bitmask the grammar has cached for its state into its 64; a
+    /// wide copy verification takes its rows without the grammar, in several
+    /// transfers.
     pub fn sampled_mtp_candidates(
         &mut self,
         rows: usize,
         sampler: &SamplerState,
         drafts: &[i32],
     ) -> Result<Vec<Vec<LogitCandidate>>, String> {
+        let wide = rows < self.core.copies.rows as usize;
         if rows == 0
-            || rows > COMPACT_VERIFICATION_ROWS
-            || rows >= self.core.options.max_speculative as usize
+            || (!wide && rows >= self.core.options.max_speculative as usize)
             || rows != drafts.len()
             || !self.speculative()
             || !can_compact_mtp_verification(sampler)
         {
             return Err("invalid compact MTP verification request".into());
         }
+        if rows <= COMPACT_VERIFICATION_ROWS {
+            return self.compact_candidates(rows, sampler, drafts);
+        }
+        if !wide || !can_compact_wide_verification(sampler, rows) {
+            return Err("invalid compact MTP verification request".into());
+        }
+        let mut candidates = Vec::with_capacity(rows);
+        self.in_pieces(sampler, rows, drafts, |executor, sampler, range| {
+            let piece = executor.compact_candidates(range.len(), sampler, &drafts[range])?;
+            candidates.extend(piece);
+            Ok(())
+        })?;
+        Ok(candidates)
+    }
+
+    /// [`Executor::sampled_mtp_candidates`] of at most
+    /// [`COMPACT_VERIFICATION_ROWS`] rows, one per draft.
+    fn compact_candidates(
+        &mut self,
+        rows: usize,
+        sampler: &SamplerState,
+        drafts: &[i32],
+    ) -> Result<Vec<Vec<LogitCandidate>>, String> {
         let vocab = self.config().vocab_size;
         let constrained = sampler.has_constraint();
         let mut tentative =
@@ -549,8 +620,8 @@ impl Executor {
     pub fn read_verification_rows(&self, row: usize, logits: &mut [f32]) -> Result<(), String> {
         let vocab = self.config().vocab_size as usize;
         // A drafterless session's grammar verification has up to
-        // `max_verify` rows.
-        let max = self.core.options.max_verify as usize;
+        // `max_verify` rows, a wide copy verification more.
+        let max = self.core.options.max_verify.max(self.core.copies.rows) as usize;
         if row >= max
             || logits.is_empty()
             || !logits.len().is_multiple_of(vocab)
@@ -612,6 +683,25 @@ impl Executor {
         self.stream
             .download(mtp.target_hidden.slice(0..hidden.len()), hidden)
             .map_err(|e| format!("trunk hidden download: {e}"))
+    }
+
+    /// Moves kept trunk row `row` to row 0 (`KeepHiddenRow`): the draft
+    /// block caught up to it, so the rows before it are read no more.
+    pub fn keep_hidden_row(&self, session: &mut Session, row: u32) -> Result<(), String> {
+        let hc = self.config().hc_dim() as usize;
+        let row = row as usize;
+        let mtp = session
+            .mtp
+            .as_mut()
+            .filter(|mtp| session.owner == self.id && (row + 1) * hc <= mtp.target_hidden.len())
+            .ok_or("invalid trunk hidden row")?;
+        if row == 0 {
+            return Ok(());
+        }
+        let (first, rest) = mtp.target_hidden.as_mut_slice().split_at(hc);
+        self.stream
+            .copy(rest.as_const().range((row - 1) * hc..row * hc), first)
+            .map_err(|e| format!("kept hidden row: {e}"))
     }
 
     /// Rewinds the draft block's own context (`MtpRewind`).
@@ -712,13 +802,13 @@ impl Core {
         )
         .map_err(launch_error("draft embedding norm"))?;
         let cancelled = session.check_cancelled_in(stream);
+        let source_rows = match b.source {
+            HiddenSource::Kept => session.kept_rows(&c).ok_or("no MTP block loaded")?,
+            HiddenSource::Trunk => self.widths.scratch_rows as u32,
+        };
         let Session { mtp, control, max_context, index_capacity, vision, .. } = session;
         let (max_context, index_capacity) = (*max_context, *index_capacity);
         let mtp = mtp.as_mut().ok_or("no MTP block loaded")?;
-        let source_rows = match b.source {
-            HiddenSource::Kept => self.options.max_speculative,
-            HiddenSource::Trunk => self.widths.scratch_rows as u32,
-        };
         let row = control.hidden_row(n, source_rows).ok_or("hidden row not uploaded")?;
         if b.source == HiddenSource::Trunk && b.hidden_row >= 0 {
             // Eager catch-up normalizes the trunk rows in place of a copy;

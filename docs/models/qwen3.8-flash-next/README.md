@@ -65,7 +65,9 @@ context window (the last 2048 positions) is part of the session's cached
 checkpoints, so a request continuing from the cache drafts at once.
 
 Both modes also propose copies of earlier text of the session (prompt
-lookup), with one to eight sessions. The target verifies every draft over
+lookup), with one to eight sessions, which speeds up answers that repeat
+code, tool output or a previous reply. A request decoding alone, greedy or
+sampled without a seed, verifies up to 64 copied tokens in one pass. The target verifies every draft over
 its full vocabulary: greedy output with MTP or DFlash2 is byte-identical to
 autoregressive decoding, and sampled output keeps the target distribution
 (block verification over each cycle's drafts), although a seeded sampled

@@ -30,8 +30,9 @@ use crate::ngram::{NgramCounters, NgramGatherOwner, NgramHistory, NgramTable, ha
 use crate::rope_scaling::{RopeScaling, YarnRope, make_yarn_rope};
 use crate::routes::{Ctx, Error, Route, launch_error};
 use crate::state::{
-    GDN_TABLE_STRIDE, Host, Q8tKey, ROLLBACK_ROWS, RowMemory, RowScratch, Scratch, Session, Stage,
-    VEC_BATCH, gdn_ring_floats, gdn_rollback_row_floats, head_row_capacity,
+    GDN_TABLE_STRIDE, Host, LinearState, Q8tKey, ROLLBACK_ROWS, RollbackRow, RowMemory, RowScratch,
+    Scratch, Session, Stage, VEC_BATCH, WideSegment, gdn_ring_floats, gdn_rollback_row_floats,
+    head_row_capacity,
 };
 use gufo_qwen::draft_vocab::DRAFT_VOCAB_EXTRA_ROWS;
 
@@ -238,6 +239,18 @@ pub const DFLASH_PREFILL_ROWS: u32 = 2048;
 /// Feature rows of every other pass (`kWideRows`): decode, verification and
 /// batched passes.
 pub const DFLASH_SMALL_ROWS: u32 = 64;
+
+/// Most rows one wide copy verification covers (`kWideRows`).
+pub const WIDE_ROWS: u32 = 64;
+/// Rows of one segment of a wide copy verification, an ordinary
+/// verification's most: its recurrent state, attention and PLE convolution
+/// run segment by segment.
+pub(crate) const SEGMENT_ROWS: u32 = ROLLBACK_ROWS + 1;
+const _: () = assert!(
+    WIDE_ROWS <= DFLASH_SMALL_ROWS
+        && WIDE_ROWS <= crate::batch::MAX_BATCH_ROWS
+        && WIDE_ROWS.is_multiple_of(SEGMENT_ROWS)
+);
 
 /// Pass rows `[first, first + rows)` at feature buffer rows from `row`
 /// (`DflashRange`).
@@ -562,6 +575,8 @@ pub(crate) struct Core {
     /// decode batch's lanes (`deferred_rows_`, Gufo #2018).
     pub deferred: crate::batch::DeferredRows,
     pub batch_rows: u32,
+    /// Wide copy verification ([`Executor::forward_wide`]).
+    pub copies: WideCopies,
     /// The batch row verification reads instead of the forward's own rows
     /// (`SelectBatchLogits`).
     pub selected: Option<u32>,
@@ -582,6 +597,21 @@ pub(crate) struct Core {
     /// The adapter plan of the target pass in progress and what its sites
     /// need (`pass_lora_`, Gufo #1538); without a plan every site is stock.
     pub lora: crate::lora::PassAdapters,
+}
+
+/// The executor's part of wide copy verification.
+#[derive(Default)]
+pub(crate) struct WideCopies {
+    /// The width [`Executor::limit_copy_rows`] set (`copy_rows_cap_`).
+    pub cap: u32,
+    /// Rows of the last batched forward when it was a wide verification,
+    /// else 0 (`wide_rows_`).
+    pub rows: u32,
+    /// Wide verifications so far.
+    pub passes: u64,
+    /// What their later segments keep for the rollback, allocated as passes
+    /// grow wider (`wide_segments_`).
+    pub segments: Vec<WideSegment>,
 }
 
 /// The n-gram rows of the next prefill chunk, read while this chunk's layers
@@ -1036,7 +1066,10 @@ impl Executor {
         let widths = Widths::new(c, mask_words, narrow);
         let id = NEXT_EXECUTOR.fetch_add(1, Ordering::Relaxed);
         // Admission reserved the lazy scratch: snapshots must not take it.
-        let pool = Pool::new(lazy_scratch_bytes(&model.config, options, model.mtp.is_some()))?;
+        let speculative = model.mtp.is_some() || dflash2;
+        let copy_rows = if speculative { copy_rows(options, WIDE_ROWS) } else { 0 };
+        let pool =
+            Pool::new(lazy_scratch_bytes(&model.config, options, model.mtp.is_some(), copy_rows))?;
         let dflash = if dflash2 {
             let (layers, mixed) = (options.dflash2_layers, options.dflash2_mixed);
             Some(DflashCapture::new(&stream, layers, c.hidden_size, mixed)?)
@@ -1099,6 +1132,7 @@ impl Executor {
                 attention_batches: 0,
                 deferred: crate::batch::DeferredRows::default(),
                 batch_rows: 0,
+                copies: WideCopies { cap: WIDE_ROWS, ..WideCopies::default() },
                 selected: None,
                 penalty_rows: None,
                 verification: None,
@@ -1317,6 +1351,35 @@ impl Executor {
         self.has_mtp() || self.dflash2()
     }
 
+    /// Most rows a single session may verify at once when it copies every
+    /// proposal after the anchor from its history
+    /// ([`forward_wide`](Self::forward_wide)); 0 without a drafter
+    /// (`max_copy_rows`).
+    pub fn max_copy_rows(&self) -> u32 {
+        if self.speculative() { copy_rows(self.core.options, self.core.copies.cap) } else { 0 }
+    }
+
+    /// Caps [`max_copy_rows`](Self::max_copy_rows) before any session is
+    /// created, so that the wide rollback rows fit beside the configured
+    /// sessions (`LimitCopyRows`). Sessions keep the trunk rows of the width
+    /// they were created with, and verify no wider.
+    pub fn limit_copy_rows(&mut self, rows: u32) {
+        self.core.copies.cap = rows;
+        self.pool.reserve_scratch(self.deferred_scratch_bytes());
+    }
+
+    /// Wide copy verifications this executor ran.
+    pub fn copy_passes(&self) -> u64 {
+        self.core.copies.passes
+    }
+
+    /// Trunk rows a session keeps for the draft block
+    /// (`mtp_target_hidden`): a wide copy verification leaves all of its
+    /// rows for the catch-up that follows it.
+    pub(crate) fn kept_rows(&self) -> u32 {
+        self.core.options.max_speculative.max(self.max_copy_rows())
+    }
+
     /// The last prompt pass's (`prompt`; empty after
     /// [`clear_dflash_features`](Self::clear_dflash_features) until one
     /// captures them) or other pass's features (`LastDflashFeatures`):
@@ -1466,8 +1529,14 @@ impl Executor {
                 self.dflash2(),
             )
         };
+        // Rollback rows of a wide copy verification's later segments.
+        let segments =
+            wide_segments(self.max_copy_rows()).saturating_sub(self.core.copies.segments.len());
         // Committed spare blocks for captures, whether or not they exist yet.
-        logits + checkpoint + SPARE_BLOCKS * CheckpointStorage::mutable_bytes(c)
+        logits
+            + checkpoint
+            + segments * WideSegment::bytes(c)
+            + SPARE_BLOCKS * CheckpointStorage::mutable_bytes(c)
     }
 
     pub fn create_session(&self, mode: SessionMode, max_context: u32) -> Result<Session, String> {
@@ -1487,7 +1556,7 @@ impl Executor {
             self.config(),
             max_context,
             self.core.options.max_batch,
-            self.core.options.max_speculative,
+            self.kept_rows(),
             speculative,
             draft.map(draft_table_shape),
         )
@@ -1630,7 +1699,7 @@ impl Executor {
             self.config(),
             max_context,
             self.core.options.max_batch,
-            self.core.options.max_speculative,
+            self.kept_rows(),
             speculative,
             self.core.model.draft.as_ref().filter(|_| speculative).map(draft_table_shape),
         )
@@ -2836,71 +2905,46 @@ impl Executor {
                 session.blocks,
                 first_block,
             )?;
-            let slot = (keep - 1) as usize;
-            if !chained {
-                let conv_len = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
-                let state_len = c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2);
-                let rest_len = gdn_rollback_row_floats(1, &c);
-                // One launch restores every layer's state and history when it
-                // can (Gufo #1433), with each layer's arithmetic.
-                let batched = restore_linear_layers(
-                    &self.stream,
-                    session,
-                    keep,
-                    &c,
-                    (conv_len, state_len, rest_len),
-                )
-                .map_err(|e| e.to_string())?;
-                // Otherwise layer by layer.
-                if !batched {
-                    for (il, layer) in session.linear.iter_mut().enumerate() {
-                        let Some(layer) = layer else { continue };
-                        let (first, rest) =
-                            session.rollback.split_first().ok_or("missing rollback rows")?;
-                        let (_, state_first) =
-                            first.layers[il].ok_or("rollback row of a linear layer")?;
-                        let rest: Vec<_> = rest[..slot]
-                            .iter()
-                            .map(|row| {
-                                let (_, state_at) =
-                                    row.layers[il].expect("rollback row of a linear layer");
-                                row.buffer.slice(state_at..state_at + rest_len)
-                            })
-                            .collect();
-                        crate::routes::launched(
-                            k::restore_gdn_state(
-                                &self.stream,
-                                layer.state.as_mut_slice(),
-                                first.buffer.slice(state_first..state_first + state_len),
-                                &rest,
-                                rest.len() as u32,
-                                keep,
-                                c.ssm_num_k_heads,
-                                c.ssm_num_v_heads,
-                            ),
-                            "state rollback failed",
-                        )
-                        .map_err(|e| e.to_string())?;
-                        let row = &session.rollback[slot];
-                        let (conv_at, _) =
-                            row.layers[il].ok_or("rollback row of a linear layer")?;
-                        self.stream
-                            .copy(
-                                row.buffer.slice(conv_at..conv_at + conv_len),
-                                layer.conv_state.as_mut_slice(),
-                            )
-                            .map_err(|e| format!("conv rollback: {e}"))?;
+            // A wide verification ran consecutive segments: the rollback
+            // ends in the one that holds the last kept row, and keeping that
+            // one whole restores the state the next one started from.
+            let segment = ((keep - 1) / SEGMENT_ROWS) as usize;
+            let first = segment as u32 * SEGMENT_ROWS;
+            let local = keep - first;
+            let whole = local == SEGMENT_ROWS.min(n - first);
+            let copies = &self.core.copies;
+            let wide = &copies.segments;
+            if (whole || segment != 0)
+                && (chained || session.copy_pass != copies.passes || wide.len() < wide_segments(n))
+            {
+                return Err("rollback outside the wide verification".into());
+            }
+            let Session { linear, rollback, ple_history, .. } = session;
+            if whole {
+                let start = &wide[segment].start;
+                for (il, layer) in linear.iter_mut().enumerate() {
+                    if let Some(layer) = layer {
+                        start.restore_linear(&self.stream, il, layer)?;
                     }
                 }
+                if let Some(history) = ple_history {
+                    start.restore_ple(&self.stream, history)?;
+                }
+            } else {
+                let rows = match segment.checked_sub(1) {
+                    Some(later) => &wide[later].rows[..],
+                    None => &rollback[..],
+                };
+                if !chained {
+                    restore_recurrent(&self.stream, linear, rows, local, &c)?;
+                }
+                if let Some(history) = ple_history {
+                    let row = rows.get(local as usize - 1).ok_or("missing rollback rows")?;
+                    row.restore_ple(&self.stream, history)?;
+                }
             }
-            if let Some(history) = &mut session.ple_history {
-                let row = &session.rollback[slot];
-                let at = row.ple.ok_or("rollback row without PLE history")?;
-                let len = history.len();
-                self.stream
-                    .copy(row.buffer.slice(at..at + len), history.as_mut_slice())
-                    .map_err(|e| format!("PLE rollback: {e}"))?;
-                session.ngram = session.ngram_snapshots[slot];
+            if session.ple_history.is_some() {
+                session.ngram = session.ngram_snapshots[keep as usize - 1];
             }
             session.position = session.spec_base + keep;
             // Pooled block keys past the kept prefix are stale; they are
@@ -2948,15 +2992,67 @@ impl Executor {
     }
 }
 
-/// Restores every linear layer of `session` to its state and convolution
-/// history after the first `keep` rows of the last speculative batch in one
-/// launch (`RestoreGdnLayers`). False, with nothing queued, when that launch
-/// does not take them (too many layers, misaligned rows); the caller then
-/// restores the layers one by one. `lens`: the history, full state and
-/// update row floats of a layer.
+/// Restores every linear layer to its state and convolution history after
+/// the first `keep` rows of the segment whose rollback rows are `rollback`:
+/// in one launch when that takes them (Gufo #1433), otherwise layer by
+/// layer, with each layer's arithmetic either way.
+fn restore_recurrent(
+    stream: &Stream,
+    linear: &mut [Option<LinearState>],
+    rollback: &[RollbackRow],
+    keep: u32,
+    c: &Config,
+) -> Result<(), String> {
+    let conv_len = (c.ssm_conv_kernel as usize - 1) * c.ssm_conv_channels() as usize;
+    let state_len = c.ssm_num_v_heads as usize * (c.ssm_head_dim as usize).pow(2);
+    let rest_len = gdn_rollback_row_floats(1, c);
+    let lens = (conv_len, state_len, rest_len);
+    if restore_linear_layers(stream, linear, rollback, keep, c, lens).map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let slot = (keep - 1) as usize;
+    for (il, layer) in linear.iter_mut().enumerate() {
+        let Some(layer) = layer else { continue };
+        let (first, rest) = rollback.split_first().ok_or("missing rollback rows")?;
+        let (_, state_first) = first.layers[il].ok_or("rollback row of a linear layer")?;
+        let rest: Vec<_> = rest[..slot]
+            .iter()
+            .map(|row| {
+                let (_, state_at) = row.layers[il].expect("rollback row of a linear layer");
+                row.buffer.slice(state_at..state_at + rest_len)
+            })
+            .collect();
+        crate::routes::launched(
+            k::restore_gdn_state(
+                stream,
+                layer.state.as_mut_slice(),
+                first.buffer.slice(state_first..state_first + state_len),
+                &rest,
+                rest.len() as u32,
+                keep,
+                c.ssm_num_k_heads,
+                c.ssm_num_v_heads,
+            ),
+            "state rollback failed",
+        )
+        .map_err(|e| e.to_string())?;
+        let row = &rollback[slot];
+        let (conv_at, _) = row.layers[il].ok_or("rollback row of a linear layer")?;
+        stream
+            .copy(row.buffer.slice(conv_at..conv_at + conv_len), layer.conv_state.as_mut_slice())
+            .map_err(|e| format!("conv rollback: {e}"))?;
+    }
+    Ok(())
+}
+
+/// [`restore_recurrent`] in one launch (`RestoreGdnLayers`). False, with
+/// nothing queued, when that launch does not take the layers (too many,
+/// misaligned rows). `lens`: the history, full state and update row floats
+/// of a layer.
 fn restore_linear_layers(
     stream: &Stream,
-    session: &mut Session,
+    linear: &mut [Option<LinearState>],
+    rollback: &[RollbackRow],
     keep: u32,
     c: &Config,
     (conv_len, state_len, rest_len): (usize, usize, usize),
@@ -2964,7 +3060,6 @@ fn restore_linear_layers(
     let Ok(conv_elems) = u32::try_from(conv_len) else {
         return Ok(false);
     };
-    let Session { linear, rollback, .. } = session;
     let slot = (keep - 1) as usize;
     let (mut states, mut convs, mut sources) = (Vec::new(), Vec::new(), Vec::new());
     let mut rows: [Vec<Option<gufo_hip::DeviceSlice<'_, f32>>>; ROLLBACK_ROWS as usize] =
@@ -3837,10 +3932,24 @@ fn batch_logit_bytes(c: &Config, options: Options) -> usize {
     8 * options.max_speculative.min(8) as usize * c.vocab_size as usize * 4
 }
 
+/// The width of a speculative executor's wide copy verifications
+/// (`max_copy_rows`) at the cap `cap`. Gufo's does not see that the logit
+/// rows ([`batch_logit_bytes`]) are fewer than [`WIDE_ROWS`] with a
+/// `max_speculative` below eight.
+fn copy_rows(options: Options, cap: u32) -> u32 {
+    WIDE_ROWS.min(options.narrow_batch).min(cap).min(8 * options.max_speculative.min(8))
+}
+
+/// Segments after the first of a wide copy verification of `rows` rows.
+fn wide_segments(rows: u32) -> usize {
+    (rows.div_ceil(SEGMENT_ROWS) as usize).saturating_sub(1)
+}
+
 /// Device scratch a fresh executor may still allocate: what
 /// [`Executor::deferred_scratch_bytes`] reports before any of it exists.
-fn lazy_scratch_bytes(c: &Config, options: Options, has_mtp: bool) -> usize {
+fn lazy_scratch_bytes(c: &Config, options: Options, has_mtp: bool, copy_rows: u32) -> usize {
     batch_logit_bytes(c, options)
+        + wide_segments(copy_rows) * WideSegment::bytes(c)
         + CheckpointStorage::bytes(
             c,
             options.max_speculative,

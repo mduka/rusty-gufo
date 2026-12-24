@@ -160,9 +160,9 @@ Gufo rejected two ideas on its own engine (December 2026, recorded with
   reader applies both first (`Session::materialize_gdn`, Gufo's
   `MaterializeGdn`): prefill, wide and checkpointed passes, batched decode,
   snapshot saves and cache captures (in `begin_capture`); restores and
-  resets drop them. Gufo's pending rollback of a verification that stored
-  its state (the `GdnPending` keep word) follows only its wide copy
-  verification, which this engine does not run: the word stays 0. Upstream
+  resets drop them. Gufo leaves the rollback of a wide copy verification,
+  which stored its state, to the next pass (the `GdnPending` keep word);
+  this engine restores it at once, and the word stays 0. Upstream
   measured MTP 70.61–70.68 → 71.23–71.28 tok/s for the deferred rollback,
   and AR 31.38–31.55 → 31.76–31.98 and MTP 72.02–72.27 → 72.96–73.45 for
   the chain. Not measured on this engine yet.
@@ -205,6 +205,15 @@ Gufo rejected two ideas on its own engine (December 2026, recorded with
   `O_DIRECT` table; this engine reads through the page cache, where upstream
   starts no such reads either, and a long-lived timed wakeup costs GPU clock
   on Strix Halo.
+- **One n-gram reader decodes a gather's rows in memory** (December 24; both
+  models of the engine): the readers used to take the rows one by one, each
+  behind the gather's lock, also those the row cache holds. A wide copy
+  verification gathers hundreds of cached rows, so on Qwen4 35B-A3B a
+  508-token copy took 264 ms of CPU time and 7,350 context switches in the
+  readers. The first reader woken now decodes every cached row in one go and
+  hands on only the rows to read (75 ms, 2,500 switches; Gufo, whose caller
+  decodes them before the pass, about 50 ms). Gathers of 1,024 rows or more
+  still share the decoding. Decode times did not change measurably.
 
 ## Not tried yet
 

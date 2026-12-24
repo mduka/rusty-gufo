@@ -211,6 +211,25 @@ impl Model {
         // The numbered prompt lines' lookup bounds its matches by the same
         // request start.
         let _ = s.line_view.lookup.step(base as usize);
+        // A session decoding alone may verify a copy wider than its draft
+        // chains (Gufo #1459's wide copy verification): the shared
+        // projections read their weights once for every row. The width grows
+        // only while whole copies are accepted, so a copy that diverges costs
+        // at most the last width. Sampled requests qualify when nothing
+        // replays them (no seed) and their rows verify compactly on the
+        // device.
+        let max_copy_rows = self.executor.max_copy_rows() as usize;
+        pending.wide = !defer_head
+            && pending.lookup_cap != 0
+            && (gpu_greedy
+                || (sampled
+                    && sampler.config().seed < 0
+                    && mtp::can_compact_wide_verification(sampler, max_copy_rows)));
+        if pending.wide {
+            let width = s.copy_width.rows(max_speculative as u32) as usize;
+            let rows = max_tokens.min(room).min(max_copy_rows).min(width);
+            pending.lookup_cap = pending.lookup_cap.max(rows);
+        }
         if pending.lookup_cap != 0 {
             let request_start = s.lookup.save().request_start;
             let request_start =
@@ -253,6 +272,8 @@ impl Model {
             }
             return Ok(());
         }
+        // Only a chain of copies alone is wide.
+        pending.lookup_cap = pending.lookup_cap.min(cap);
         if d2 {
             pending.d2 = true;
             pending.gated = false;
@@ -631,13 +652,16 @@ impl Model {
         sampler.accept(anchor as TokenId).map_err(|e| e.to_string())?;
         // Every row's argmax: the kept row's is the next anchor. Under
         // penalties the selection takes at most seven rows (C++ verifies only
-        // the drafts' rows); without the kept row there is no anchor hint.
-        let mut greedy = [ArgmaxCandidate::default(); MAX_DRAFT_TOKENS as usize + 1];
-        let greedy_rows = if sampler.config().penalties_enabled() {
+        // the drafts' rows); without the kept row there is no anchor hint. A
+        // wide copy's rows take several selections then.
+        let max_speculative = self.executor.options().max_speculative;
+        let wide = k > self.executor.options().max_verify;
+        let greedy_rows = if sampler.config().penalties_enabled() && !wide {
             (k as usize).min(crate::state::PENALTY_ROWS)
         } else {
             k as usize
         };
+        let mut greedy = vec![ArgmaxCandidate::default(); k as usize];
         match batch_predictions {
             Some(rows) if pending.gpu_greedy => {
                 greedy[..greedy_rows].copy_from_slice(&rows[..greedy_rows]);
@@ -656,9 +680,9 @@ impl Model {
         let mut stop_token = None;
         let mut cpu_rows = false;
         // Downloads rows `first..k` once, for exact selection on the host;
-        // an autoregressive session's forced span may take more rows than
-        // `max_speculative`.
-        let max_rows = (self.executor.options().max_speculative as usize).max(k as usize) * vocab;
+        // an autoregressive session's forced span and a wide copy may take
+        // more rows than `max_speculative`.
+        let max_rows = max_speculative.max(k) as usize * vocab;
         let download_remaining =
             |executor: &Executor, s: &mut Session, first: usize| -> Result<(), String> {
                 if s.verify_logits.len() < max_rows {
@@ -674,7 +698,9 @@ impl Model {
             // Accepting the anchor may activate a tool grammar or a
             // reasoning budget, or exceed the bounded penalty workspace:
             // those keep the complete rows.
-            if mtp::can_compact_mtp_verification(sampler) {
+            if mtp::can_compact_mtp_verification(sampler)
+                && (!wide || mtp::can_compact_wide_verification(sampler, k as usize))
+            {
                 candidates =
                     self.executor.sampled_mtp_candidates(k as usize - 1, sampler, &chain[1..])?;
             } else {
@@ -839,6 +865,10 @@ impl Model {
                 s.copy_trust = 0.7 * s.copy_trust
                     + 0.3 * (keep - 1 - mtp_accepted) as f32 / pending.lookup as f32;
             }
+            if pending.wide && mtp_drafts == 0 {
+                let most = self.executor.max_copy_rows().max(max_speculative);
+                s.copy_width.observe(k, keep, max_speculative, most);
+            }
         }
         if pending.backoff {
             for _ in 0..keep {
@@ -863,6 +893,17 @@ impl Model {
         // The next call knows the next anchor: catch-up waits until then.
         if s.mtp_enabled() {
             self.executor.mtp_rewind(&mut s.native, pending.base);
+            if keep > max_speculative {
+                // Snapshots and batched cycles keep at most
+                // `max_speculative` trunk rows: the draft block catches up to
+                // the last kept row now (K/V only, as for prompt rows), and
+                // only that row stays.
+                let replay = &chain[1..keep as usize];
+                let output = MtpOutput { kv_only: true, ..MtpOutput::default() };
+                self.executor.mtp_forward(&mut s.native, replay, 0, output)?;
+                self.executor.keep_hidden_row(&mut s.native, keep - 1)?;
+                s.hidden_base = pending.base + keep - 1;
+            }
         }
         let kept = greedy[keep as usize - 1];
         s.anchor_hint = (pending.gpu_greedy
@@ -922,19 +963,22 @@ impl Model {
         if pending.lookup != 0 || pending.grammar_draft != 0 {
             self.batch_policy(s).skip_cycle();
         }
-        let (mode, rows) = if pending.speculative {
-            (ForwardMode::Verify, pending.chain.len() as u32)
+        let rows = pending.chain.len() as u32;
+        if rows > self.executor.options().max_verify {
+            // A wide copy (`prepare_decode`), whose rows verify on the
+            // device.
+            self.executor.forward_wide(&mut s.native, &pending.chain)?;
+            self.executor.select_batch_logits(0, rows, None)?;
         } else {
-            (ForwardMode::Decode, pending.chain.len() as u32)
-        };
-        let logits = if !pending.speculative {
-            Some(&mut s.logits[..])
-        } else if pending.gpu_verification {
-            None
-        } else {
-            Some(&mut s.verify_logits[..])
-        };
-        self.executor.forward(&mut s.native, &pending.chain, rows, logits, mode)?;
+            let (mode, logits) = if !pending.speculative {
+                (ForwardMode::Decode, Some(&mut s.logits[..]))
+            } else if pending.gpu_verification {
+                (ForwardMode::Verify, None)
+            } else {
+                (ForwardMode::Verify, Some(&mut s.verify_logits[..]))
+            };
+            self.executor.forward(&mut s.native, &pending.chain, rows, logits, mode)?;
+        }
         // Outside a batch nothing defers: the frontier is in `s.logits`.
         let _ = self.finish_decode(s, sampler, stop_at_eos, &pending, &mut result, None)?;
         s.valid = true;

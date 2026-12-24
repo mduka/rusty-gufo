@@ -261,6 +261,10 @@ struct Gather {
     copies: Vec<(usize, usize)>,
     /// The counters of the gather's owners, for the readers.
     owners: Vec<Arc<NgramCounters>>,
+    /// Whether the rows in memory are decoded, so `jobs` holds only rows to
+    /// read; a gather of at least [`BATCH_JOBS`] starts swept, as its readers
+    /// share the decoding.
+    swept: bool,
     next: usize,
     pending: usize,
     active: bool,
@@ -353,6 +357,7 @@ impl NgramTable {
                 jobs: Vec::new(),
                 copies: Vec::new(),
                 owners: Vec::new(),
+                swept: true,
                 next: 0,
                 pending: 0,
                 active: false,
@@ -504,7 +509,8 @@ impl NgramTable {
                 }
             }
         }
-        if gather.jobs.len() >= BATCH_JOBS {
+        gather.swept = gather.jobs.len() >= BATCH_JOBS;
+        if gather.swept {
             gather.jobs.sort_by_key(|job| job.row);
         }
         gather.next = 0;
@@ -513,10 +519,10 @@ impl NgramTable {
         gather.active = true;
         let pending = gather.pending;
         drop(gather);
-        // One wake-up here, the caller's only cost besides hashing: each
-        // worker that finds more jobs wakes the next (`work`). Cached rows
-        // are decoded by the workers too, while the first layers run
-        // (`ngram.cpp` decodes them here and wakes every worker).
+        // One wake-up here, the caller's only cost besides hashing. That
+        // worker decodes the rows in memory while the first layers run
+        // (`sweep`; `ngram.cpp` decodes them here), and each worker that
+        // finds more jobs wakes the next (`work`).
         if pending != 0 {
             s.wake.notify_one();
         }
@@ -600,7 +606,14 @@ impl Shared {
         (row.wrapping_mul(2_654_435_761) as usize) & (self.cache.len() - 1)
     }
 
+    /// Decodes `row`, which the table holds, into `dst` if it is in memory:
+    /// in the resident table or the row cache.
     fn read_cached(&self, row: u32, dst: &mut [f32]) -> bool {
+        if let Some(rows) = self.resident.get() {
+            let at = row as usize * self.row_bytes;
+            self.decode(&rows[at..at + self.row_bytes], dst);
+            return true;
+        }
         if self.cache.is_empty() {
             return false;
         }
@@ -619,11 +632,6 @@ impl Shared {
     fn read_one(&self, row: u32, dst: &mut [f32], buffer: &mut Vec<u8>) -> io::Result<bool> {
         if u64::from(row) >= self.rows {
             return Err(io::ErrorKind::InvalidInput.into());
-        }
-        if let Some(rows) = self.resident.get() {
-            let at = row as usize * self.row_bytes;
-            self.decode(&rows[at..at + self.row_bytes], dst);
-            return Ok(true);
         }
         if self.read_cached(row, dst) {
             return Ok(true);
@@ -653,6 +661,38 @@ impl Shared {
         Ok(false)
     }
 
+    /// Decodes the outstanding gather's rows in memory and leaves the others
+    /// in its jobs. One worker does it in one go: a wide verification pass
+    /// gathers hundreds of cached rows, and handing them out one by one costs
+    /// more than decoding them, in power the GPU then lacks.
+    fn sweep<'a>(&'a self, mut gather: MutexGuard<'a, Gather>) -> MutexGuard<'a, Gather> {
+        gather.swept = true;
+        // Without jobs in the gather no other worker starts on it, and
+        // `pending` holds back its caller.
+        let mut jobs = std::mem::take(&mut gather.jobs);
+        let owners = std::mem::take(&mut gather.owners);
+        drop(gather);
+        {
+            let mut output = lock(&self.output);
+            jobs.retain(|job| {
+                let dst = &mut output[job.at * self.row_dim..(job.at + 1) * self.row_dim];
+                let hit = self.read_cached(job.row, dst);
+                if let (true, Some(owner)) = (hit, job.owner) {
+                    owners[owner].cache_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                !hit
+            });
+        }
+        let mut gather = lock(&self.gather);
+        gather.pending = jobs.len();
+        gather.jobs = jobs;
+        gather.owners = owners;
+        if gather.pending == 0 {
+            self.done.notify_all();
+        }
+        gather
+    }
+
     fn work(&self) {
         let mut buffer = Vec::new();
         let mut decoded = Vec::new();
@@ -663,6 +703,10 @@ impl Shared {
             }
             if gather.stop {
                 return;
+            }
+            if !gather.swept {
+                gather = self.sweep(gather);
+                continue;
             }
             // Large gathers amortize the lock; small ones keep one read per
             // worker, so decode does not serialize its few rows.
@@ -880,6 +924,24 @@ mod tests {
         assert_eq!(totals.rows, 4);
         assert_eq!(totals.rows, totals.dedup_rows + totals.cache_hits + totals.disk_reads);
         assert_eq!(first.load().rows, 3, "an uncounted owner changed");
+        // One gather of cached and missing rows, interleaved across both
+        // owners: the sweep serves the former, the readers the latter. The
+        // table's 64 rows have a cache slot each.
+        let request = [7u32, 20, 9, 11, 21];
+        let before = [first.load(), second.load()];
+        assert!(table.start_read(&request, &owners));
+        assert!(table.wait_read(&mut out));
+        for (i, &row) in request.iter().enumerate() {
+            let expected: Vec<f32> = (row * 32..(row + 1) * 32)
+                .map(|v| f32::from_bits(u32::from(v as u16) << 16))
+                .collect();
+            assert_eq!(out[i * 32..(i + 1) * 32], expected[..], "row {row}");
+        }
+        for ((owner, before), hits) in [&first, &second].into_iter().zip(before).zip([2, 1]) {
+            let totals = owner.load();
+            assert_eq!(totals.cache_hits - before.cache_hits, hits);
+            assert_eq!(totals.disk_reads - before.disk_reads, 1);
+        }
         drop(table);
         let _ = std::fs::remove_file(&path);
     }

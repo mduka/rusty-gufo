@@ -299,8 +299,10 @@ struct Geometry {
     ratio: u32,
     /// Bytes of one raw indexer row.
     raw_row: usize,
-    /// Bytes of one kept trunk row.
+    /// Bytes of one kept trunk row, and of the rows a checkpoint holds: an
+    /// MTP session's buffer has room for a wide copy verification's.
     hidden_row: usize,
+    kept_hidden: usize,
     /// Bytes of one K row and of one pooled-key row.
     key_row: usize,
     pooled_row: usize,
@@ -604,7 +606,8 @@ impl Qwen4expSession {
         };
         let bytes = source?.cast::<u8>()?;
         let valid = valid.unwrap_or(bytes.len());
-        if valid > bytes.len() {
+        if valid > bytes.len() || (part == parts::KEPT_HIDDEN && valid > self.geometry.kept_hidden)
+        {
             return None;
         }
         let pieces = if valid == 0 {
@@ -784,7 +787,8 @@ impl EngineState for Qwen4expSession {
             }
             parts::PLE_HISTORY if !view => native.ple_history.as_ref()?.as_slice().cast::<u8>(),
             parts::KEPT_HIDDEN if restoring => {
-                native.mtp.as_ref()?.target_hidden.as_slice().cast::<u8>()
+                let rows = native.mtp.as_ref()?.target_hidden.as_slice().cast::<u8>()?;
+                Some(rows.range(0..self.geometry.kept_hidden))
             }
             // A capture assembles the window from pieces
             // (`with_window_pieces`).
@@ -814,6 +818,7 @@ impl EngineState for Qwen4expSession {
             return self.session.d2_state_mut().map(|st| st.restore_bytes_mut());
         }
         let counts = self.restore.as_ref().map(|r| r.counts);
+        let kept_hidden = self.geometry.kept_hidden;
         let native = self.session.native_mut();
         match part {
             parts::CONVOLUTION | parts::RECURRENT => {
@@ -826,7 +831,10 @@ impl EngineState for Qwen4expSession {
                 buffer.as_mut_slice().cast::<u8>()
             }
             parts::PLE_HISTORY => native.ple_history.as_mut()?.as_mut_slice().cast::<u8>(),
-            parts::KEPT_HIDDEN => native.mtp.as_mut()?.target_hidden.as_mut_slice().cast::<u8>(),
+            parts::KEPT_HIDDEN => {
+                let rows = native.mtp.as_mut()?.target_hidden.as_mut_slice().cast::<u8>()?;
+                Some(rows.range(0..kept_hidden))
+            }
             _ => {
                 let (buffer, counter) = row_buffer_mut(attention_mut(native, part, layer)?, part)?;
                 if let (Some(counts), Some(region)) = (counts, buffer.state_region()) {
@@ -1340,14 +1348,15 @@ pub struct Qwen4expEngine {
     inventory: Inventory,
     layout: Arc<Layout>,
     geometry: Geometry,
-    resources: EngineResources,
+    resources: Mutex<EngineResources>,
     /// The component cache's model identity before the inventory's part.
     identity: Vec<u8>,
     mode: SessionMode,
     /// A stop token for a step that stopped at a verification row without
     /// naming it: the host reads only that it stops.
     stop_token: i32,
-    /// Rows one verification writes past the frontier.
+    /// Most rows one verification writes past the frontier, a wide copy
+    /// verification's at any fitted width.
     max_verify: u32,
     expanded_q8_0: usize,
     /// See [`Self::dflash2_load_line`].
@@ -1357,6 +1366,19 @@ pub struct Qwen4expEngine {
     device_probe: DeviceProbe,
     /// Request adapters can target the model ([`Model::supports_text_lora`]).
     text_lora: bool,
+}
+
+/// What the loaded `model` holds and its sessions of `context` rows take.
+fn model_resources(model: &Model, mode: SessionMode, context: u32) -> EngineResources {
+    EngineResources {
+        resident_bytes: model.resident_bytes(),
+        state_bytes: model.session_bytes(mode, context),
+        scratch_bytes: Some(0),
+        demand_mapped_bytes: Some(model.demand_mapped_bytes(mode, context)),
+        // The first batched decode's scratch and the rollback rows of wide
+        // copy verification come off the state capacity, as Gufo's.
+        deferred_scratch_bytes: model.deferred_scratch_bytes(),
+    }
 }
 
 impl Qwen4expEngine {
@@ -1373,11 +1395,24 @@ impl Qwen4expEngine {
         // and what every session claims at full context, so residency never
         // costs a session or a request (Gufo #1901).
         let sessions = options.sessions.max(1) as u64;
-        let claimed = (engine.resources.state_bytes as u64).saturating_mul(sessions);
+        let resources = engine.resources();
+        let claimed = (resources.state_bytes as u64).saturating_mul(sessions);
         let fixed = gufo_mem::host_free_floor_bytes()
-            .saturating_add(engine.resources.deferred_scratch_bytes as u64);
+            .saturating_add(resources.deferred_scratch_bytes as u64);
         engine.ngram_table = lock(&engine.model).place_ngram_table(claimed.saturating_add(fixed));
+        engine.fit_copy_rows(options.sessions);
         Ok(engine)
+    }
+
+    /// Fits wide copy verification to `sessions` sessions in the device
+    /// memory free now ([`Model::fit_copy_rows`]) and takes the resources
+    /// that follow from it.
+    fn fit_copy_rows(&self, sessions: usize) {
+        let mut model = lock(&self.model);
+        let context = self.info.max_context;
+        model.fit_copy_rows(sessions, self.mode, context);
+        *self.resources.lock().unwrap_or_else(PoisonError::into_inner) =
+            model_resources(&model, self.mode, context);
     }
 
     /// The engine of a loaded `model` with states of `context` rows, drafting
@@ -1386,7 +1421,7 @@ impl Qwen4expEngine {
     /// checks that load the model with options of their own (a YaRN scaling,
     /// a vision sidecar).
     pub fn with_model(
-        mut model: Model,
+        model: Model,
         use_mtp: bool,
         context: u32,
         component_identity: Vec<u8>,
@@ -1430,6 +1465,7 @@ impl Qwen4expEngine {
             ratio: config.compress_ratio,
             raw_row: config.indexer_head_dim as usize * 4,
             hidden_row: config.hc_dim() as usize * 4,
+            kept_hidden: max_speculative as usize * config.hc_dim() as usize * 4,
             key_row: config.attention_kv_dim() as usize * 2,
             pooled_row: config.indexer_head_dim as usize * 2,
             vocab: model.vocab_size() as usize,
@@ -1483,15 +1519,7 @@ impl Qwen4expEngine {
             transfers_per_session: true,
             calls_end_settled: false,
         };
-        let resources = EngineResources {
-            resident_bytes: model.resident_bytes(),
-            state_bytes: model.session_bytes(mode, context),
-            scratch_bytes: Some(0),
-            demand_mapped_bytes: Some(model.executor().demand_mapped_bytes(mode, context)),
-            // The first batched decode's scratch comes off the state
-            // capacity, as Gufo's.
-            deferred_scratch_bytes: model.deferred_scratch_bytes(),
-        };
+        let resources = Mutex::new(model_resources(&model, mode, context));
         let tokenizer = model.tokenizer().clone();
         let stops = tokenizer.stop_tokens();
         let stop_token = (0..tokenizer.vocab_size() as u32)
@@ -1514,7 +1542,7 @@ impl Qwen4expEngine {
             identity: component_identity,
             mode,
             stop_token: stop_token as i32,
-            max_verify: model.max_verify(),
+            max_verify: model.max_verify().max(model.max_copy_rows()),
             expanded_q8_0: model.expanded_q8_0_tensors(),
             dflash2_load: model.dflash2_load_line().map(str::to_owned),
             ngram_table: None,
@@ -1707,7 +1735,7 @@ impl Engine for Qwen4expEngine {
     }
 
     fn resources(&self) -> EngineResources {
-        self.resources
+        *self.resources.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn tokenizer(&self) -> &dyn Tokenizer {
@@ -1990,6 +2018,13 @@ impl EngineLora<Qwen4expSession> for Qwen4expEngine {
     fn reset_refusal(&self) -> String {
         format!("{} cannot reset a changed adapter selection", self.name)
     }
+
+    /// The factors took device memory: the copy width fits the sessions
+    /// again.
+    fn finalize_registration(&self, sessions: usize) -> Result<()> {
+        self.fit_copy_rows(sessions);
+        Ok(())
+    }
 }
 
 /// MTP cycles: each samples its anchor, drafts with the MTP block and
@@ -2179,8 +2214,15 @@ mod tests {
     /// row behind (`PrefillCheckpointPositions`).
     #[test]
     fn checkpoint_counts_follow_the_pass() {
-        let g =
-            Geometry { ratio: 4, raw_row: 0, hidden_row: 0, key_row: 0, pooled_row: 0, vocab: 0 };
+        let g = Geometry {
+            ratio: 4,
+            raw_row: 0,
+            hidden_row: 0,
+            kept_hidden: 0,
+            key_row: 0,
+            pooled_row: 0,
+            vocab: 0,
+        };
         let live = Counts { target: 100, blocks: 25, draft: 99, draft_blocks: 24 };
         assert_eq!(
             g.counts_at(live, true, 1000),

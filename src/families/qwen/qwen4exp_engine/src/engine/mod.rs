@@ -24,7 +24,7 @@ use crate::config::Config;
 use crate::device::DeviceModel;
 use crate::dflash2::{self, Dflash2};
 use crate::dflash2_policy::{ChainRatio, Costs};
-use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode};
+use crate::executor::{Executor, ForwardMode, LayeredPass, Options, SessionMode, WIDE_ROWS};
 use crate::lookup::{self, LookupState, PromptLookup};
 use crate::lora::{LoraBase, SelectionFeedback};
 use crate::model_traits::ModelTraits;
@@ -35,6 +35,7 @@ use crate::policy::{
     MAX_DRAFT_TOKENS, Proposal,
 };
 use crate::rope_scaling::{RopeScaling, validate_rope_scaling};
+use crate::runner::{CopyRowFit, select_copy_rows};
 use crate::snapshot::SnapshotInfo;
 use crate::state;
 use crate::weights::{GgufFiles, ModelTensors, MtpTensors};
@@ -398,6 +399,8 @@ pub struct Session {
     /// (decayed per copy). Below one half, a new copy source must match as
     /// long as a sampled one before it replaces the drafter's proposal.
     copy_trust: f32,
+    /// How wide this request's copies verify.
+    copy_width: policy::CopyWidth,
     /// DFlash2 sessions (speculative mode with a DFlash2 drafter): the
     /// drafter's context rings, the model's costs, and the estimates its
     /// own widths use (greedy across requests; sampled per request, so a
@@ -671,6 +674,10 @@ struct PendingDecode {
     lookup_start: usize,
     lookup_view: bool,
     lookup_cap: usize,
+    /// The cycle may verify a chain of copies wider than the draft chains
+    /// ([`Executor::forward_wide`]), and such a chain sets the session's
+    /// copy width.
+    wide: bool,
     /// Trailing chain tokens drafted from deterministic grammar prefixes,
     /// and their row budget, identical in isolated and batched execution
     /// (Gufo #1780).
@@ -725,6 +732,7 @@ impl Default for PendingDecode {
             lookup_start: 0,
             lookup_view: false,
             lookup_cap: 0,
+            wide: false,
             grammar_draft: 0,
             grammar_cap: 0,
             d2: false,
@@ -1255,6 +1263,39 @@ impl Model {
     /// charge (`DemandMappedBytes`); 0 without demand mapping.
     pub fn demand_mapped_bytes(&self, mode: SessionMode, context: u32) -> usize {
         self.executor.demand_mapped_bytes(mode, context)
+    }
+
+    /// Most rows a wide copy verification covers now
+    /// ([`Executor::max_copy_rows`]).
+    pub fn max_copy_rows(&self) -> u32 {
+        self.executor.max_copy_rows()
+    }
+
+    /// Narrows wide copy verification until `sessions` sessions of `context`
+    /// rows fit beside its rollback rows, before any session is created
+    /// (`FitCopyRows`): each eight rows past the first take rollback rows of
+    /// their own, which must not cost a session the ordinary width leaves
+    /// room for.
+    pub fn fit_copy_rows(&mut self, sessions: usize, mode: SessionMode, context: u32) {
+        let Ok((free, _)) = gufo_hip::device_memory() else {
+            return;
+        };
+        if mode != SessionMode::Speculative || !self.executor.speculative() {
+            return;
+        }
+        let rows = select_copy_rows(WIDE_ROWS, |rows| {
+            self.executor.limit_copy_rows(rows);
+            match free.checked_sub(self.deferred_scratch_bytes()) {
+                None | Some(0) => CopyRowFit::REFUSED,
+                Some(capacity) => CopyRowFit::new(
+                    sessions.max(1),
+                    self.session_bytes(mode, context),
+                    self.demand_mapped_bytes(mode, context),
+                    capacity,
+                ),
+            }
+        });
+        self.executor.limit_copy_rows(rows);
     }
 
     /// Worst-case private device state, the configured rollback cap

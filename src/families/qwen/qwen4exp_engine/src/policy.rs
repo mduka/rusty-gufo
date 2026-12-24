@@ -906,9 +906,71 @@ pub fn verify_draft(
     Ok(DraftDecision::Accept)
 }
 
+/// How many rows a request's chains of copies verify at once
+/// (`copy_rows_`, `copy_streak_`): two whole copies in a row at the current
+/// width double it, and any rejected copy returns it to the draft chains'
+/// width.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CopyWidth {
+    rows: u32,
+    streak: u32,
+}
+
+impl CopyWidth {
+    /// The width of the next chain, at least `narrow`, the draft chains'.
+    pub fn rows(&self, narrow: u32) -> u32 {
+        self.rows.max(narrow)
+    }
+
+    /// Takes a chain of copies of `verified` rows of which `kept` held;
+    /// `widest` bounds the width.
+    pub fn observe(&mut self, verified: u32, kept: u32, narrow: u32, widest: u32) {
+        let width = self.rows(narrow);
+        if kept < verified {
+            *self = Self { rows: narrow, streak: 0 };
+        } else if verified >= width {
+            self.streak += 1;
+            if self.streak >= 2 {
+                *self = Self { rows: (2 * width).min(widest.max(narrow)), streak: 0 };
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whole copies widen the chain after two in a row, shorter chains (a
+    /// source that ended) count for nothing, and a rejected row starts over.
+    #[test]
+    fn whole_copies_double_the_copy_width() {
+        let (narrow, widest) = (8, 64);
+        let mut width = CopyWidth::default();
+        assert_eq!(width.rows(narrow), 8);
+        let mut seen = Vec::new();
+        for _ in 0..8 {
+            let rows = width.rows(narrow);
+            width.observe(rows, rows, narrow, widest);
+            seen.push(width.rows(narrow));
+        }
+        assert_eq!(seen, [8, 16, 16, 32, 32, 64, 64, 64]);
+        width.observe(20, 20, narrow, widest);
+        assert_eq!(width.rows(narrow), 64);
+        width.observe(64, 63, narrow, widest);
+        assert_eq!(width, CopyWidth { rows: 8, streak: 0 });
+        // A narrower executor bounds it, and never below the draft chains.
+        for _ in 0..8 {
+            let rows = width.rows(narrow);
+            width.observe(rows, rows, narrow, 24);
+        }
+        assert_eq!(width.rows(narrow), 24);
+        let mut width = CopyWidth::default();
+        for _ in 0..4 {
+            width.observe(8, 8, narrow, 0);
+        }
+        assert_eq!(width.rows(narrow), 8);
+    }
 
     #[test]
     fn a_lone_greedy_request_gates_lower() {

@@ -90,12 +90,15 @@ sessions' own forwards bit for bit. Its chains of two sessions also run
 Gufo #2018's and #2035's batched launches (attention, routed experts, PLE
 rows, Gated DeltaNet, the fused mixer of up to 12 rows), before the
 indexer's token budget and past it, where the batched attention must have
-run (`Executor::attention_batches`):
+run (`Executor::attention_batches`). `wide_verification.rs` checks wide copy
+verification as on
+[Flash-Next](../qwen3.8-flash-next/CHECKS.md), with both drafters:
 
 ```sh
 cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib own_mtp_block
 cargo test --profile gpu-test -p gufo-qwen4exp --features gpu --lib invalid_routing::qwen4
-cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu --test batch
+cargo test --profile gpu-test -p gufo-qwen4-35b-a3b --features gpu \
+  --test batch --test wide_verification
 ```
 
 `conformance.rs` also holds a greedy request under a JSON schema to the

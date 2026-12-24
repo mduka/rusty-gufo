@@ -13,7 +13,7 @@
 //! registry, behind the one lock every reader and writer of their rows takes.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use gufo_hip::{DeviceBuffer, DeviceSlice, SharedBytes, Stream, device_memory, huge_page_buffer};
@@ -40,7 +40,7 @@ pub(crate) struct Pool {
     device: Mutex<Stream>,
     host: Mutex<Stream>,
     spares: Mutex<Vec<DeviceBuffer<u8>>>,
-    reserve: usize,
+    reserve: AtomicUsize,
     /// Snapshots whose frozen state is still on the device, oldest first.
     unsettled: Mutex<Vec<(Weak<Registry>, u64)>>,
 }
@@ -57,9 +57,15 @@ impl Pool {
             device: Mutex::new(stream()?),
             host: Mutex::new(stream()?),
             spares: Mutex::new(Vec::new()),
-            reserve: scratch + DEVICE_SLACK_BYTES,
+            reserve: AtomicUsize::new(scratch + DEVICE_SLACK_BYTES),
             unsettled: Mutex::new(Vec::new()),
         }))
+    }
+
+    /// Sets the device memory the executor may still allocate, before any
+    /// snapshot exists.
+    pub fn reserve_scratch(&self, scratch: usize) {
+        self.reserve.store(scratch + DEVICE_SLACK_BYTES, Ordering::Relaxed);
     }
 
     /// Moves the frozen state of every snapshot captured so far into host
@@ -94,8 +100,8 @@ impl Pool {
     /// `reserved` bytes of (the checkpoint arena): it needs the reserve free
     /// only beyond those.
     pub(crate) fn fits_reserved(&self, bytes: usize, reserved: usize) -> bool {
-        device_memory()
-            .is_ok_and(|(free, _)| free >= bytes && free - bytes + reserved >= self.reserve)
+        let reserve = self.reserve.load(Ordering::Relaxed);
+        device_memory().is_ok_and(|(free, _)| free >= bytes && free - bytes + reserved >= reserve)
     }
 
     fn block(&self, stream: &Stream, bytes: usize) -> Option<DeviceBuffer<u8>> {

@@ -66,12 +66,13 @@ impl Session {
         self.begin_d2_request();
     }
 
-    /// A request's own DFlash2 copy trust, sampled calibrations, sampled
+    /// A request's own copy width and trust, DFlash2 sampled calibrations, sampled
     /// long-run rate and value-end ratios (`ResetSampledDraftPolicy`):
     /// sampled widths learn within the request only, so a seeded request
     /// replays the same widths, and so the same text, whatever ran before
     /// it.
     pub(super) fn begin_d2_request(&mut self) {
+        self.copy_width = policy::CopyWidth::default();
         self.copy_trust = 1.0;
         self.d2_sampled = D2Estimates::new(self.d2_costs, true);
         self.d2_free_sampled = ChainRatio::default();
@@ -139,6 +140,7 @@ impl Model {
             line_view: LineView::default(),
             think_close: ThinkClose::default(),
             copy_trust: 1.0,
+            copy_width: policy::CopyWidth::default(),
             d2,
             d2_costs,
             d2_greedy: D2Estimates::new(d2_costs, false),

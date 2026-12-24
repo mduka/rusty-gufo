@@ -98,6 +98,27 @@ MTP drafts and was slower on every workload measured. A recently accepted
 passage can resume after an edit with a five-token match; fewer than half of
 the copied tokens being accepted disables that shorter gate, including after
 a full match. Copies stop at EOS when the request enables it.
+
+A request decoding alone, with MTP or DFlash2, can verify a copy wider than
+its draft chains (Gufo #1459): greedy requests, and sampled ones without a
+seed whose rows verify compactly. Copy-only cycles start at the ordinary
+eight rows; two whole copies in a row at the current width double it, up to
+64 rows, and any rejected copy returns it to eight. The wide pass
+(`Executor::forward_wide`) runs the projections, routed experts and head once
+over every row with the batched decode route's row-independent arithmetic,
+and the recurrent state, attention and PLE as consecutive segments of at most
+eight rows, so each row's logits equal those of consecutive ordinary
+verifications (`wide_verification.rs`). Every segment past the first keeps
+its starting state and rollback rows in buffers of the executor, allocated on
+first use and counted with the other lazy scratch; when the configured
+sessions leave less device memory, the load narrows the widest pass to what
+fits. When more than eight rows are kept, the draft block catches up on all
+but the last of them at once (K/V only, as for prompt rows), so snapshots and
+batched cycles still hold at most eight hidden rows. Seeded sampled requests
+and batched cycles keep the ordinary width, so their proposals and random
+draws do not depend on scheduling. `--draft-tokens` below seven narrows the
+widest pass to eight times the draft chain's rows, the logit rows the
+executor holds.
 The index is private to the session and rebuilt after reset or snapshot
 restore. Snapshots retain the request boundary and copy-resume cursor.
 Lookup cycles and their following catch-up are excluded from the

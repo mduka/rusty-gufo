@@ -1,8 +1,10 @@
 //! Independent sessions decoded together, a port of `batch.cpp`: the trunk
 //! and the draft block share their projections across the sessions of a
 //! batch while each keeps its private recurrent state, caches, positions
-//! and the decode arithmetic of its own rows (at most eight). Batches run
-//! eagerly: their shape changes with every cohort.
+//! and the decode arithmetic of its own rows (at most eight). A wide copy
+//! verification runs one session's longer chain the same way, in segments of
+//! at most eight rows. Batches run eagerly: their shape changes with every
+//! cohort.
 
 use gufo_formats::GgmlType;
 use gufo_hip::{DeviceCopy, DeviceSlice, DeviceSliceMut, DeviceTensor, Stream};
@@ -11,13 +13,15 @@ use gufo_qwen4exp_kernels as k;
 
 use crate::config::Config;
 use crate::device::{Attention, Block, Linear, Matrix, Mixer, Moe};
-use crate::executor::{Core, Executor, download_logits, verification_logits};
+use crate::executor::{
+    Core, Executor, SEGMENT_ROWS, WIDE_ROWS, download_logits, verification_logits,
+};
 use crate::forward::{AttentionControl, Pass, at, at_mut};
 use crate::lora::Slot;
 use crate::mtp::{ARGMAX_PARTS, ArgmaxCandidate, MTP_CANDIDATES, MtpOutput};
-use crate::ngram::{NgramGatherOwner, hash_ngram_rows};
+use crate::ngram::{NgramGatherOwner, NgramHistory, hash_ngram_rows};
 use crate::routes::{Ctx, Result, launch_error, launched};
-use crate::state::{Q8tKey, ROLLBACK_ROWS, Session};
+use crate::state::{Q8tKey, ROLLBACK_ROWS, Session, WideSegment};
 
 /// Sessions a batch holds.
 pub const BATCH_SESSIONS: usize = 8;
@@ -1491,9 +1495,34 @@ impl Executor {
         &mut self,
         items: &mut [BatchItem<'_>],
     ) -> std::result::Result<(), String> {
+        self.forward_rows(items, false)
+    }
+
+    /// Verifies one session's chain of up to [`Executor::max_copy_rows`]
+    /// tokens in one pass (`ForwardWide`): the shared projections read their
+    /// weights once for every row, while recurrent state, attention and the
+    /// PLE convolution run as consecutive segments of at most
+    /// [`SEGMENT_ROWS`] rows, so every row has the arithmetic of an ordinary
+    /// verification. Logit rows are selected as after
+    /// [`Executor::forward_batch`], and [`Executor::rollback`] cuts the chain
+    /// back to any kept prefix.
+    pub fn forward_wide(
+        &mut self,
+        session: &mut Session,
+        tokens: &[i32],
+    ) -> std::result::Result<(), String> {
+        self.forward_rows(&mut [BatchItem { session, tokens, speculative: true }], true)
+    }
+
+    fn forward_rows(
+        &mut self,
+        items: &mut [BatchItem<'_>],
+        wide: bool,
+    ) -> std::result::Result<(), String> {
         // Batches run between passes, on the narrow row set.
         self.core.use_narrow();
         self.core.selected = None;
+        self.core.copies.rows = 0;
         let c = self.config().clone();
         let options = self.core.options;
         if items.is_empty() || items.len() > BATCH_SESSIONS {
@@ -1534,15 +1563,18 @@ impl Executor {
         let mut sparse = [false; BATCH_SESSIONS];
         let mut complete = [0u32; BATCH_SESSIONS];
         let mut rows = 0u32;
+        // A wide chain is one session's; the rows it keeps for the draft
+        // block bound it too.
+        let widest = if wide {
+            let kept = items[0].session.kept_rows(&c);
+            self.max_copy_rows().min(kept.unwrap_or(WIDE_ROWS))
+        } else {
+            DECODE_ROWS.min(options.max_speculative)
+        };
         for (i, item) in items.iter().enumerate() {
             let n = item.tokens.len() as u32;
             let s = &item.session;
-            if s.owner != self.id
-                || n == 0
-                || n > DECODE_ROWS
-                || n > options.max_speculative
-                || s.position + n > s.max_context
-            {
+            if s.owner != self.id || n == 0 || n > widest || s.position + n > s.max_context {
                 return Err("invalid session or chain in decode batch".into());
             }
             let mtp_end = match &s.mtp {
@@ -1590,13 +1622,31 @@ impl Executor {
         let limit = options.max_verify.min(ROLLBACK_ROWS + 1);
         for item in items.iter_mut() {
             if item.speculative {
-                item.session.ensure_rollback(
-                    &self.stream,
-                    &c,
-                    item.tokens.len() as u32 - 1,
-                    limit,
-                )?;
+                let n = item.tokens.len() as u32;
+                let depth = n.min(SEGMENT_ROWS) - 1;
+                item.session.ensure_rollback(&self.stream, &c, depth, limit)?;
             }
+        }
+        // A wide chain's later segments roll back through the executor's
+        // rows (`EnsureWideSegments`).
+        let mut segments = Vec::with_capacity(items.len());
+        for (i, item) in items.iter().enumerate() {
+            let s = &item.session;
+            let n = item.tokens.len() as u32;
+            segments.extend(Segment::split(&c, i, offsets[i], (s.position, s.blocks), n));
+        }
+        if wide {
+            let session = &mut *items[0].session;
+            let kept = rows as usize - 1;
+            if session.ngram_snapshots.len() < kept {
+                session.ngram_snapshots.resize(kept, NgramHistory::default());
+            }
+            let copies = &mut self.core.copies;
+            while copies.segments.len() + 1 < segments.len() {
+                copies.segments.push(WideSegment::new(&self.stream, &c, session.max_context)?);
+            }
+            copies.passes += 1;
+            session.copy_pass = copies.passes;
         }
         self.core.ensure_batch_logits(&self.stream).map_err(|e| e.to_string())?;
         if self.core.ple_pending {
@@ -1658,11 +1708,13 @@ impl Executor {
             }
             self.core.ple_pending = true;
         }
-        let body = BatchBody { offsets, sparse, complete, rows, chains };
+        let body = BatchBody { offsets, sparse, complete, rows, chains, segments };
         // The pass applies the first session's plan (`PassLora`), which the
         // others share; it goes back after.
         self.core.lora.lend(items[0].session.lora.take(), false);
-        let result = self.core.forward_batch_body(&self.stream, items, &body);
+        let mut later = std::mem::take(&mut self.core.copies.segments);
+        let result = self.core.forward_batch_body(&self.stream, items, &body, &mut later);
+        self.core.copies.segments = later;
         let drained = self.stream.synchronize();
         self.core.reset_route();
         // Each row whose adapted logits are not finite fails its own lane
@@ -1685,6 +1737,10 @@ impl Executor {
         result.map_err(|e| e.to_string())?;
         drained.map_err(|e| format!("batched forward: {e}"))?;
         if let Some(failed) = status? {
+            // A wide verification belongs to one session.
+            if wide && failed.contains(&true) {
+                return Err(crate::lora::NONFINITE_LOGITS.into());
+            }
             self.core.lora.failed_rows = failed;
         }
         for (i, item) in items.iter_mut().enumerate() {
@@ -1701,6 +1757,7 @@ impl Executor {
             }
         }
         self.core.batch_rows = rows;
+        self.core.copies.rows = if wide { rows } else { 0 };
         Ok(())
     }
 
@@ -1713,8 +1770,9 @@ impl Executor {
         logits: Option<&mut [f32]>,
     ) -> std::result::Result<(), String> {
         let batch_rows = self.core.batch_rows;
+        let staged = self.core.options.max_logit_rows;
         if rows == 0
-            || rows > self.core.options.max_logit_rows
+            || rows > staged.max(self.core.copies.rows)
             || offset > batch_rows
             || rows > batch_rows - offset
         {
@@ -1732,9 +1790,15 @@ impl Executor {
             let Core { s, host, selected, batch_logits, .. } = &mut self.core;
             let source =
                 verification_logits(*selected, batch_logits, &s.logits, vocab as u32, count);
-            // The batch has completed: the download waits for nothing.
-            download_logits(&self.stream, source, host, logits)
-                .map_err(|e| format!("batched forward: {e}"))?;
+            // The batch has completed: the download waits for nothing. The
+            // pinned staging holds `max_logit_rows` rows, so a wide
+            // verification's come down in pieces.
+            let piece = staged as usize * vocab;
+            for (i, logits) in logits[..count].chunks_mut(piece).enumerate() {
+                let rows = source.range(i * piece..i * piece + logits.len());
+                download_logits(&self.stream, rows, host, logits)
+                    .map_err(|e| format!("batched forward: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -2263,6 +2327,56 @@ struct BatchBody {
     /// Each session's chain words when the batch chains its recurrent
     /// state ([`crate::state::Session::chain`]'s `begin`).
     chains: [Option<[u32; 4]>; BATCH_SESSIONS],
+    /// Every session's rows in batch order: one segment each, several in a
+    /// wide copy verification.
+    segments: Vec<Segment>,
+}
+
+/// Consecutive rows of one session in a trunk batch, `offset..offset +
+/// count`: they start at position `start` with `blocks` pooled indexer
+/// blocks, exactly as an ordinary pass of at most [`SEGMENT_ROWS`] rows.
+struct Segment {
+    item: usize,
+    /// The segment's number within its session's rows.
+    index: usize,
+    offset: usize,
+    count: u32,
+    start: u32,
+    blocks: u32,
+    sparse: bool,
+    /// The blocks complete at its end.
+    complete: u32,
+}
+
+impl Segment {
+    /// The segments of session `item`'s `n` rows at batch row `offset`, from
+    /// position `start` with `blocks` pooled blocks.
+    fn split(
+        c: &Config,
+        item: usize,
+        offset: u32,
+        (start, mut blocks): (u32, u32),
+        n: u32,
+    ) -> impl Iterator<Item = Self> {
+        let (top_k, ratio) = (c.indexer_top_k, c.compress_ratio);
+        (0..n).step_by(SEGMENT_ROWS as usize).enumerate().map(move |(index, first)| {
+            let count = SEGMENT_ROWS.min(n - first);
+            let end = start + first + count;
+            let complete = end / ratio;
+            let segment = Self {
+                item,
+                index,
+                offset: (offset + first) as usize,
+                count,
+                start: start + first,
+                blocks,
+                sparse: end > top_k,
+                complete,
+            };
+            blocks = complete;
+            segment
+        })
+    }
 }
 
 impl Core {
@@ -2272,6 +2386,7 @@ impl Core {
         stream: &Stream,
         items: &mut [BatchItem<'_>],
         b: &BatchBody,
+        wide: &mut [WideSegment],
     ) -> Result<()> {
         if !any_active(items.iter_mut().map(|i| &mut *i.session)) {
             return Ok(());
@@ -2287,11 +2402,22 @@ impl Core {
         if batch_gdn {
             self.ensure_batch_gdn(stream)?;
         }
-        for item in items.iter_mut() {
-            let s = &mut *item.session;
-            let n = item.tokens.len() as u32;
-            s.control.set_position(stream, n, s.position)?;
-            s.control.set_blocks(stream, s.blocks)?;
+        for seg in &b.segments {
+            let s = &mut *items[seg.item].session;
+            match seg.index.checked_sub(1) {
+                None => {
+                    s.control.set_position(stream, seg.count, seg.start)?;
+                    s.control.set_blocks(stream, seg.blocks)?;
+                }
+                // Later segments read their own positions.
+                Some(later) => wide[later].control.set(
+                    stream,
+                    &c,
+                    s.max_context,
+                    seg.count,
+                    (seg.start, seg.blocks),
+                )?,
+            }
         }
         stream.upload_indices_async(&mut self.host.tokens, rows as usize, &mut self.s.tokens)?;
         let token_embd = &model.token_embd;
@@ -2338,19 +2464,28 @@ impl Core {
                     let mut pass = self.pass(stream, 0);
                     pass.wait_ple()?;
                     pass.upload_ple(rows)?;
-                    items.iter().all(|item| item.tokens.len() <= DECODE_ROWS as usize)
-                        && pass.ple_project_rows(p, rows)?
+                    pass.ple_project_rows(p, rows)?
                 };
-                for (i, item) in items.iter_mut().enumerate() {
+                for seg in &b.segments {
+                    let item = &mut items[seg.item];
                     let s = &mut *item.session;
                     if s.cancelled() {
                         continue;
                     }
                     let history = s.ple_history.as_mut().ok_or("PLE layer without its history")?;
-                    let n = item.tokens.len() as u32;
+                    let rollback = match seg.index.checked_sub(1) {
+                        None => &mut s.rollback,
+                        // The segment starts from the history the previous
+                        // one left; a rollback to its first row needs it.
+                        Some(later) => {
+                            wide[later].start.keep_ple(stream, history)?;
+                            &mut wide[later].rows
+                        }
+                    };
                     self.use_scratch();
-                    let mut pass = self.pass(stream, b.offsets[i] as usize);
-                    pass.ple(p, history, &mut s.rollback, n, item.speculative, true, projected)?;
+                    let mut pass = self.pass(stream, seg.offset);
+                    let n = seg.count;
+                    pass.ple(p, history, rollback, n, item.speculative, true, projected)?;
                 }
             }
             self.use_scratch();
@@ -2439,10 +2574,10 @@ impl Core {
                     gdn_q8 = self.gdn_batch(stream, items, b, l, il)?
                 }
                 Block::Linear(l) => {
-                    for (i, item) in items.iter_mut().enumerate() {
+                    for seg in &b.segments {
+                        let item = &mut items[seg.item];
                         let s = &mut *item.session;
-                        let n = item.tokens.len() as u32;
-                        let r = b.offsets[i] as usize;
+                        let (n, r) = (seg.count, seg.offset);
                         if s.check_cancelled() {
                             stream.fill_bytes(
                                 self.s
@@ -2455,11 +2590,21 @@ impl Core {
                         }
                         self.use_scratch();
                         let state = s.linear[il].as_mut().ok_or("linear layer without state")?;
+                        let rollback = match seg.index.checked_sub(1) {
+                            None => &mut s.rollback,
+                            // Its own rows snapshot the rows after its
+                            // first; a rollback that keeps every row before
+                            // it needs the state it starts from.
+                            Some(later) => {
+                                wide[later].start.keep_linear(stream, il, state)?;
+                                &mut wide[later].rows
+                            }
+                        };
                         let mut pass = self.pass(stream, r);
                         pass.linear(
                             l,
                             state,
-                            &mut s.rollback,
+                            rollback,
                             il,
                             n,
                             item.speculative,
@@ -2487,10 +2632,9 @@ impl Core {
                         }
                         _ => false,
                     };
-                    for (i, item) in items.iter_mut().enumerate().filter(|_| !batched) {
-                        let s = &mut *item.session;
-                        let n = item.tokens.len() as u32;
-                        let r = b.offsets[i] as usize;
+                    for seg in b.segments.iter().filter(|_| !batched) {
+                        let s = &mut *items[seg.item].session;
+                        let (n, r) = (seg.count, seg.offset);
                         if s.check_cancelled() {
                             stream.fill_bytes(
                                 self.s
@@ -2501,22 +2645,27 @@ impl Core {
                             )?;
                             continue;
                         }
-                        let pool = b.complete[i].saturating_sub(s.blocks);
                         self.use_yarn(s);
-                        let (max_context, index_capacity, start_pos) =
-                            (s.max_context, s.index_capacity, s.position);
+                        let (max_context, index_capacity) = (s.max_context, s.index_capacity);
                         let Session { attention, control, vision, .. } = s;
                         let cache =
                             attention[il].as_mut().ok_or("attention layer without caches")?;
-                        let position = control.position(n).ok_or("position not uploaded")?;
+                        let (position, blocks) = match seg.index.checked_sub(1) {
+                            None => (control.position(n), control.blocks()),
+                            Some(later) => {
+                                let control = &wide[later].control;
+                                (control.position(n), control.blocks())
+                            }
+                        };
+                        let position = position.ok_or("position not uploaded")?;
                         let attention_control = AttentionControl {
                             position: position.view(),
-                            first_block: control.blocks().view(),
-                            start_pos,
-                            pool_grid: pool,
+                            first_block: blocks.view(),
+                            start_pos: seg.start,
+                            pool_grid: seg.complete.saturating_sub(seg.blocks),
                             max_context,
                             index_capacity,
-                            sparse: b.sparse[i],
+                            sparse: seg.sparse,
                             rope: vision.rope(),
                         };
                         self.use_scratch();
