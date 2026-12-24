@@ -15,10 +15,14 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use gufo_engine_runner::EngineRunner;
 use gufo_engine_runner::testing::{Conformance, conformance};
 use gufo_inkling2::runner::{Drafting, Inkling2Engine, Inkling2Runner, RunnerOptions};
+
+/// One model on the device at a time: each check loads its own engine.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const CONTEXT: u32 = 16_384;
 
@@ -37,6 +41,7 @@ fn path(variable: &str) -> Option<PathBuf> {
 }
 
 fn check(drafting: Drafting, draft: Option<PathBuf>) {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let options = RunnerOptions {
         model_path: path("GUFO_INKLING2_MODEL").expect("GUFO_INKLING2_MODEL names the model"),
         max_context: CONTEXT,

@@ -33,6 +33,10 @@ Notable user-facing changes are recorded here. Versions follow
 * After a lost device `gufo serve` waits 250 ms before it shuts down, so the
   requests that failed with it receive their 503 or terminal error event. The
   shutdown could close their connections first.
+* MiniMax H3's prompt encoder gives the same bits every time: its attention
+  kernel lacked a barrier, so one head of one row could be wrong (9 of 550
+  encodings of a 57-token prompt). Six more kernels of MiniMax H3, Qwen3-TTS
+  and the Qwen models had the same gap, with no wrong result seen.
 * `event=persistence_incomplete`, logged when a queued write of the disk
   cache does not complete, always names its `reason` (`superseded`,
   `retired`, `dependency_lost`, `stopped` or `failed` with the `error`)

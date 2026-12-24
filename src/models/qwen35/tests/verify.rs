@@ -12,10 +12,14 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use gufo_qwen35::engine::{MAX_WIDE_VERIFY_ROWS, SSM_REPLAY_CAPACITY};
 use gufo_qwen35::{Engine, Snapshot};
 use serde_json::Value;
+
+/// One model on the device at a time: each test loads its own engine.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn model() -> PathBuf {
     std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
@@ -40,6 +44,7 @@ fn u32s(value: &Value) -> Vec<u32> {
 
 #[test]
 fn rolled_back_verification_is_lossless() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/qwen3.8-27b-decode.json")).unwrap();
     let prompt = u32s(&fixture["prompt"]);
@@ -242,6 +247,7 @@ fn check_chain(engine: &mut Engine, prompt_state: &Snapshot, position: u32, widt
 /// threshold (128); after 2,000 tokens every segment uses split-K attention.
 #[test]
 fn wide_verification_equals_consecutive_ordinary_ones() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let mut engine = Engine::load(&model(), 4096).unwrap();
     // Taps like DFlash2's, so verification also captures target features.
     engine.set_hidden_capture(true, &[1, 16, 31, 46, 61]).unwrap();

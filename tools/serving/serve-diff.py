@@ -59,6 +59,7 @@ JSON envelope instead is compared in that form).
 
 import argparse
 import base64
+import contextlib
 import http.client
 import io
 import json
@@ -130,10 +131,12 @@ def normalize_body(content_type, body):
         return events
     text = body.decode("utf-8", "replace")
     if content_type.startswith("text/plain"):
-        # /metrics: speeds and processing times are timings, token totals are
-        # compared.
+        # /metrics: speeds and processing times are timings, token totals and
+        # the histograms' request counts are compared.
         text = re.sub(r"^(llamacpp:(?:(?:prompt|predicted)_tokens_seconds|prompt_seconds_total"
-                      r"|tokens_predicted_seconds_total)) .*$", r"\1 <masked>",
+                      r"|tokens_predicted_seconds_total)"
+                      r"|gufo_asr_(?:request_seconds|queue_seconds|real_time_factor)"
+                      r"_(?:sum|bucket\{le=\"(?!\+Inf)[^\"]*\"\})) .*$", r"\1 <masked>",
                       text, flags=re.M)
     return text
 
@@ -979,7 +982,9 @@ class WebSocket:
             header += bytes([0x80 | 127]) + struct.pack(">Q", len(payload))
         mask_key = os.urandom(4)
         masked = bytes(byte ^ mask_key[i % 4] for i, byte in enumerate(payload))
-        self.sock.sendall(header + mask_key + masked)
+        # The next `until` records a socket the server closed.
+        with contextlib.suppress(ConnectionError):
+            self.sock.sendall(header + mask_key + masked)
 
     def read(self, count):
         while len(self.buffer) < count:
@@ -1005,9 +1010,14 @@ class WebSocket:
         return realtime_mask(json.loads(payload))
 
     def until(self, kinds):
+        """The events up to one of `kinds`, or up to the end of a socket the
+        server closed, which both sides must do at the same step."""
         events = []
         while True:
-            event = self.receive()
+            try:
+                event = self.receive()
+            except ConnectionError:
+                return [*events, ["closed"]]
             events.append(event)
             if isinstance(event, list) or event.get("type") in kinds:
                 return events
@@ -1167,8 +1177,14 @@ def asr_session(port):
     exchange("invalid audio", {"type": "input_audio_buffer.append", "audio": "@@@"})
     exchange("bad rate", {"type": "session.update", "session": {"audio": {"input": {
         "format": {"type": "audio/pcm", "rate": 16000}}}}})
-    exchange("turn detection", {"type": "session.update", "session": {"audio": {"input": {
-        "turn_detection": {"type": "server_vad"}}}}})
+    exchange("semantic turn detection", {"type": "session.update", "session": {"audio": {
+        "input": {"turn_detection": {"type": "semantic_vad"}}}}})
+    # Accepted since the sessions detect turns; off again, as the steps
+    # below commit their audio themselves.
+    for name, detection in (("turn detection", {"type": "server_vad"}),
+                            ("no turn detection", None)):
+        exchange(name, {"type": "session.update", "session": {"audio": {"input": {
+            "turn_detection": detection}}}}, until=("session.updated", "error"))
     exchange("update", {"type": "session.update", "session": {
         "type": "transcription", "audio": {"input": {"transcription": {
             "model": SERVED_NAME, "language": "en", "prompt": "A podcast."}}}}},

@@ -316,6 +316,9 @@ __global__ void CausalSoftmaxKernel(float* __restrict__ scores,
     __syncthreads();
   }
   const float max_score = scratch[0];
+  // rusty-gufo: every wave reads the maximum before thread 0 overwrites its
+  // slot with the next partial sum; Gufo has no barrier here.
+  __syncthreads();
 
   float local_sum = 0.0F;
   for (std::size_t key = tid; key < visible; key += blockDim.x) {

@@ -15,12 +15,9 @@
 //! layer's tensors is mapped on its own, prefaulted on the loading thread
 //! and registered read-only with the device (`hipHostRegister`), which then
 //! reads the weights through the page cache's mapping. Gufo's Windows path
-//! (mapped pinned copies, `hipHostMallocMapped`) is not taken: with the
-//! prefetch thread filling those copies, the encoder's output changed from
-//! run to run now and then, for a reason not identified (not coherence:
-//! `HIP_HOST_COHERENT=1` did not stop it; docs/development/models/minimax-h3/
-//! EXPERIMENTS.md). The registration happens on the compute thread
-//! ([`LoadedBatch::attach`]); Gufo registers on the loading thread.
+//! (mapped pinned copies, `hipHostMallocMapped`) is not taken. The
+//! registration happens on the compute thread ([`LoadedBatch::attach`]);
+//! Gufo registers on the loading thread.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};

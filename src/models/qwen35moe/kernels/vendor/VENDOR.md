@@ -30,12 +30,16 @@ The paths mirror `q35/`. The copy changes only:
     port's `LaunchGPUSampling*Resident` and `GpuSamplingSortStorageBytes`;
   - `fnext/kernels/rocm/mmq/qfn_ggml_stubs.hip.cpp`, `qfn_mmq.h`: caller
     scratch for the tier's allocations (`q35_mmq_set_scratch`), as in the
-    Flash-Next crate.
+    Flash-Next crate;
+- one barrier each in `AttentionHalfKernel`, `CausalSoftmaxKernel` and
+  `LinearSpeculativeSamplingKernel`, marked `rusty-gufo`: the threads read
+  the block's maximum from a slot thread 0 writes next, and without the
+  barrier a late wave reads the new value.
 
-Line numbers of the kernel sources are unchanged, and the device code is
-the C++ build's (Gufo 0fb50ce4, ROCm 10.1): every function of every code
-object matches after the namespace rename, except llama.cpp's
-`no_device_code` abort stub, whose message length is its source path's.
+Otherwise the device code is the C++ build's (Gufo 0fb50ce4, ROCm 10.1):
+every function of every code object matches after the namespace rename,
+except llama.cpp's `no_device_code` abort stub, whose message length is its
+source path's.
 `hipblas_gemm.hip` and `hipblaslt_gemm.hip` hold no device code and are not
 copied; gufo-hip's `Blas` and `BlasLt` replace them (`src/lib.rs`, `blas`).
 

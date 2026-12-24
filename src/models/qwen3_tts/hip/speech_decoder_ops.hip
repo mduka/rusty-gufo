@@ -124,6 +124,9 @@ __global__ void LayerNormKernel(const float* input, const float* weight,
     __syncthreads();
   }
   const float mean = reduction[0] / static_cast<float>(columns);
+  // rusty-gufo: every wave reads the mean before thread 0 overwrites its
+  // slot with the next partial sum; Gufo has no barrier here.
+  __syncthreads();
   float squared = 0.0F;
   for (std::size_t column = threadIdx.x; column < columns;
        column += blockDim.x) {

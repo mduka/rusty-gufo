@@ -34,8 +34,9 @@ from the C++ stages ([checks](CHECKS.md#with-the-checkpoint)):
 
 Ruled out, one by one:
 
-- The kernels: Gufo's sources verbatim, with the instructions of the C++
-  build (`tools/bench/kernel-isa.py`).
+- The kernels as a difference to Gufo: its sources verbatim, with the
+  instructions of the C++ build (`tools/bench/kernel-isa.py`). Both had the
+  race.
 - The hipBLASLt plans: the same library, 16 algorithms requested, a 64 MiB
   workspace and the first result that fits, as Gufo chooses them.
 - The C++ build itself: `cpp_prompt_dump` of `p1k` with 4 layers, run
@@ -50,13 +51,11 @@ file interval is mapped read-only on its own (gufo-hip's
 with HIP as mapped, read-only host memory on the compute thread
 (`MappedFile::device_bytes`), so the device reads the weights through the
 page cache's mapping. Since then `p60` with 50 layers was equal in 4 of 4
-runs and `prompt_model` passes 5/5. Which part of the old path changed the
-bits is not identified; HIP calls on the prefetch thread while the
-compute stream ran are a suspect. Other code here also has the device read
-pinned host memory through its device alias (`HostMemory::into_device`:
-Qwen4's and Flash-Next's batched Gated DeltaNet inputs, the allocation
-benchmark of `gufo diagnose`): suspect that pattern first when a result
-changes between runs.
+runs and `prompt_model` passes 5/5. The old path was not the cause: the
+[attention kernel's race](#a-race-in-the-prompt-encoders-attention), found
+on December 24, gives the same picture, and the rows, the untouched `p6` and
+the dependence on other work at the same time fit it. The pinned copies have
+not been tried again since.
 
 The same runs found a test error: `loading_without_the_prefetch_thread`
 compared its peak device memory with the stage recorded with the prefetch
@@ -82,14 +81,43 @@ keyframe encoder and the keyframe image processing. The host comparisons,
 the tokenizer's included, pass too. On December 9 the three cases passed
 with the earlier prompt-encoder weight path.
 
-So a run of the keyframe path is not always the same, rarely: like the
-prompt encoder's [pinned copies](#prompt-encoder-weights-in-pinned-copies),
-a race is the likely kind of cause, but the failed run kept no outputs
-(the test writes to a temporary directory) and nothing narrows it further
-yet. Next: keep the outputs of a failed run (the latents show which stage
-moved), repeat the keyframe case in a loop to measure the rate, and look
-at the keyframe path's weight loading on other threads (the vision tower
-and the VisualVAE encoder), the pattern behind the prompt encoder's flips.
+The failed run kept no outputs (the test writes to a temporary directory).
+The likely cause is the [race in the prompt encoder's
+attention](#a-race-in-the-prompt-encoders-attention) found on December 24,
+which the keyframe prompt ran fifty times per generation.
+
+## A race in the prompt encoder's attention
+
+December 24, 2026. Found and fixed; Gufo v0.44.0 has it too.
+
+`loading_without_the_prefetch_thread_gives_the_same_bits` failed once in a
+full gate, with other bits for `p60`. Repeating it showed: a prompt encoded
+alone was always equal; with `p6` and `p60` in turn 2 of 75 pairs differed,
+and Gufo v0.41.0's encoder, built from its sources, differed in 9 of 150
+encodings of `p60`. The first wrong row was always 32 or later.
+
+- Copies of every intermediate result between the operations hid it (0 of 90
+  rounds). Reading only the buffers a one-layer run leaves behind did not
+  disturb it and showed the place: with bit-equal queries, keys and values,
+  128 values of the attention differed, one head of one row.
+- `GroupedCausalGqaKernel` reduces a row's maximum into `reductions[0]`,
+  every thread reads it, and thread 0 then writes its partial sum into the
+  same slot. No barrier separates the two, so when the workgroup's second
+  wave (threads 32 to 63) is late, it subtracts the sum instead of the
+  maximum. In rows of at most 32 keys that wave has nothing to add, hence the
+  rows.
+- With a barrier after the read, 0 of 1,160 encodings of `p60` differ, where
+  9 of 550 did. `prompt_kernel.rs` repeats the kernel beside another stream's
+  work: 6 to 10 of 800 launches were wrong without the barrier, 0 of 5,600
+  with it.
+
+A scan of all kernels for a shared slot read by every thread and written
+again before the next barrier found the same gap in the fallback
+`CausalGqaKernel`, the denoiser's `SoftmaxScoresToBf16SharedKernel` (more
+than 2,048 rows), Qwen3-TTS's `LayerNormKernel`, and the Qwen family's
+`AttentionHalfKernel`, `CausalSoftmaxKernel` and
+`LinearSpeculativeSamplingKernel`. Each has the barrier now. Qwen3-ASR's
+kernels already have it, in Gufo too.
 
 ## The C++ baseline
 

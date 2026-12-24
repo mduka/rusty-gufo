@@ -11,11 +11,15 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 
 use gufo_hip::{DeviceSlice, Stream};
 use gufo_qwen35::engine::RecurrentCapture;
 use gufo_qwen35::{Engine, Model, Session};
 use serde_json::Value;
+
+/// One model on the device at a time: each test loads its own engine.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 fn model() -> PathBuf {
     std::env::var_os("GUFO_QWEN27B_MODEL").map(PathBuf::from).unwrap_or_else(|| {
@@ -46,6 +50,7 @@ fn synthetic(prefill: &Value, body: usize) -> Vec<u32> {
 
 #[test]
 fn snapshots_and_retained_sequences_match_the_cpp_engine() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let prefill: Value =
         serde_json::from_str(include_str!("fixtures/qwen3.8-27b-prefill.json")).unwrap();
     let decode: Value =
@@ -133,6 +138,7 @@ fn continue_from(
 /// continue exactly as the uninterrupted sequence.
 #[test]
 fn snapshots_across_state_pages_continue_exactly() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let prefill: Value =
         serde_json::from_str(include_str!("fixtures/qwen3.8-27b-prefill.json")).unwrap();
     const STEPS: usize = 4;

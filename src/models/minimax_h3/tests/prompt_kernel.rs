@@ -239,6 +239,67 @@ fn causal_attention_sees_only_earlier_rows() {
     assert!(got.iter().all(|&value| to_float(value).is_finite()));
 }
 
+/// The attention gives the same bits in every launch. Without the kernel's
+/// barrier after the reads of a row's maximum, a late wave of a workgroup
+/// takes the partial sum thread 0 writes into the same slot, and one head of
+/// one row is wrong: in 6 to 10 of 800 of these launches, once other work on
+/// the device sets the waves apart. Only rows past 32 keys are affected,
+/// where the second wave has keys to add.
+#[test]
+fn causal_attention_repeats_its_bits_beside_other_work() {
+    const LAUNCHES: usize = 1000;
+    const SEQUENCE: usize = 300;
+    const QUERY_HEADS: usize = 64;
+    const KEY_VALUE_HEADS: usize = 8;
+    const HEAD_DIMENSION: usize = 128;
+    const OTHER_ELEMENTS: usize = 1 << 22;
+    let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let stream = gfx1151_stream();
+    // A 64-bit LCG in [-1, 1).
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut random = |len: usize| -> Vec<Bf16> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695);
+                to_bf16((state >> 40) as f32 / (1 << 23) as f32 - 1.0)
+            })
+            .collect()
+    };
+    let query = device(&stream, &random(SEQUENCE * QUERY_HEADS * HEAD_DIMENSION));
+    let key = device(&stream, &random(SEQUENCE * KEY_VALUE_HEADS * HEAD_DIMENSION));
+    let value = device(&stream, &random(SEQUENCE * KEY_VALUE_HEADS * HEAD_DIMENSION));
+    let mut output = stream.alloc::<Bf16>(query.len()).unwrap();
+    let other = Stream::new().unwrap();
+    let up = device(&other, &vec![to_bf16(0.5); OTHER_ELEMENTS]);
+    let mut gate = device(&other, &vec![to_bf16(0.5); OTHER_ELEMENTS]);
+    let mut first = None;
+    let mut wrong = Vec::new();
+    for launch in 0..LAUNCHES {
+        k::prompt_swiglu_in_place(&other, up.as_slice(), gate.as_mut_slice(), OTHER_ELEMENTS)
+            .unwrap();
+        k::prompt_causal_gqa(
+            &stream,
+            query.as_slice(),
+            key.as_slice(),
+            value.as_slice(),
+            output.as_mut_slice(),
+            SEQUENCE as u32,
+            QUERY_HEADS as u32,
+            KEY_VALUE_HEADS as u32,
+            HEAD_DIMENSION as u32,
+            1.0 / (HEAD_DIMENSION as f32).sqrt(),
+        )
+        .unwrap();
+        let bits = download(&stream, &output);
+        let first = first.get_or_insert_with(|| bits.clone());
+        if let Some(at) = (0..bits.len()).find(|&at| bits[at].0 != first[at].0) {
+            let head = at / HEAD_DIMENSION;
+            wrong.push((launch, head / QUERY_HEADS, head % QUERY_HEADS));
+        }
+    }
+    assert!(wrong.is_empty(), "(launch, row, head) with other bits: {wrong:?}");
+}
+
 #[test]
 fn no_registered_host_pages_are_left() {
     let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

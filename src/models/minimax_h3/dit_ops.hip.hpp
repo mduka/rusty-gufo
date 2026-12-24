@@ -1419,6 +1419,9 @@ static __global__ void SoftmaxScoresToBf16SharedKernel(
     __syncthreads();
   }
   const float maximum = reduction[0];
+  // rusty-gufo: every wave reads the maximum before thread 0 overwrites its
+  // slot with the next partial sum; Gufo has no barrier here.
+  __syncthreads();
   float local_sum = 0.0F;
   for (std::uint32_t key_row = lane; key_row < sequence;
        key_row += blockDim.x) {

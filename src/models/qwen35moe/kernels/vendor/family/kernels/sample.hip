@@ -453,6 +453,9 @@ __global__ void LinearSpeculativeSamplingKernel(
   }
 
   const float maximum = shared_max[0];
+  // rusty-gufo: every wave reads the maximum before thread 0 overwrites its
+  // slot with its draft weight; Gufo has no barrier here.
+  __syncthreads();
   if (!isfinite(maximum)) {
     if (tid == 0) {
       *out_token = kInvalidSampleToken;

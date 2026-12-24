@@ -101,9 +101,13 @@ Gufo's. What differs, with the details in each module's documentation:
 - The prompt encoder maps, prefaults and registers each layer interval as
   Gufo does on Linux (`MappedFile::open_range`, `device_bytes`), but
   registers it on the compute thread, where Gufo registers on the loading
-  thread. Gufo's Windows path, pinned copies the device reads, gave other
-  bits from run to run with the prefetch thread
-  ([experiments](../../../docs/development/models/minimax-h3/EXPERIMENTS.md)).
+  thread.
+- Three softmax kernels have a barrier Gufo's lack, between the threads'
+  read of a row's maximum and the slot's next value: `CausalGqaKernel` and
+  `GroupedCausalGqaKernel` (`prompt_encoder_ops.hip.hpp`) and
+  `SoftmaxScoresToBf16SharedKernel` (`dit_ops.hip.hpp`). Without it an
+  attention head is wrong now and then
+  ([experiments](../../../docs/development/models/minimax-h3/EXPERIMENTS.md#a-race-in-the-prompt-encoders-attention)).
 - The phase residency's mapped mode, which no component uses, registers a
   shard's whole mapping once instead of each page-aligned range of it
   (`src/residency.rs`); every component loads through device copies, as in

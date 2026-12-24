@@ -18,12 +18,15 @@
 #![allow(clippy::unwrap_used)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use gufo_engine_runner::InventoryAdapter;
 use gufo_engine_runner::testing::{Conformance, check_constrained_steps, conformance};
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::runner::{DFlashOptions, RunnerOptions};
+
+/// One model on the device at a time: each check loads its own engine.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 const CONTEXT: u32 = 8192;
 
@@ -44,6 +47,7 @@ fn path(variable: &str) -> PathBuf {
 }
 
 fn check(dflash: Option<DFlashOptions>) {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     let runner = gufo_qwen35::runner::load(&RunnerOptions {
         model_path: path("GUFO_QWEN27B_MODEL"),
         max_context: CONTEXT,
