@@ -44,6 +44,7 @@ use gufo_serve::speakers::SpeakerModels;
 use gufo_serve::text_lora::TextLoraRegistry;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
 use gufo_serve::video_jobs::{VideoJobService, VideoJobServiceOptions};
+use gufo_titanet::prints::TitanetPrints;
 use gufo_voxcpm::tts::VoxCpmTts;
 
 use crate::gpu_queues::{
@@ -658,9 +659,8 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
         }
         let diarizer = Box::new(NemotronDiarizer::load(&options.diarization_model)?);
         let prints = (!options.speaker_model.as_os_str().is_empty())
-            .then(|| Redimnet2Prints::load(&options.speaker_model))
+            .then(|| load_prints(&options.speaker_model))
             .transpose()?;
-        let prints = prints.map(|prints| Box::new(prints) as Box<dyn SpeakerPrints>);
         service.with_speaker_models(SpeakerModels { diarizer, prints })
     }) {
         Ok(service) => service,
@@ -675,6 +675,16 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
         true,
     );
     Ok(service)
+}
+
+/// The model of `--speaker-model`: TitaNet Large where the directory has its
+/// archive, else ReDimNet2+.
+fn load_prints(root: &Path) -> Result<Box<dyn SpeakerPrints>, String> {
+    Ok(if root.join(gufo_titanet::model::WEIGHTS).is_file() {
+        Box::new(TitanetPrints::load(root)?)
+    } else {
+        Box::new(Redimnet2Prints::load(root)?)
+    })
 }
 
 fn boxed_asr(model: impl AsrModel + 'static) -> Box<dyn AsrModel> {

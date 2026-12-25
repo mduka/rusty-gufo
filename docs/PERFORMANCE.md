@@ -166,16 +166,23 @@ transcript (medians):
 A print takes 4 ms for up to 2 s of speech, 6 ms for 3 s, 12 ms for 6 s and
 26 ms for 10 s, and the model 28 MB of GPU memory. `POST
 /v1/audio/diarizations` with three known speakers and a clip of one voice,
-timed at the client (medians of 30 requests, the servers in turn):
+timed at the client (medians of 30 requests, the servers in turn), also with
+[TitaNet Large](#titanet-large):
 
-| Clip | Diarization alone | With prints |
-| --- | --- | --- |
-| 1.5 s | 10 ms | 15 ms |
-| 3 s | 13 ms | 18 ms |
-| 6 s | 16 ms | 26 ms |
+| Clip | Diarization alone | With ReDimNet2+ | With TitaNet Large |
+| --- | --- | --- | --- |
+| 1.5 s | 10 ms | 15 ms | 11 ms |
+| 3 s | 13 ms | 18 ms | 14 ms |
+| 6 s | 16 ms | 26 ms | 18 ms |
 
 Beside Qwen4 35B-A3B Q4, which alone writes 59 tokens per second and 51 beside
-requests without a pause, the same clips take 49, 54 and 79 ms.
+requests without a pause, the same clips take 49, 54 and 79 ms with
+ReDimNet2+ and 43, 48 and 61 ms with TitaNet Large.
+
+## TitaNet Large
+
+A print takes 1 ms for up to 2 s of speech, 1.4 ms for 3 s, 2.3 ms for 6 s and
+4.1 ms for 10 s.
 
 ## Qwen3-TTS
 

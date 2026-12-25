@@ -93,7 +93,7 @@ pub(crate) fn speaker_model(parser: &mut Parser) -> usize {
         b"--speaker-model",
         b"PATH",
         b"Speaker print model that recognizes known speakers by their voice beside \
---diarization-model (ReDimNet2+ directory)",
+--diarization-model (ReDimNet2+ or TitaNet Large directory)",
         b"Model",
         Kind::Bytes,
     )

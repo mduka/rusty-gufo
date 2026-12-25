@@ -57,7 +57,7 @@ ship.
 | DAC | The convolution blocks and Snake activation of VoxCPM's AudioVAE V2, which VoxCPM bases on DAC, through the VoxCPM extension | `MIT` | `c7cfc5d2647e26471dc394f95846a0830e7bec34` | [descriptinc/descript-audio-codec](https://github.com/descriptinc/descript-audio-codec) |
 | CosyVoice | Flow matching of VoxCPM's local DiT, which VoxCPM credits to CosyVoice, through the VoxCPM extension | `Apache-2.0` | `074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc` | [FunAudioLLM/CosyVoice](https://github.com/FunAudioLLM/CosyVoice) |
 | Nemotron ASR extension for Gufo | Ported to Rust (`src/models/nemotron_asr`); its HIP kernels compiled in | `MIT` | `c256b69` | [gufo-extensions/nemotron_asr](https://github.com/gufo-extensions/nemotron_asr) |
-| NVIDIA NeMo | Through transformers, the cache-aware FastConformer, its causal convolutions, the RNN-T decoder and the greedy decoding rules of Nemotron 3.5 ASR, through the Nemotron ASR extension | `Apache-2.0` | `079e48770098a4cffcf542a4bc974cafc84502a3` | [NVIDIA-NeMo/NeMo](https://github.com/NVIDIA-NeMo/NeMo) |
+| NVIDIA NeMo | Through transformers, the cache-aware FastConformer, its causal convolutions, the RNN-T decoder and the greedy decoding rules of Nemotron 3.5 ASR, through the Nemotron ASR extension; the network and front end of TitaNet Large, ported to Rust and HIP from NeMo 3.1.0 (`src/models/titanet`) | `Apache-2.0` | `079e48770098a4cffcf542a4bc974cafc84502a3` | [NVIDIA-NeMo/NeMo](https://github.com/NVIDIA-NeMo/NeMo) |
 | ESPnet | Through NeMo, the relative-position multi-head attention of Nemotron 3.5 ASR's encoder, through the Nemotron ASR extension | `Apache-2.0` | As credited in NeMo's `multi_head_attention.py` | [espnet/espnet](https://github.com/espnet/espnet) |
 | ReDimNet2 | The network and front end of ReDimNet2+, ported to Rust and HIP (`src/models/redimnet2`) | `MIT` | `v1.0.0` | [PalabraAI/redimnet2](https://github.com/PalabraAI/redimnet2) |
 | WeSpeaker | Through ReDimNet2, the attentive statistics pooling of ReDimNet2+ | `Apache-2.0` | As credited in ReDimNet2's `poolings.py` | [wenet-e2e/wespeaker](https://github.com/wenet-e2e/wespeaker) |
@@ -81,6 +81,7 @@ The Nemotron 3.5 ASR rows' license texts are
 `licenses/NeMo.txt` (NeMo and ESPnet) and `licenses/librosa.txt`; the
 extension's safetensors reader, adapted from Gufo, keeps Gufo's MIT license
 (`LICENSE-MIT`).
+TitaNet Large's text is `licenses/NeMo.txt` too.
 The ReDimNet2 and WeSpeaker rows' notices are in `licenses/redimnet2.txt`.
 The symphonia row's license text is `licenses/symphonia.txt`, the libopus
 row's `licenses/libopus.txt`. Gufo's
@@ -344,6 +345,16 @@ responsible for the terms governing their location and use.
 - **License**: Apache-2.0, as LAB260's model card declares. rusty-gufo
   neither ships nor automatically downloads these weights.
 - **Reference implementation**: the `redimnet2` package (MIT);
+  development-only.
+
+### TitaNet Large
+
+- **Artifact**: [nvidia/speakerverification_en_titanet_large](https://huggingface.co/nvidia/speakerverification_en_titanet_large)
+  at `0dc382f40121a5fbd34db10a2bb04d826c2be6a8`, a NeMo archive.
+- **License**: [CC-BY-4.0](https://creativecommons.org/licenses/by/4.0/), as
+  NVIDIA's model card declares. rusty-gufo neither ships nor automatically
+  downloads these weights.
+- **Reference implementation**: NVIDIA NeMo 3.1.0 (Apache-2.0);
   development-only.
 
 ### MiniMax H3

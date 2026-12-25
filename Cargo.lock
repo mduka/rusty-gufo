@@ -319,6 +319,7 @@ dependencies = [
  "gufo-qwen4-35b-a3b",
  "gufo-redimnet2",
  "gufo-serve",
+ "gufo-titanet",
  "gufo-voxcpm",
  "jiff",
  "rustix",
@@ -1285,6 +1286,27 @@ name = "gufo-speech-stream"
 version = "0.1.0"
 dependencies = [
  "gufo-json",
+]
+
+[[package]]
+name = "gufo-titanet"
+version = "0.1.0"
+dependencies = [
+ "gufo-ext-asr",
+ "gufo-hip",
+ "gufo-kernel-build",
+ "gufo-nemotron-asr",
+ "gufo-nemotron-asr-kernels",
+ "gufo-redimnet2",
+ "gufo-titanet-kernels",
+]
+
+[[package]]
+name = "gufo-titanet-kernels"
+version = "0.1.0"
+dependencies = [
+ "gufo-hip",
+ "gufo-kernel-build",
 ]
 
 [[package]]

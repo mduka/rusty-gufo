@@ -54,8 +54,10 @@ utterance, the name that of the channel that talks longest.
 | from 2.5 s | 94 % |
 
 14 of 294 utterances by strangers (4.8 %) got a known name, as with the
-synthetic voices. TitaNet Large at a threshold of its own named 67.0 % and
-none of the strangers' on the same clips. Whether ReDimNet2+ does as well
+synthetic voices.
+[TitaNet Large](../titanet-large/EXPERIMENTS.md#people-instead-of-synthetic-voices)
+at a threshold of its own named 67.0 % and none of the strangers' on the same
+clips. Whether ReDimNet2+ does as well
 at a higher threshold is open: the server reports no cosines.
 
 ## How much speech a print needs

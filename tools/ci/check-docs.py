@@ -21,7 +21,7 @@ MODEL_DOCS = ("deepseek-v4-flash", "embeddinggemma-2", "gemma-4", "loom", "minim
               "nemotron-3-diarization", "nemotron-3.5-asr", "nemotron-3.5-bolt", "omnivoice",
               "qwen-image-2.1", "qwen3-asr", "qwen3-reranker-0.6b", "qwen3-tts", "qwen3.5",
               "qwen3.6-35b-a3b", "qwen3.8-27b", "qwen3.8-flash-next", "qwen4-35b-a3b", "redimnet2-plus",
-              "voxcpm2")
+              "titanet-large", "voxcpm2")
 
 REQUIRED_DOC_FILES = [
     "README.md",

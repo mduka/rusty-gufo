@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "models": {
+    "titanet-large": {
+      "weights": {
+        "source": {
+          "hf": "nvidia/speakerverification_en_titanet_large",
+          "revision": "0dc382f40121a5fbd34db10a2bb04d826c2be6a8"
+        },
+        "include": [
+          "speakerverification_en_titanet_large.nemo"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "speakerverification_en_titanet_large.nemo",
+            "size": 101621760,
+            "sha256": "e838520693f269e7984f55bc8eb3c2d60ccf246bf4b896d4be9bcabe3e4b0fe3"
+          }
+        ]
+      }
+    }
+  }
+}

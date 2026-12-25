@@ -1,6 +1,6 @@
 //! What the models of speaker prints share around their networks: passes one
 //! after the other on buffers that are kept, and prints of recordings of any
-//! length.
+//! length. TitaNet's port uses them too.
 
 use std::sync::{Mutex, MutexGuard};
 

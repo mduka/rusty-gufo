@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "name": "titanet",
+  "version": "0.1.0",
+  "models": [
+    {
+      "id": "titanet-large",
+      "provider": "titanet",
+      "license": "cc-by-4.0",
+      "description": "NVIDIA TitaNet Large speaker prints, NeMo",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--speaker-model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "nvidia/speakerverification_en_titanet_large",
+            "revision": "0dc382f40121a5fbd34db10a2bb04d826c2be6a8"
+          },
+          "include": [
+            "speakerverification_en_titanet_large.nemo"
+          ]
+        }
+      ]
+    }
+  ]
+}

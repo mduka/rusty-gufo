@@ -953,11 +953,12 @@ speech: other or longer recordings often help.
 The diarization model gives every voice the place of the most similar one it
 has heard, so strangers sometimes get a known speaker's name, about one in
 five with a short utterance. `gufo serve asr
---speaker-model DIR` loads
-[ReDimNet2+](models/redimnet2-plus/README.md) beside it, which compares the
-voices themselves: about one in twenty strangers then still gets a name, so
-a name alone should not unlock anything. In return known speakers go unnamed
-more often, above all in utterances of less than two or three seconds
+--speaker-model DIR` loads a second model beside it, which compares the
+voices themselves: [ReDimNet2+](models/redimnet2-plus/README.md) or
+[TitaNet Large](models/titanet-large/README.md). With ReDimNet2+ about one in
+twenty strangers then still gets a name, so a name alone should not unlock
+anything. In return known speakers go unnamed more often, above all in
+utterances of less than two or three seconds
 ([limits](models/redimnet2-plus/README.md#known-limits)). Requests and answers
 keep their form. Without the option everything works as described, by the
 diarization model alone.
@@ -1022,18 +1023,19 @@ curl -s localhost:8080/v1/audio/embeddings -F file=@anna.wav -F file=@who.wav
 {"object":"list","data":[{"object":"embedding","index":0,"embedding":[-0.0148,0.0329]},{"object":"embedding","index":1,"embedding":[-0.0819,-0.0999]}],"model":"redimnet2-plus"}
 ```
 
-An `embedding` has 192 numbers, here cut to two, and length 1, so the cosine
-of two is the sum of their products. For its own names the server takes a
-cosine of 0.45 as the same voice, and as the print of a voice with several
-recordings their mean, scaled to length 1. Which threshold suits depends on
-the microphones and on what a wrong name costs: measure it with recordings
-from the place of use.
+An `embedding` has 192 numbers, here cut to two, and length 1, so the cosine of
+two is the sum of their products. `model` says which model made them: prints of
+different models cannot be compared. For its own names the server takes a
+cosine of 0.45 with ReDimNet2+ and of 0.42 with TitaNet Large as the same
+voice, and as the print of a voice with several recordings their mean, scaled
+to length 1. Which threshold suits depends on the microphones and on what a
+wrong name costs: measure it with recordings from the place of use.
 
 A print is made of the whole file as it is. Nothing looks for speech in it, so
 silence, noise and other people's words count too, and a file without speech
 gets a print as well: cut the clips to one person's words first. Audio under
-two seconds is repeated up to there and says less about the voice; audio over
-ten seconds is heard in parts, whose prints are averaged. The files of a
+two seconds says less about the voice; audio over ten seconds is heard in
+parts, whose prints are averaged. The files of a
 request can be as long together as the speech recognition model's longest
 audio, and a form can have twelve fields. A file that cannot be read is
 refused with 400 `invalid_audio_input` and its index, a request without a file

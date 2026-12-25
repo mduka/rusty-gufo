@@ -2,7 +2,8 @@
 //! of uncompressed entries, one of which describes the tensors as a pickle.
 //! A pickle is a program; this one interprets the opcodes and the handful of
 //! names a state dict consists of and refuses everything else, so a file can
-//! only ever name tensors, never run code.
+//! only ever name tensors, never run code. NVIDIA NeMo packs such a file with
+//! its configuration into a tar archive, `.nemo`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -24,16 +25,31 @@ struct Tensor {
 /// The float32 tensors of a mapped state dict by name.
 pub struct Checkpoint {
     file: Arc<MappedFile>,
+    /// Where the state dict is in the file.
+    part: Range<usize>,
     tensors: HashMap<String, Tensor>,
 }
 
 impl Checkpoint {
     /// Maps a file and reads its table of tensors.
     pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_part(path, |file| Ok(0..file.len()))
+    }
+
+    /// The state dict that is the member `name` of a tar archive.
+    pub fn open_packed(path: &Path, name: &str) -> Result<Self, String> {
+        Self::open_part(path, |file| member(file, name))
+    }
+
+    fn open_part(
+        path: &Path,
+        part: impl Fn(&[u8]) -> Result<Range<usize>, String>,
+    ) -> Result<Self, String> {
         let at = |error: String| format!("{}: {error}", path.display());
         let file = MappedFile::open(path).map_err(|error| at(error.to_string()))?;
-        let tensors = read(file.bytes()).map_err(at)?;
-        Ok(Self { file, tensors })
+        let part = part(file.bytes()).map_err(at)?;
+        let tensors = read(&file.bytes()[part.clone()]).map_err(at)?;
+        Ok(Self { file, part, tensors })
     }
 
     /// Drops the file's pages from memory once its values are read.
@@ -50,7 +66,7 @@ impl Checkpoint {
         }
         let bytes = tensor.bytes.clone();
         let bytes = bytes.ok_or_else(|| format!("{name} does not hold its rows in order"))?;
-        let bytes = &self.file.bytes()[bytes];
+        let bytes = &self.file.bytes()[self.part.clone()][bytes];
         Ok(bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect())
     }
 }
@@ -94,6 +110,33 @@ impl<'a> Fields<'a> {
         let line = self.text(len.ok_or("the file is cut short")?)?;
         self.at += 1;
         Ok(line)
+    }
+}
+
+/// The byte range of the member `name` of a tar archive, which may be stored
+/// as `./name`.
+fn member(file: &[u8], name: &str) -> Result<Range<usize>, String> {
+    const BLOCK: usize = 512;
+    let mut fields = Fields { bytes: file, at: 0 };
+    loop {
+        let header = fields.take(BLOCK)?;
+        if &header[257..262] != b"ustar" {
+            return Err(format!("the archive has no {name}"));
+        }
+        // Text ends at the first zero, numbers are octal text.
+        let text = |field: Range<usize>| {
+            let field = header[field].split(|&byte| byte == 0).next().unwrap_or_default();
+            std::str::from_utf8(field).map_err(|_| "a name is not UTF-8")
+        };
+        let size = usize::from_str_radix(text(124..136)?.trim(), 8);
+        let size = size.map_err(|_| "a member of the archive has no size")?;
+        let begin = fields.at;
+        fields.skip(size)?;
+        let found = text(0..100)?;
+        if found.strip_prefix("./").unwrap_or(found) == name {
+            return Ok(begin..fields.at);
+        }
+        fields.skip(size.next_multiple_of(BLOCK) - size)?;
     }
 }
 

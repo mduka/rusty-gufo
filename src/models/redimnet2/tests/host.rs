@@ -30,6 +30,42 @@ fn a_state_dict_gives_its_float32_tensors() {
     }
 }
 
+/// NeMo's archive: a tar file with a state dict in it.
+#[test]
+fn a_state_dict_is_read_from_a_tar_archive() {
+    let whole = std::fs::read(support::fixture("checkpoint.bin")).unwrap();
+    let member = |name: &str, content: &[u8]| {
+        let mut block = vec![0u8; 512];
+        block[..name.len()].copy_from_slice(name.as_bytes());
+        block[124..135].copy_from_slice(format!("{:011o}", content.len()).as_bytes());
+        block[257..263].copy_from_slice(b"ustar\0");
+        block.extend(content);
+        block.resize(block.len().next_multiple_of(512), 0);
+        block
+    };
+    let path = std::env::temp_dir().join(format!("gufo-redimnet2-{}.nemo", std::process::id()));
+    let open = |archive: &[u8], name: &str| {
+        std::fs::write(&path, archive).unwrap();
+        Checkpoint::open_packed(&path, name)
+            .map_err(|error| error.split_once(": ").unwrap().1.to_owned())
+    };
+    let end = [0; 1024];
+    for name in ["weights.ckpt", "./weights.ckpt"] {
+        let archive =
+            [&member("config.yaml", b"model: 1")[..], &member(name, &whole), &end].concat();
+        let checkpoint = open(&archive, "weights.ckpt").unwrap();
+        let weight = checkpoint.values("weight", &[2, 3]).unwrap();
+        assert_eq!(weight, [1.5, -2.0, 0.25, 3.0, 4.0, -0.5]);
+        let refused = |archive: &[u8], name: &str| open(archive, name).err().unwrap();
+        assert_eq!(refused(&archive, "other.ckpt"), "the archive has no other.ckpt");
+        assert_eq!(refused(&whole, "weights.ckpt"), "the archive has no weights.ckpt");
+        for len in (1..archive.len() - 1536).step_by(97) {
+            refused(&archive[..len], "weights.ckpt");
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 /// Whatever a file holds, the reader answers with an error at most.
 #[test]
 fn damaged_checkpoints_are_refused() {

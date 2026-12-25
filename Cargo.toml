@@ -97,6 +97,8 @@ members = [
   "src/models/qwen_image_21/kernels",
   "src/models/redimnet2",
   "src/models/redimnet2/kernels",
+  "src/models/titanet",
+  "src/models/titanet/kernels",
   "src/models/voxcpm",
   "src/models/voxcpm/kernels",
 ]

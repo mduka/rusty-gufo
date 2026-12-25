@@ -17,7 +17,8 @@ hardware. Its engines, server, scheduler, CLI and HIP runtime layer are a
 new implementation in Rust; its GPU kernels are the HIP sources of Gufo and
 of the C++ extensions for Gufo that brought Qwen3.6 35B-A3B, Gemma 4,
 Nemotron 3.5 Bolt, Nemotron 3.5 ASR, OmniVoice and VoxCPM2; Nemotron 3
-Diarization and ReDimNet2+, which neither has, are rusty-gufo's own ports.
+Diarization, ReDimNet2+ and TitaNet Large, which neither has, are
+rusty-gufo's own ports.
 Every other model produces the same
 output tokens as the C++ build it comes from, checked bit for bit, and its
 speed, load time and memory are measured against that build
@@ -27,8 +28,8 @@ speed, load time and memory are measured against that build
 - **Models:** Qwen3.8 27B and the dense Qwen3.5 0.8B to 9B, Qwen3.6 35B-A3B,
   Qwen3.8 Flash-Next, Qwen4 35B-A3B, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5
   Bolt, NemoChonk Nano 95B-A7B (Mistral 5), Qwen3-ASR, Nemotron 3.5 ASR,
-  Nemotron 3 Diarization, ReDimNet2+, Qwen3-TTS, OmniVoice, VoxCPM2,
-  EmbeddingGemma 2, Qwen3-Reranker-0.6B, Qwen-Image-2.1 and MiniMax H3.
+  Nemotron 3 Diarization, ReDimNet2+, TitaNet Large, Qwen3-TTS, OmniVoice,
+  VoxCPM2, EmbeddingGemma 2, Qwen3-Reranker-0.6B, Qwen-Image-2.1 and MiniMax H3.
 - **Speculative decoding:** DFlash2, MTP, DSpark and LiLiCorr drafters, with
   greedy output identical to decoding without them.
 - **APIs:** OpenAI Chat Completions, Responses, embeddings, audio, images and

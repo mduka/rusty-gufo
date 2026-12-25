@@ -238,8 +238,9 @@ model that times words, Nemotron 3.5 ASR, and labels the transcript with
 speakers (only in rusty-gufo). With `--live` the text comes segment by
 segment instead, a line per turn, and the report lists the `segments`.
 `--speaker-model DIR`, of `gufo serve asr`, loads
-[ReDimNet2+](models/redimnet2-plus/README.md) beside the diarization model and
-tells [known speakers](SERVER.md#known-speakers) from strangers by their voice;
+[ReDimNet2+](models/redimnet2-plus/README.md) or
+[TitaNet Large](models/titanet-large/README.md) beside the diarization model
+and tells [known speakers](SERVER.md#known-speakers) from strangers by their voice;
 `/v1/audio/embeddings` returns its [voice prints](SERVER.md#voice-prints)
 (only in rusty-gufo).
 `--live-delay LEVEL`, of `gufo serve asr` and `gufo transcribe --live`, says

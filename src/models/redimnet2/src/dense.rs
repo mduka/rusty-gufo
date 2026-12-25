@@ -1,5 +1,6 @@
 //! The matrices of a PyTorch network with their batch norms, and their
 //! products on the matrix cores: float16 tiles and operands, float32 sums.
+//! TitaNet's port uses them too.
 
 use gufo_hip::{DeviceBuffer, DeviceTensor, F16, Launch, Stream};
 use gufo_nemotron_asr::model::Error;

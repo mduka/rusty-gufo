@@ -30,6 +30,7 @@ fn builtins() -> Builtins {
         (gufo_qwen4_35b_a3b::MODEL_MANIFEST, gufo_qwen4_35b_a3b::MODEL_LOCK),
         (gufo_qwen_image_21::MODEL_MANIFEST, gufo_qwen_image_21::MODEL_LOCK),
         (gufo_redimnet2::MODEL_MANIFEST, gufo_redimnet2::MODEL_LOCK),
+        (gufo_titanet::MODEL_MANIFEST, gufo_titanet::MODEL_LOCK),
         (gufo_voxcpm::MODEL_MANIFEST, gufo_voxcpm::MODEL_LOCK),
     ] {
         builtins.add_catalog(manifest, lock);
@@ -117,6 +118,7 @@ mod tests {
                 "qwen3-tts",
                 "qwen4-35b-a3b-q4",
                 "redimnet2-plus",
+                "titanet-large",
                 "voxcpm2",
                 "voxcpm2-q8",
             ]

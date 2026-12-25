@@ -103,6 +103,8 @@ shared `qwen4exp` engine), `deepseek_v4_flash`,
 Diarization, which labels the words of a speech recognition model),
 `redimnet2` (ReDimNet2+, which tells its known speakers from strangers and
 uses the matrix products of the one and the attention of the other),
+`titanet` (TitaNet Large, the alternative to it, which shares its checkpoint
+reader and what surrounds the network),
 `omnivoice`, `voxcpm` (VoxCPM2) and `loom` (loom-fun packages, on the Loom runtime instead of HIP kernels). Each
 implements its capability's contract (`gufo-ext-llm`, `gufo-ext-tts`,
 `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-rerank`, `gufo-ext-image`,

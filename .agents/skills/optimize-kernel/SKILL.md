@@ -159,6 +159,9 @@ instructions.
   fused gate/up, SiLU and output packing helped; retain NaN payload handling.
   A BF16 activation has only 65,536 inputs: exhaust that domain before
   substituting an intrinsic, including signed zero and subnormals.
+  WMMA results depend on the sign of zeros in the input: a producer that now
+  writes -0 for +0 changes the last bits behind it, so compare bytes, not
+  values.
   Reuse overlapping convolution windows in LDS while keeping the original
   channel/tap accumulation order. Fuse normalization/RoPE or activation only
   after preserving every intermediate BF16 rounding boundary.

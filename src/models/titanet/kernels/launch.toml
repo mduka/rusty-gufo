@@ -1,0 +1,105 @@
+# Kernel contract for the TitaNet kernels (docs/development/DESIGN.md).
+# Extents are element counts; the C++ launcher takes `hipStream_t` last.
+# Trusted base: a wrong extent compiles and lets a kernel overrun its buffer.
+# Review changes like unsafe code; every launcher needs probes
+# (tests/extents.rs).
+#
+# The matrix-core products and the conversions of this model are the Nemotron
+# ASR kernels'.
+
+[library]
+name = "titanet"
+root = "../../../.."
+namespace = "gufo::models::titanet::kernels"
+f16_type = "std::uint16_t"
+headers = ["src/models/titanet/hip/kernels.hpp"]
+
+[[source]]
+path = "src/models/titanet/hip/kernels.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+
+[[launcher]]
+name = "temporal"
+cpp = "Temporal"
+returns = "supported"
+doc = "`y[rows][columns]` = every column of `x` convolved over the rows with its `weight [columns][taps]`, zeros past the ends, as float16. Unsupported (nothing launched) unless there are 1, 3, 7, 11 or 15 taps."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "weight", kind = "in", elem = "f32", len = "columns * taps" },
+  { name = "y", kind = "out", elem = "f16", len = "rows * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+  { name = "taps", kind = "scalar", type = "usize" },
+]
+# A block holds the columns of 8 rows; the kernel indexes rows with int.
+requires = ["columns <= 1024", "rows <= 1073741823"]
+probes = [{ rows = 100, columns = 1024, taps = 15 }, { rows = 3, columns = 96, taps = 7 }, { rows = 1, columns = 1, taps = 1 }, { rows = 0, columns = 1, taps = 1 }]
+
+[[launcher]]
+name = "gate"
+cpp = "Gate"
+returns = "void"
+doc = "`x[r][c] *= sigmoid(scores[c])`, then ReLU when `relu`."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "rows * columns" },
+  { name = "scores", kind = "in", elem = "f32", len = "columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+  { name = "relu", kind = "scalar", type = "bool" },
+]
+probes = [{ rows = 40, columns = 3072, relu = true }, { rows = 3, columns = 5, relu = false }, { rows = 0, columns = 5, relu = false }]
+
+[[launcher]]
+name = "scaled_tanh"
+cpp = "ScaledTanh"
+returns = "void"
+doc = "`y[r][c] = f16(tanh(x[r][c] * scale[c] + shift[c]))`."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "scale", kind = "in", elem = "f32", len = "columns" },
+  { name = "shift", kind = "in", elem = "f32", len = "columns" },
+  { name = "y", kind = "out", elem = "f16", len = "rows * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 40, columns = 128 }, { rows = 3, columns = 5 }, { rows = 0, columns = 5 }]
+
+[[launcher]]
+name = "means"
+cpp = "Means"
+returns = "void"
+doc = "`y` = the means of `x`'s columns, as float16."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "y", kind = "out", elem = "f16", len = "columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 40, columns = 3072 }, { rows = 2, columns = 1 }, { rows = 2, columns = 0 }]
+
+[[launcher]]
+name = "moments"
+cpp = "Moments"
+returns = "void"
+doc = "`y` = the means of `x`'s columns, then their standard deviations, sqrt(max(variance, 1e-10)), as float16."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "y", kind = "out", elem = "f16", len = "2 * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 40, columns = 3072 }, { rows = 2, columns = 1 }, { rows = 2, columns = 0 }]
+
+[[launcher]]
+name = "attentive_moments"
+cpp = "AttentiveMoments"
+returns = "void"
+doc = "`y` = the means and standard deviations of `x`'s columns, weighted by the softmax of the columns of `scores`."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "scores", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "y", kind = "out", elem = "f32", len = "2 * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 40, columns = 3072 }, { rows = 2, columns = 1 }, { rows = 2, columns = 0 }]

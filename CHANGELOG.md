@@ -26,10 +26,12 @@ Notable user-facing changes are recorded here. Versions follow
   realtime session forget everyone else it has heard, or go on with other
   known voices, without a new connection
   ([known speakers](docs/SERVER.md#known-speakers)).
-* `gufo serve asr --speaker-model DIR` loads ReDimNet2+ beside the diarization
-  model and tells known voices from strangers by their sound, whom the
-  diarization model alone often gives a known name (`gufo model install
-  redimnet2-plus`, [ReDimNet2+](docs/models/redimnet2-plus/README.md)).
+* `gufo serve asr --speaker-model DIR` loads ReDimNet2+ or TitaNet Large
+  beside the diarization model and tells known voices from strangers by their
+  sound, whom the diarization model alone often gives a known name (`gufo
+  model install redimnet2-plus` or `titanet-large`,
+  [ReDimNet2+](docs/models/redimnet2-plus/README.md),
+  [TitaNet Large](docs/models/titanet-large/README.md)).
   `POST /v1/audio/embeddings` returns the prints of voices, 192 numbers each,
   to clients that compare them themselves
   ([voice prints](docs/SERVER.md#voice-prints)).
