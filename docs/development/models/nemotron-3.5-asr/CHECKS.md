@@ -39,7 +39,8 @@ its C++ build:
   against the C++ build bit for bit (each clip pushed at once). Live
   sessions as the C++ runner test checks them (16 and 24 kHz in random
   pieces: the deltas add up to the transcript, at 16 kHz the reference's
-  lookahead-6 automatic run), and their text deltas push by push against
+  lookahead-6 automatic run; at each level of `--live-delay` the reference's
+  automatic run at that lookahead), and their text deltas push by push against
   Gufo 0.34.0's realtime WebSocket with the extension
   (`live_reference.json`: `english.wav` in pieces of 100 and 500 ms,
   `german.wav` in pieces of 37 ms, at 24 kHz).
@@ -47,7 +48,8 @@ its C++ build:
   test's cases without the guard of spoken conversations); live sessions
   against a fake stream (the session is gufo-realtime-voice's, Gufo
   0.39.0's): `turn_detection` settings and their errors, deltas
-  while appending, the commit's last delta and transcript, clear,
+  while appending, the commit's last delta and transcript, clear, the delay
+  of the session and of the server and its errors,
   `server_vad` committing a turn and dropping a 140 ms burst as noise, and
   another language falling back to transcription after the commit.
 - `transcribe` (gufo, `gpu`): `gufo transcribe` on `english.wav`, offline

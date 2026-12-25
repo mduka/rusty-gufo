@@ -92,20 +92,52 @@ live transcription and prints the text as it arrives.
 - The realtime WebSocket (`GET /v1/realtime?intent=transcription`,
   [Qwen3-ASR's streaming examples](../qwen3-asr/README.md#streaming))
   transcribes live: text deltas arrive while audio is appended, every
-  0.56 s (lookahead 6, passes of up to 4.5 s), with automatic language
-  detection; the commit ends the utterance with its last deltas and the
-  transcript. The 24 kHz audio is resampled with the extension's streaming
+  0.56 s by default ([delay](#delay-of-live-transcription); passes of up to
+  4.5 s), with automatic language detection; the commit ends the utterance
+  with its last deltas and the transcript. The 24 kHz audio is resampled with the extension's streaming
   resampler, the same samples in any split. Sessions with another language
   or a `prompt` are transcribed after each commit instead, at lookahead 13
   (24 kHz resampled by the server's windowed-sinc resampler, Qwen3-ASR's
   front end), as in Gufo. `turn_detection: {"type": "server_vad"}` lets the
   server find and commit the turns ([server](../../SERVER.md#other-model-services)).
 
+## Delay of live transcription
+
+A live transcription hears a chunk of audio in full before it writes the
+chunk's text, and the longer the chunk, the more the model knows of what
+follows a word. rusty-gufo lets the server, a session and `gufo transcribe`
+choose the length, in the levels of OpenAI's `delay`; Gufo's is always 0.56 s.
+
+| Level | Chunk | Lookahead | Word error rate, German | Average, 19 locales |
+| --- | ---: | ---: | ---: | ---: |
+| `minimal` | 0.08 s | 0 | 9.90% | 11.14% |
+| `low` | 0.32 s | 3 | 8.87% | 10.05% |
+| `medium` (default) | 0.56 s | 6 | 8.58% | 9.63% |
+| `high`, `xhigh` | 1.12 s | 13 | 8.22% | 9.21% |
+
+The error rates are NVIDIA's, from the
+[model card](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
+(FLEURS, automatic language detection, the locales it calls
+transcription-ready), not measured with rusty-gufo.
+
+- `gufo serve asr --live-delay high` sets the level of the sessions that
+  name none.
+- A realtime session names its own with
+  `{"type":"session.update","session":{"audio":{"input":{"transcription":{"delay":"high"}}}}}`,
+  before the first audio of an utterance ([server](../../SERVER.md#other-model-services)).
+- `gufo transcribe --live --live-delay high talk.wav` does the same for one
+  recording.
+
+The chunk delays the deltas while someone speaks. The end of an utterance
+doesn't wait for a full chunk, so the transcript follows the commit about as
+soon at every level. Uploads, and sessions transcribed after the commit,
+always use the longest chunk.
+
 ## Known limits
 
-- **Live sessions:** the lookahead is fixed at 6 and the language is
-  detected; a session language other than English, or a prompt, turns live
-  transcription off, as in Gufo. Each utterance holds at most 120 seconds.
+- **Live sessions:** the language is detected; a session language other than
+  English, or a prompt, turns live transcription off, as in Gufo. Each
+  utterance holds at most 120 seconds.
 - Word times are those of the decoder, not of an aligner: they are exact to
   a frame of 80 ms at best.
 - Encoder passes of concurrent requests take turns on the GPU in arrival

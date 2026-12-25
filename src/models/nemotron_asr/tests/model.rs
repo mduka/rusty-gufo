@@ -24,6 +24,7 @@ mod support;
 use std::sync::OnceLock;
 
 use gufo_core::json;
+use gufo_ext_asr::LiveDelay;
 use gufo_nemotron_asr::language::resolve_language;
 use gufo_nemotron_asr::live::{LIVE_LOOKAHEAD, Live};
 use gufo_nemotron_asr::model::{EncoderTrace, MAX_PASS_FRAMES, Model, Utterance};
@@ -236,7 +237,7 @@ fn live_sessions_add_up_to_the_reference() {
             up.finish(&mut out);
             out
         };
-        let mut live = Live::new(model, rate).unwrap();
+        let mut live = Live::new(model, rate, None).unwrap();
         assert_eq!(live.utterance().lookahead(), LIVE_LOOKAHEAD);
         let mut deltas = String::new();
         let mut collect = |delta: &str| {
@@ -258,7 +259,7 @@ fn live_sessions_add_up_to_the_reference() {
         }
     }
     // A stopping callback ends the push; a bad rate fails.
-    let mut live = Live::new(model, 16000).unwrap();
+    let mut live = Live::new(model, 16000, None).unwrap();
     let mut stop = |_: &str| false;
     let mut stopped = false;
     for piece in english.chunks(16000) {
@@ -268,7 +269,48 @@ fn live_sessions_add_up_to_the_reference() {
         }
     }
     assert!(stopped, "on_text stops the session");
-    assert!(Live::new(model, 0).is_err(), "zero rate");
+    assert!(Live::new(model, 0, None).is_err(), "zero rate");
+}
+
+/// Every delay transcribes as the reference does at its lookahead. Its first
+/// text is only printed: with more audio ahead the decoder may be sure of the
+/// first word sooner, so a longer delay can report it first.
+#[test]
+fn live_delays_choose_the_lookahead() {
+    let model = model();
+    for clip in ["english", "german"] {
+        let (audio, _) = support::read_wav(&format!("{clip}.wav"));
+        for (delay, lookahead) in [
+            (LiveDelay::Minimal, 0),
+            (LiveDelay::Low, 3),
+            (LiveDelay::Medium, LIVE_LOOKAHEAD),
+            (LiveDelay::High, 13),
+            (LiveDelay::XHigh, 13),
+        ] {
+            let mut live = Live::new(model, 16000, Some(delay)).unwrap();
+            assert_eq!(live.utterance().lookahead(), lookahead);
+            let mut heard = None;
+            // 20 ms at a time.
+            for (index, piece) in audio.chunks(320).enumerate() {
+                let mut collect = |_: &str| {
+                    heard.get_or_insert(index);
+                    true
+                };
+                assert!(live.push(piece, &mut collect).unwrap());
+            }
+            let finish = std::time::Instant::now();
+            assert!(live.finish(&mut |_| true).unwrap());
+            let finish = finish.elapsed().as_secs_f64() * 1000.0;
+            let heard = heard.unwrap();
+            println!(
+                "{clip} {}: first text after {:.2} s, finish {finish:.1} ms: {}",
+                delay.name(),
+                (heard + 1) as f64 * 0.02,
+                live.text()
+            );
+            assert_eq!(live.text(), golden_text(clip, "auto", lookahead), "{clip} {delay:?}");
+        }
+    }
 }
 
 /// The text deltas of Gufo 0.34.0's `/v1/realtime` with the C++ extension
@@ -284,7 +326,7 @@ fn live_deltas_match_cxx() {
         let clip = run.member_str("clip", "");
         let piece = run.member_size("piece_samples", 0);
         let audio = pcm24(&clip);
-        let mut live = Live::new(model, 24000).unwrap();
+        let mut live = Live::new(model, 24000, None).unwrap();
         // (push, delta) with the finish as push -1.
         let mut deltas: Vec<(i64, String)> = Vec::new();
         for (index, samples) in audio.chunks(piece).enumerate() {

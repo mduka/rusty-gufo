@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, LiveTranscription, LiveTranscriptionOptions, TextDelta, TextSink,
+    AsrInfo, AsrModel, LiveDelay, LiveTranscription, LiveTranscriptionOptions, TextDelta, TextSink,
     TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionSegment,
     TranscriptionWord,
 };
@@ -914,6 +914,73 @@ fn realtime_transcription_names_speakers() {
         say(&mut client, &[0.5, 0.5]);
         assert_eq!(item(&mut client).0, [row("A", "w0 w1.", 0.0, 1.0, "seg_7")]);
     });
+}
+
+/// A live transcription takes the delay of its session, else the server's
+/// (only in rusty-gufo).
+#[test]
+fn realtime_transcription_takes_a_delay() {
+    let delays = Arc::new(Mutex::new(Vec::new()));
+    let model = |info: AsrInfo| {
+        let delays = delays.clone();
+        fake_asr::declared_live(
+            info,
+            |_, _, _| Err("live only".into()),
+            move |options: LiveTranscriptionOptions<'_>| -> Result<Box<dyn LiveTranscription>, String> {
+                delays.lock().expect("delays").push(options.delay);
+                Ok(Box::new(WordsLive::default()))
+            },
+        )
+    };
+    let service = |info| AsrService::new(model(info), AsrServiceOptions::default());
+    let refused = service(fake_asr::qwen()).expect("service").with_live_delay(LiveDelay::High);
+    assert_eq!(
+        refused.err().expect("refused"),
+        "qwen3-asr-1.7b has no delay of live transcriptions to choose"
+    );
+    let adjustable = || AsrInfo { live_delays: true, ..fake_asr::qwen() };
+    let run = |service: AsrService, updates: &[&str]| {
+        let server = HttpServer::new(
+            "127.0.0.1",
+            0,
+            None,
+            HttpServices { asr: Some(Arc::new(service)), ..HttpServices::default() },
+            HttpServerOptions { api_key: "test".into(), ..HttpServerOptions::default() },
+        )
+        .expect("server");
+        server.start().expect("start");
+        std::thread::scope(|scope| {
+            scope.spawn(|| server.run(false));
+            let _stop = Stop(&server);
+            let mut client = Client::connect(server.port(), "/v1/realtime?intent=transcription");
+            client.event("session.created");
+            let mut answers = Vec::new();
+            for delay in updates {
+                client.text(&format!(
+                    r#"{{"type":"session.update","session":{{"audio":{{"input":{{"transcription":{{"delay":"{delay}"}}}}}}}}}}"#
+                ));
+                let answer = client.next();
+                let error = answer.find("error").map(|error| error.member_str("message", ""));
+                answers.push(error.unwrap_or_else(|| answer.member_str("type", "")));
+                say(&mut client, &[0.5]);
+                item(&mut client);
+            }
+            answers
+        })
+    };
+    let taken = || std::mem::take(&mut *delays.lock().expect("delays"));
+    let plain = service(adjustable()).expect("service");
+    assert_eq!(
+        run(plain, &["now", "minimal", "xhigh"]),
+        ["delay must be minimal, low, medium, high or xhigh", "session.updated", "session.updated"]
+    );
+    assert_eq!(taken(), [None, Some(LiveDelay::Minimal), Some(LiveDelay::XHigh)]);
+    let high = service(adjustable()).and_then(|service| service.with_live_delay(LiveDelay::High));
+    run(high.expect("service"), &["now", "low"]);
+    assert_eq!(taken(), [Some(LiveDelay::High), Some(LiveDelay::Low)]);
+    let fixed = service(fake_asr::qwen()).expect("service");
+    assert_eq!(run(fixed, &["high"]), ["delay is not supported by this model"]);
+    assert_eq!(taken(), [None]);
 }
 
 /// Learns voices over HTTP; returns the ID of the set.

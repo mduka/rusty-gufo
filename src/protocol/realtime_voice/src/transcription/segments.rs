@@ -85,6 +85,7 @@ mod tests {
         segments: RefCell<Vec<Segment>>,
         ready: RefCell<Vec<Segment>>,
         opened: RefCell<usize>,
+        delays: Rc<RefCell<Vec<String>>>,
     }
 
     impl Host {
@@ -163,6 +164,11 @@ mod tests {
             std::mem::take(&mut self.ready.borrow_mut())
         }
 
+        fn set_delay(&self, delay: &str) -> Result<(), String> {
+            self.delays.borrow_mut().push(delay.into());
+            if delay == "high" { Ok(()) } else { Err("no such delay".into()) }
+        }
+
         fn clear_speakers(&self, known: Known<'_>) -> Result<Option<String>, String> {
             match known {
                 Known::Same => Ok(Some("first".into())),
@@ -219,6 +225,30 @@ mod tests {
         assert_eq!(buffered.len(), 2, "{buffered:?}");
         assert!(buffered[0].contains(r#""id":"seg_2","speaker":"A""#), "{buffered:?}");
         assert!(buffered[1].contains("transcription.completed"));
+    }
+
+    /// The delay belongs to the configuration a session reports; a refused
+    /// one changes nothing.
+    #[test]
+    fn a_session_chooses_its_delay() {
+        let host = Host::default();
+        let (sent, delays) = (host.sent.clone(), host.delays.clone());
+        let mut session = Transcription::new("r".into(), "asr".into(), true, host);
+        let mut update = |transcription: &str| -> String {
+            let event = format!(
+                r#"{{"type":"session.update","session":{{"audio":{{"input":{{"transcription":{transcription}}}}}}}}}"#
+            );
+            assert!(session.handle(event.as_bytes()));
+            sent.borrow_mut().pop().expect("an answer")
+        };
+        let high = update(r#"{"delay":"high"}"#);
+        assert!(high.contains(r#""transcription":{"model":"asr","delay":"high"}"#), "{high}");
+        assert!(update(r#"{"delay":"x","language":"de"}"#).contains("no such delay"));
+        assert!(update(r#"{"delay":1}"#).contains("delay must be a string"));
+        // A session that names none keeps its own, and the host is not asked.
+        let english = update(r#"{"language":"en"}"#);
+        assert!(english.contains(r#"{"model":"asr","delay":"high","language":"en"}"#), "{english}");
+        assert_eq!(*delays.borrow(), ["high", "x"]);
     }
 
     #[test]

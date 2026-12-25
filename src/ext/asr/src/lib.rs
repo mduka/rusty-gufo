@@ -278,6 +278,38 @@ pub trait LiveTranscription {
     }
 }
 
+/// How long a live transcription waits for more audio before it decides on
+/// its text: the longer, the more accurate. The levels are those of OpenAI's
+/// `delay`; only in rusty-gufo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LiveDelay {
+    Minimal,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl LiveDelay {
+    pub const ALL: [Self; 5] = [Self::Minimal, Self::Low, Self::Medium, Self::High, Self::XHigh];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::XHigh => "xhigh",
+        }
+    }
+
+    /// The level of this [`Self::name`]; the error says which there are.
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        let level = Self::ALL.into_iter().find(|level| level.name() == name);
+        level.ok_or_else(|| "must be minimal, low, medium, high or xhigh".into())
+    }
+}
+
 /// How a live transcription stream is opened (`LiveTranscriptionOptions`).
 pub struct LiveTranscriptionOptions<'a> {
     /// Sample rate of the pushed audio, in Hz.
@@ -290,6 +322,9 @@ pub struct LiveTranscriptionOptions<'a> {
     /// Maximum generated tokens per live audio piece; zero uses the model's
     /// default budget.
     pub max_new_tokens: usize,
+    /// `None` for the model's default, as for any model that has no
+    /// [`AsrInfo::live_delays`].
+    pub delay: Option<LiveDelay>,
     /// Optional cancellation predicate polled while a live pass waits or
     /// decodes.
     pub is_cancelled: Option<Box<dyn Fn() -> bool + 'a>>,
@@ -302,6 +337,7 @@ impl Default for LiveTranscriptionOptions<'_> {
             language: None,
             context: String::new(),
             max_new_tokens: 0,
+            delay: None,
             is_cancelled: None,
         }
     }
@@ -314,6 +350,7 @@ impl std::fmt::Debug for LiveTranscriptionOptions<'_> {
             .field("language", &self.language)
             .field("context", &self.context)
             .field("max_new_tokens", &self.max_new_tokens)
+            .field("delay", &self.delay)
             .field("is_cancelled", &self.is_cancelled.is_some())
             .finish()
     }
@@ -359,6 +396,8 @@ pub struct AsrInfo {
     /// ([`LiveTranscription::timed`]), which speaker labels from a
     /// [`Diarizer`] need (only in rusty-gufo).
     pub times_words: bool,
+    /// Live transcriptions take a [`LiveDelay`] (only in rusty-gufo).
+    pub live_delays: bool,
 }
 
 /// Who talks when in a recording, from a [`Diarizer`].

@@ -29,6 +29,8 @@ impl<H: Host> Session<H> {
         let mut next = self.config.clone();
         let (mut language, mut prompt) = (self.language.clone(), self.prompt.clone());
         let mut vad = None;
+        // rusty-gufo: the delay of live transcriptions.
+        let mut delay = None;
         let input = match session.get("audio") {
             Some(audio) => members(audio, &["input"])?.get("input"),
             None => None,
@@ -60,9 +62,9 @@ impl<H: Host> Session<H> {
             }
             if let Some(transcription) = input.get("transcription") {
                 let path = ["audio", "input", "transcription"];
-                for (name, value) in
-                    members(transcription, &["model", "language", "prompt"])?.members()
-                {
+                // rusty-gufo: and the delay of live transcriptions.
+                let allowed = ["model", "language", "prompt", "delay"];
+                for (name, value) in members(transcription, &allowed)?.members() {
                     let Some(text) = value.as_str() else {
                         return Err(format!("{name} must be a string").into());
                     };
@@ -72,6 +74,7 @@ impl<H: Host> Session<H> {
                     match name.as_str() {
                         "language" => language = text.to_string(),
                         "prompt" => prompt = text.to_string(),
+                        "delay" => delay = Some(text.to_string()),
                         _ => {}
                     }
                     set_at(&mut next, &path, name, value.clone());
@@ -80,6 +83,9 @@ impl<H: Host> Session<H> {
         }
         if prompt.len() > MAX_TRANSCRIPTION_PROMPT_BYTES || language.len() > MAX_NAME_BYTES {
             return Err("transcription configuration exceeds its text limit".into());
+        }
+        if let Some(delay) = delay {
+            self.host.set_delay(&delay)?;
         }
         self.config = next;
         self.language = language;

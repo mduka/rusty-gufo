@@ -907,7 +907,19 @@ gives the times of words and sentences, and `--diarization-model` adds
 speakers to `diarized_json` and to realtime sessions. Realtime
 sessions with the language unset or English and without a prompt are
 transcribed live, text every 0.56 s while audio arrives; the others after
-the commit, as in Gufo.
+the commit, as in Gufo. `--live-delay LEVEL` changes the 0.56 s for the
+server, and OpenAI's `delay` for one session (only in rusty-gufo): `minimal`
+(0.08 s), `low` (0.32 s), `medium` (0.56 s), `high` or `xhigh` (both 1.12 s),
+the longer the more accurate
+([error rates](models/nemotron-3.5-asr/README.md#delay-of-live-transcription)).
+
+```json
+{"type":"session.update","session":{"audio":{"input":{"transcription":{"delay":"high"}}}}}
+```
+
+It applies from the next utterance on, and `session.updated` repeats it. An
+unknown level, or a model without the choice such as Qwen3-ASR, gets an
+`error` event, and the session stays as it was.
 
 #### Known speakers
 

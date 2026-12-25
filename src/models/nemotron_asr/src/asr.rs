@@ -170,6 +170,7 @@ impl NemotronAsr {
             aliases: Vec::new(),
             concurrent: true,
             times_words: true,
+            live_delays: true,
         };
         Ok(Self { info, model })
     }
@@ -198,14 +199,14 @@ impl AsrModel for NemotronAsr {
 }
 
 impl LiveTranscriber for NemotronAsr {
-    /// Gufo's default overload: the stream takes the options' rate and
-    /// transcribes as it would without their language, context, token budget
-    /// and cancellation.
+    /// Gufo's default overload: the stream takes the options' rate, and here
+    /// their delay, and transcribes as it would without their language,
+    /// context, token budget and cancellation.
     fn create<'a>(
         &'a self,
         options: LiveTranscriptionOptions<'a>,
     ) -> Result<Box<dyn LiveTranscription + 'a>, String> {
-        let live = Live::new(&self.model, options.rate).map_err(message)?;
+        let live = Live::new(&self.model, options.rate, options.delay).map_err(message)?;
         Ok(Box::new(LiveSession(live)))
     }
 }

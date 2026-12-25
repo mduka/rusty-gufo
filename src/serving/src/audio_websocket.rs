@@ -12,11 +12,13 @@ use std::sync::Arc;
 
 use gufo_core::text::Result;
 use gufo_ext_asr::{
-    LiveTranscription, LiveTranscriptionOptions, TranscriptionRequest, TranscriptionSegment,
+    LiveDelay, LiveTranscription, LiveTranscriptionOptions, TranscriptionRequest,
+    TranscriptionSegment,
 };
 use gufo_ext_tts::ConditioningMode;
 use gufo_realtime_voice::{
-    GufoRealtimeVadEvent, Known, NO_SPEAKERS, RunFailure, Segment, Transcription, TranscriptionHost,
+    GufoRealtimeVadEvent, Known, NO_DELAY, NO_SPEAKERS, RunFailure, Segment, Transcription,
+    TranscriptionHost,
 };
 use gufo_speech_stream::{Call, FAILED, KEEP_READING, Service, Session};
 
@@ -182,6 +184,8 @@ struct AsrHost<'a> {
     socket: &'a WebSocket<'a>,
     service: &'a AsrService,
     id: &'a str,
+    /// The session's delay of live transcriptions, if it chose one.
+    delay: Cell<Option<LiveDelay>>,
     /// The speakers the session knows before anyone talks.
     known: RefCell<Option<Arc<KnownSpeakers>>>,
     /// Labels of the session's speakers when there is a diarization model,
@@ -210,6 +214,7 @@ impl<'a> AsrHost<'a> {
             socket,
             service,
             id,
+            delay: Cell::new(None),
             known: RefCell::new(known),
             speakers: RefCell::default(),
             anew: Cell::new(true),
@@ -385,6 +390,7 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
         let options = LiveTranscriptionOptions {
             rate: REALTIME_RATE,
             language: (!language.is_empty()).then(|| language.to_owned()),
+            delay: self.delay.get(),
             is_cancelled: Some(Box::new(move || socket.cancelled())),
             ..LiveTranscriptionOptions::default()
         };
@@ -460,6 +466,15 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
         let mut segments = self.segments.borrow_mut();
         segments.sent += segments.ready.len();
         std::mem::take(&mut segments.ready)
+    }
+
+    fn set_delay(&self, delay: &str) -> std::result::Result<(), String> {
+        if !self.service.takes_live_delay() {
+            return Err(NO_DELAY.into());
+        }
+        let level = LiveDelay::from_name(delay).map_err(|names| format!("delay {names}"))?;
+        self.delay.set(Some(level));
+        Ok(())
     }
 
     fn clear_speakers(&self, known: Known<'_>) -> std::result::Result<Option<String>, String> {

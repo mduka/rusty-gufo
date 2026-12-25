@@ -21,16 +21,18 @@ pub struct Request {
     pub live: bool,
     pub positionals: Vec<Vec<u8>>,
     pub provider_options: Vec<Vec<u8>>,
-    // rusty-gufo: `--diarization-model`.
+    // rusty-gufo: `--diarization-model` and `--live-delay`.
     pub diarization_model: Vec<u8>,
+    pub live_delay: Vec<u8>,
 }
 
 struct Options {
     parser: Parser,
     provider: ProviderOptions,
     indices: [usize; 11],
-    // rusty-gufo: its own option.
+    // rusty-gufo: its own options.
     diarization_model: usize,
+    live_delay: usize,
 }
 
 fn options(host: &impl Host, registry: &Registry) -> Options {
@@ -122,12 +124,13 @@ fn options(host: &impl Host, registry: &Registry) -> Options {
             Kind::Bytes,
         ),
     ];
-    // rusty-gufo: its own option.
+    // rusty-gufo: its own options.
     let diarization_model = crate::rusty_gufo::diarization_model(&mut parser);
+    let live_delay = crate::rusty_gufo::live_delay(&mut parser);
     parser.positionals(b"AUDIO", b"The WAV file to transcribe, when --audio is not given");
     let declared = host.provider_options(registry, b"transcribe");
     let provider = ProviderOptions::register(&mut parser, &declared);
-    Options { parser, provider, indices, diarization_model }
+    Options { parser, provider, indices, diarization_model, live_delay }
 }
 
 /// `PrintTranscribeHelp`: built over a registry of its own, as before.
@@ -140,7 +143,8 @@ fn print_help(host: &impl Host) {
 /// Runs `gufo transcribe` with the arguments after its name.
 pub(crate) fn run(host: &impl Host, args: &[&[u8]]) -> i32 {
     let registry = host.open_registry();
-    let Options { parser, provider, indices, diarization_model } = options(host, &registry);
+    let Options { parser, provider, indices, diarization_model, live_delay } =
+        options(host, &registry);
     let [model, mmproj, audio, language, prompt, max_tokens, context, repeat, warmup, live, format] =
         indices;
     let code = match parser.parse(args, &|text| host.parse_float(text)) {
@@ -173,6 +177,7 @@ pub(crate) fn run(host: &impl Host, args: &[&[u8]]) -> i32 {
                 live: parsed.flag(live),
                 provider_options: provider.tokens(&parsed),
                 diarization_model: parsed.bytes(diarization_model).unwrap_or_default(),
+                live_delay: parsed.bytes(live_delay).unwrap_or_default(),
                 positionals: parsed.positionals,
             },
         ),

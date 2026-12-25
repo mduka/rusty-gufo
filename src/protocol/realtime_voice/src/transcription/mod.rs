@@ -9,6 +9,8 @@ pub mod ffi;
 // rusty-gufo: segments with speakers.
 mod segments;
 use segments::{Known, NO_SPEAKERS};
+/// The error of a `delay` for a model that has none to choose from.
+pub const NO_DELAY: &str = "delay is not supported by this model";
 #[cfg(test)]
 mod tests;
 mod turns;
@@ -68,6 +70,11 @@ pub(crate) trait Host {
     /// The item's segments the last runner call completed.
     fn segments(&self) -> Vec<segments::Segment> {
         Vec::new()
+    }
+    /// The session's delay of live transcriptions; see
+    /// `TranscriptionHost::set_delay`.
+    fn set_delay(&self, _: &str) -> Result<(), String> {
+        Err(NO_DELAY.into())
     }
     /// Forgets the speakers heard; see `TranscriptionHost::clear_speakers`.
     fn clear_speakers(&self, _: Known<'_>) -> Result<Option<String>, String> {

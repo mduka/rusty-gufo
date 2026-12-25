@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use gufo_cli::provider::Declared;
 use gufo_cli::{Registry, bench, decide, diagnose, prompt, rusty_gufo, serve, speak, transcribe};
+use gufo_ext_asr::LiveDelay;
 
 use crate::serve_cli::Gemma4Options;
 use crate::{RELEASE_VERSION, REVISION};
@@ -95,6 +96,14 @@ fn installed_data(executable: &Path, relative: &str) -> Option<PathBuf> {
 /// A command-line value as text; invalid UTF-8 is replaced.
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// The value of `--live-delay`; `None` without one.
+pub(crate) fn live_delay(value: &[u8]) -> Result<Option<LiveDelay>, String> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    LiveDelay::from_name(&text(value)).map(Some).map_err(|names| format!("--live-delay {names}"))
 }
 
 /// A command-line value as a path, byte for byte.

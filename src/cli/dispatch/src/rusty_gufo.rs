@@ -1,8 +1,8 @@
 //! What only rusty-gufo's command line has, outside Gufo's verbatim modules:
 //! the server options `--api-key`, `--arbiter` and `--sse-ping-interval`,
 //! `gufo serve llm`'s `--api-compat`, `--responses-reasoning-target` and
-//! `--cache-ram-warm-bytes`, `--diarization-model` of `gufo serve asr` and
-//! `gufo transcribe`, the `gufo arbiter` command and the help topics
+//! `--cache-ram-warm-bytes`, `--diarization-model` and `--live-delay` of `gufo
+//! serve asr` and `gufo transcribe`, the `gufo arbiter` command and the help topics
 //! `arbiter` and `model`. The verbatim modules reach this module only
 //! at the lines marked `rusty-gufo:`. The binary checks the values, as Gufo's
 //! host checks Gufo's.
@@ -80,6 +80,20 @@ pub(crate) fn diarization_model(parser: &mut Parser) -> usize {
         b"PATH",
         b"Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization \
 directory)",
+        b"Model",
+        Kind::Bytes,
+    )
+}
+
+/// Registers `--live-delay`, how long live transcription waits for more
+/// audio.
+pub(crate) fn live_delay(parser: &mut Parser) -> usize {
+    parser.add(
+        b"",
+        b"--live-delay",
+        b"LEVEL",
+        b"How long live transcription waits for more audio, the longer the more accurate: minimal, \
+low, medium, high or xhigh, for models with a choice (default: medium)",
         b"Model",
         Kind::Bytes,
     )

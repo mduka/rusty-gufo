@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use gufo_core::cancellable_gate::CancellableGate;
 use gufo_ext_asr::{
-    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveTranscription, LiveTranscriptionOptions, TextSink,
-    TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveDelay, LiveTranscription, LiveTranscriptionOptions,
+    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 
 use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
@@ -38,6 +38,7 @@ pub struct AsrService {
     model: Box<dyn AsrModel>,
     diarizer: Option<Box<dyn Diarizer>>,
     known_speakers: KnownSpeakerSets,
+    live_delay: Option<LiveDelay>,
     model_id: String,
     model_aliases: Vec<String>,
     transcription_gate: CancellableGate,
@@ -73,6 +74,7 @@ impl AsrService {
             model,
             diarizer: None,
             known_speakers: KnownSpeakerSets::default(),
+            live_delay: None,
             model_id,
             model_aliases,
             transcription_gate: CancellableGate::default(),
@@ -92,6 +94,23 @@ impl AsrService {
         }
         self.diarizer = Some(diarizer);
         Ok(self)
+    }
+
+    /// Gives live transcriptions this delay when they ask for none; refuses
+    /// a model that has no delays to choose from (only in rusty-gufo).
+    pub fn with_live_delay(mut self, delay: LiveDelay) -> Result<Self, String> {
+        if !self.takes_live_delay() {
+            return Err(format!(
+                "{} has no delay of live transcriptions to choose",
+                self.model.info().model_id
+            ));
+        }
+        self.live_delay = Some(delay);
+        Ok(self)
+    }
+
+    pub fn takes_live_delay(&self) -> bool {
+        self.model.info().live_delays
     }
 
     pub fn diarizer(&self) -> Option<&dyn Diarizer> {
@@ -235,11 +254,12 @@ impl AsrService {
     }
 
     /// A live transcription of a stream at `options.rate` Hz, with the
-    /// options' language, context, token budget and cancellation.
+    /// options' language, context, token budget, delay and cancellation.
     pub fn create_live_transcription<'a>(
         &'a self,
-        options: LiveTranscriptionOptions<'a>,
+        mut options: LiveTranscriptionOptions<'a>,
     ) -> Result<Box<dyn LiveTranscription + 'a>, String> {
+        options.delay = options.delay.or(self.live_delay);
         match self.model.live() {
             Some(live) => {
                 let rate = options.rate;

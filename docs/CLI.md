@@ -237,6 +237,12 @@ which Qwen3-ASR applies and Nemotron 3.5 ASR ignores, and Ctrl-C stops it.
 model that times words, Nemotron 3.5 ASR, and labels the transcript with
 speakers (only in rusty-gufo). With `--live` the text comes segment by
 segment instead, a line per turn, and the report lists the `segments`.
+`--live-delay LEVEL`, of `gufo serve asr` and `gufo transcribe --live`, says
+how long live transcription waits for more audio before it writes text:
+`minimal`, `low`, `medium` (the default), `high` or `xhigh`, for Nemotron 3.5
+ASR 0.08 to 1.12 s, the longer the more accurate
+([levels](models/nemotron-3.5-asr/README.md#delay-of-live-transcription);
+only in rusty-gufo). Qwen3-ASR has no such choice and refuses it.
 
 **Voices**
 

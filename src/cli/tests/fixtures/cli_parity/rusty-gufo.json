@@ -75,8 +75,8 @@
       },
       {
         "old": "      --served-model-name <NAME>  Public API model ID (repeatable; the first is primary)\n",
-        "new": "      --served-model-name <NAME>  Public API model ID (repeatable; the first is primary)\n      --diarization-model <PATH>  Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization directory)\n",
-        "reason": "rusty-gufo's --diarization-model (docs/development/PARITY.md, Only in rusty-gufo)"
+        "new": "      --served-model-name <NAME>  Public API model ID (repeatable; the first is primary)\n      --diarization-model <PATH>  Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization directory)\n      --live-delay <LEVEL>        How long live transcription waits for more audio, the longer the more accurate: minimal, low, medium, high or xhigh, for models with a choice (default: medium)\n",
+        "reason": "rusty-gufo's --diarization-model and --live-delay (docs/development/PARITY.md, Only in rusty-gufo)"
       }
     ],
     "serve-image": [
@@ -131,8 +131,8 @@
     "transcribe": [
       {
         "old": "  -m, --model <PATH>   Speech recognition model (Qwen3-ASR-1.7B directory, or an extension model's artifact)\n      --mmproj <GGUF>  Audio projector sidecar of models that take one (default: the model's own lookup)\n",
-        "new": "  -m, --model <PATH>              Speech recognition model (Qwen3-ASR-1.7B directory, or an extension model's artifact)\n      --mmproj <GGUF>             Audio projector sidecar of models that take one (default: the model's own lookup)\n      --diarization-model <PATH>  Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization directory)\n",
-        "reason": "rusty-gufo's --diarization-model (docs/development/PARITY.md, Only in rusty-gufo)"
+        "new": "  -m, --model <PATH>              Speech recognition model (Qwen3-ASR-1.7B directory, or an extension model's artifact)\n      --mmproj <GGUF>             Audio projector sidecar of models that take one (default: the model's own lookup)\n      --diarization-model <PATH>  Speaker diarization model that labels transcripts with speakers (Nemotron 3 Diarization directory)\n      --live-delay <LEVEL>        How long live transcription waits for more audio, the longer the more accurate: minimal, low, medium, high or xhigh, for models with a choice (default: medium)\n",
+        "reason": "rusty-gufo's --diarization-model and --live-delay (docs/development/PARITY.md, Only in rusty-gufo)"
       }
     ]
   },

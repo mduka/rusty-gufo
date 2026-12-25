@@ -646,6 +646,10 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
         }
     };
     let service = AsrService::new(model, AsrServiceOptions { model_id, model_aliases });
+    let service = service.and_then(|service| match options.live_delay {
+        Some(delay) => service.with_live_delay(delay),
+        None => Ok(service),
+    });
     let service = match service.and_then(|service| {
         if options.diarization_model.as_os_str().is_empty() {
             return Ok(service);

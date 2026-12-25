@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::ptr::NonNull;
 
+pub use super::NO_DELAY;
 pub use super::segments::{Known, NO_SPEAKERS, Segment};
 use super::{Call, Failure, Handle, Host, OnText, Session};
 
@@ -80,6 +81,11 @@ pub trait TranscriptionHost {
     /// completed (only in rusty-gufo).
     fn segments(&self) -> Vec<Segment> {
         Vec::new()
+    }
+    /// Live transcriptions opened from here on take OpenAI's `delay`, one of
+    /// `minimal`, `low`, `medium`, `high` and `xhigh` (only in rusty-gufo).
+    fn set_delay(&self, _delay: &str) -> Result<(), String> {
+        Err(NO_DELAY.into())
     }
     /// Forgets the speakers heard so far, from the next item on; returns the
     /// set of the speakers the session knows then (only in rusty-gufo).
@@ -199,6 +205,10 @@ impl<H: TranscriptionHost> Host for Adapter<H> {
 
     fn segments(&self) -> Vec<Segment> {
         self.host.segments()
+    }
+
+    fn set_delay(&self, delay: &str) -> Result<(), String> {
+        self.host.set_delay(delay)
     }
 
     fn clear_speakers(&self, known: Known<'_>) -> Result<Option<String>, String> {

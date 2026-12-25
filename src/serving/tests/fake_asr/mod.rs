@@ -189,6 +189,7 @@ pub fn qwen() -> AsrInfo {
         aliases: vec!["qwen3-asr".into(), "qwen3-asr-1.7b".into()],
         concurrent: false,
         times_words: false,
+        live_delays: false,
     }
 }
 

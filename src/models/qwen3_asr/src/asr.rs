@@ -27,6 +27,7 @@ pub fn info() -> AsrInfo {
         aliases: vec![FAMILY.into(), MODEL_ID.into()],
         concurrent: true,
         times_words: false,
+        live_delays: false,
     }
 }
 

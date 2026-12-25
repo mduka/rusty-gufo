@@ -13,7 +13,7 @@ use std::time::Instant;
 use gufo_cli::transcribe::Request;
 use gufo_core::json::Value;
 use gufo_ext_asr::{
-    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveTranscriber, LiveTranscription,
+    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveDelay, LiveTranscriber, LiveTranscription,
     LiveTranscriptionOptions, TranscriptionRequest, TranscriptionResult, TranscriptionSegment,
     TranscriptionTimings,
 };
@@ -25,7 +25,7 @@ use gufo_serve::speakers::{LiveSpeakers, diarize};
 use gufo_serve::transcription_audio::{decode_transcription_audio, resample_for_transcription};
 
 use crate::exit::ExitCode;
-use crate::host::{path, text};
+use crate::host::{live_delay, path, text};
 
 const MAXIMUM_AUDIO_BYTES: u64 = 256 << 20;
 
@@ -45,6 +45,8 @@ struct Options {
     format: String,
     /// `--diarization-model`; empty without one.
     diarization_model: PathBuf,
+    /// `--live-delay`.
+    live_delay: Option<LiveDelay>,
 }
 
 /// A count the parser read, as a `usize`.
@@ -80,7 +82,11 @@ fn options_of(request: &Request) -> Result<Options, String> {
         live: request.live,
         format: text(&request.format),
         diarization_model: path(&request.diarization_model),
+        live_delay: live_delay(&request.live_delay)?,
     };
+    if options.live_delay.is_some() && !options.live {
+        return Err("--live-delay requires --live".into());
+    }
     if options.audio.as_os_str().is_empty()
         || options.capacity < 32
         || options.max_tokens.is_some_and(|tokens| tokens == 0 || tokens >= options.capacity)
@@ -422,10 +428,15 @@ pub fn run(request: &Request) -> ExitCode {
             eprintln!("Error: --live is not supported by this model");
             return ExitCode::from(2);
         };
+        if options.live_delay.is_some() && !runtime.info().live_delays {
+            eprintln!("Error: --live-delay is not supported by this model");
+            return ExitCode::from(2);
+        }
         let live_options = LiveTranscriptionOptions {
             language: (!options.language.is_empty()).then(|| options.language.clone()),
             context: options.context.clone(),
             max_new_tokens: new_tokens,
+            delay: options.live_delay,
             ..LiveTranscriptionOptions::default()
         };
         return run_live(
@@ -633,6 +644,7 @@ mod tests {
             positionals: Vec::new(),
             provider_options: Vec::new(),
             diarization_model: Vec::new(),
+            live_delay: Vec::new(),
         }
     }
 
@@ -720,6 +732,21 @@ mod tests {
         );
         request.diarization_model.clear();
         assert!(load_diarizer(&options_of(&request).unwrap(), &untimed).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_live_delay_needs_a_live_transcription() {
+        let mut request = request(None);
+        assert_eq!(options_of(&request).unwrap().live_delay, None);
+        request.live_delay = b"high".to_vec();
+        assert_eq!(options_of(&request).err().unwrap(), "--live-delay requires --live");
+        request.live = true;
+        assert_eq!(options_of(&request).unwrap().live_delay, Some(LiveDelay::High));
+        request.live_delay = b"1.12".to_vec();
+        assert_eq!(
+            options_of(&request).err().unwrap(),
+            "--live-delay must be minimal, low, medium, high or xhigh"
+        );
     }
 
     #[test]

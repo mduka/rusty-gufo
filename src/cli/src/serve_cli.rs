@@ -15,6 +15,7 @@ use gufo_core::json::Value;
 use gufo_core::sampling::{SamplingConfig, SamplingOverrides};
 use gufo_core::text::lora::TextLoraOptions;
 use gufo_core::text::{ReasoningEffort, ReasoningOptions};
+use gufo_ext_asr::LiveDelay;
 use gufo_ext_image::ImageLora;
 use gufo_serve::image_api::{ImageLoraOptions, validate_lora_options};
 use gufo_serve::logging::LogLevel;
@@ -30,7 +31,7 @@ use gufo_serve::scheduler::{
 use gufo_serve::tts_service::TtsVoicePreset;
 use gufo_serve::wav::decode_wav;
 
-use crate::host::{path, text};
+use crate::host::{live_delay, path, text};
 use crate::sampling_options::sampling_of;
 
 /// Options every modality shares; they are accepted on either side of the
@@ -228,6 +229,8 @@ pub struct SpeechOptions {
     pub voice_lang_specs: BTreeMap<String, String>,
     /// `--diarization-model` of `serve asr`; empty without one.
     pub diarization_model: PathBuf,
+    /// `--live-delay` of `serve asr`.
+    pub live_delay: Option<LiveDelay>,
 }
 
 /// `serve video` (`VideoServeConfig`).
@@ -642,6 +645,7 @@ pub fn request_of(
                 voice_text_specs: pairs(&config.voice_texts).collect(),
                 voice_lang_specs: pairs(&config.voice_languages).collect(),
                 diarization_model: path(&config.diarization_model),
+                live_delay: live_delay(&config.live_delay)?,
             };
             let minimum = if config.tts { 1 } else { 32 };
             if options.context < minimum {
@@ -1605,6 +1609,11 @@ mod tests {
             Modality::Asr(SpeechOptions { diarization_model, .. })
                 if diarization_model == Path::new("who")
         ));
+        let request = run_request(&["asr", "-m", "asr", "--live-delay", "xhigh"], &[]);
+        assert!(matches!(
+            request.modality,
+            Modality::Asr(SpeechOptions { live_delay: Some(LiveDelay::XHigh), .. })
+        ));
         let request = run_request(
             &[
                 "tts",
@@ -1866,6 +1875,7 @@ mod tests {
             voice_text_specs: BTreeMap::new(),
             voice_lang_specs: BTreeMap::new(),
             diarization_model: PathBuf::new(),
+            live_delay: None,
         };
         let spec = |name: &str, path: &Path| (name.to_owned(), path.display().to_string());
         options.voice_specs = vec![spec("a", &a), spec("b", &b), spec("c", &c)];

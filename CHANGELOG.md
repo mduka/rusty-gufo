@@ -26,6 +26,11 @@ Notable user-facing changes are recorded here. Versions follow
   realtime session forget everyone else it has heard, or go on with other
   known voices, without a new connection
   ([known speakers](docs/SERVER.md#known-speakers)).
+* The delay of Nemotron 3.5 ASR's live transcription can be chosen, 0.08 to
+  1.12 s, the longer the more accurate: `--live-delay LEVEL` of `gufo serve
+  asr` and `gufo transcribe --live`, and OpenAI's `delay` of a realtime
+  session. The default stays 0.56 s
+  ([levels](docs/models/nemotron-3.5-asr/README.md#delay-of-live-transcription)).
 * Nemotron 3.5 ASR reports when each word and each sentence is said:
   `verbose_json` has `segments` and `words` with `native` times, where it
   had `segments: []` and no `words`, and so has `gufo transcribe --format

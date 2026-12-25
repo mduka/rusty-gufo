@@ -1,11 +1,12 @@
 //! Live transcription of one utterance at any input rate (`Live` of
 //! `runner.cpp`): the samples go through the streaming [`Resampler`] to
-//! 16 kHz and into an [`Utterance`] at lookahead 6 with short passes, the
+//! 16 kHz and into an [`Utterance`] at lookahead 6, or the one of another
+//! [`LiveDelay`], with short passes, the
 //! model's default prompt (automatic language detection); each push or the
 //! finish reports the text it added. Its passes take turns with other
 //! utterances at the model's gate.
 
-use gufo_ext_asr::{TranscriptionSegment, TranscriptionWord};
+use gufo_ext_asr::{LiveDelay, TranscriptionSegment, TranscriptionWord};
 
 use crate::config::Config;
 use crate::model::{Error, Model, Utterance};
@@ -22,11 +23,18 @@ pub const LIVE_LOOKAHEAD: usize = 6;
 /// that stream their text: about 4.5 s of audio (`kShortPassFrames`).
 pub const SHORT_PASS_FRAMES: usize = 56;
 
-/// Lookahead 6 when the checkpoint supports it, else its default
-/// (`LiveLookahead`).
-pub fn live_lookahead(config: &Config) -> usize {
-    if config.encoder.lookaheads.contains(&LIVE_LOOKAHEAD) {
-        LIVE_LOOKAHEAD
+/// The lookahead of a delay, by default 6, when the checkpoint supports it,
+/// else the checkpoint's default (`LiveLookahead`). The checkpoint has four:
+/// updates every 0.08, 0.32, 0.56 and 1.12 s.
+pub fn live_lookahead(config: &Config, delay: Option<LiveDelay>) -> usize {
+    let lookahead = match delay {
+        Some(LiveDelay::Minimal) => 0,
+        Some(LiveDelay::Low) => 3,
+        Some(LiveDelay::Medium) | None => LIVE_LOOKAHEAD,
+        Some(LiveDelay::High | LiveDelay::XHigh) => 13,
+    };
+    if config.encoder.lookaheads.contains(&lookahead) {
+        lookahead
     } else {
         config.encoder.default_lookahead
     }
@@ -47,12 +55,12 @@ pub struct Live<'m> {
 impl<'m> Live<'m> {
     /// An utterance whose samples arrive at `rate` Hz; fails when the rate
     /// is zero or more than 64 times off 16 kHz.
-    pub fn new(model: &'m Model, rate: u32) -> Result<Self, Error> {
+    pub fn new(model: &'m Model, rate: u32, delay: Option<LiveDelay>) -> Result<Self, Error> {
         let resampler = Resampler::new(rate, RATE)?;
         let config = model.config();
         let utterance = Utterance::new(
             model,
-            live_lookahead(config),
+            live_lookahead(config, delay),
             config.default_prompt,
             SHORT_PASS_FRAMES,
         )?;
