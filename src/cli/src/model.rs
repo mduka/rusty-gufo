@@ -29,6 +29,7 @@ fn builtins() -> Builtins {
         (gufo_qwen3_tts::MODEL_MANIFEST, gufo_qwen3_tts::MODEL_LOCK),
         (gufo_qwen4_35b_a3b::MODEL_MANIFEST, gufo_qwen4_35b_a3b::MODEL_LOCK),
         (gufo_qwen_image_21::MODEL_MANIFEST, gufo_qwen_image_21::MODEL_LOCK),
+        (gufo_redimnet2::MODEL_MANIFEST, gufo_redimnet2::MODEL_LOCK),
         (gufo_voxcpm::MODEL_MANIFEST, gufo_voxcpm::MODEL_LOCK),
     ] {
         builtins.add_catalog(manifest, lock);
@@ -115,6 +116,7 @@ mod tests {
                 "qwen3-reranker-0.6b",
                 "qwen3-tts",
                 "qwen4-35b-a3b-q4",
+                "redimnet2-plus",
                 "voxcpm2",
                 "voxcpm2-q8",
             ]

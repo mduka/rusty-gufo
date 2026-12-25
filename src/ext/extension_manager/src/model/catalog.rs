@@ -35,9 +35,10 @@ pub struct Component {
 
 impl Component {
     /// Whether the component is the model itself, which `--model` names.
-    /// rusty-gufo: `--diarization-model` names a model of its own too.
+    /// rusty-gufo: `--diarization-model` and `--speaker-model` name models of
+    /// their own too.
     pub fn is_main(&self) -> bool {
-        matches!(self.option.as_str(), "--model" | "--diarization-model")
+        matches!(self.option.as_str(), "--model" | "--diarization-model" | "--speaker-model")
     }
 }
 

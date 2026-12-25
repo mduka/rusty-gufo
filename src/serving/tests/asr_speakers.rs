@@ -15,6 +15,7 @@ use gufo_ext_asr::{
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_asr_api::handle_audio_asr_api_request;
 use gufo_serve::http::{HttpRequest, HttpResponse};
+use gufo_serve::speakers::SpeakerModels;
 
 const SECONDS: usize = 2;
 
@@ -123,7 +124,7 @@ fn service(
         })
     };
     let service = AsrService::new(timing_model(result), AsrServiceOptions::default())
-        .and_then(|service| service.with_diarizer(diarizer))
+        .and_then(|service| service.with_speaker_models(SpeakerModels { diarizer, prints: None }))
         .expect("service");
     (Arc::new(service), calls, heard)
 }
@@ -221,7 +222,8 @@ fn silence_and_failures() {
 fn a_model_without_word_times_takes_no_diarization_model() {
     let model = fake_asr::model(|_, _, _| Ok(TranscriptionResult::default()));
     let service = AsrService::new(model, AsrServiceOptions::default()).expect("service");
-    let refused = service.with_diarizer(fake_asr::diarizer(|_, _| Ok(two_speakers())));
+    let diarizer = fake_asr::diarizer(|_, _| Ok(two_speakers()));
+    let refused = service.with_speaker_models(SpeakerModels { diarizer, prints: None });
     assert_eq!(
         refused.err().expect("refused"),
         "qwen3-asr-1.7b does not time words, which speaker labels need"

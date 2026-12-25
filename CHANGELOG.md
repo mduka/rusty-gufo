@@ -26,6 +26,10 @@ Notable user-facing changes are recorded here. Versions follow
   realtime session forget everyone else it has heard, or go on with other
   known voices, without a new connection
   ([known speakers](docs/SERVER.md#known-speakers)).
+* `gufo serve asr --speaker-model DIR` loads ReDimNet2+ beside the diarization
+  model and tells known voices from strangers by their sound, whom the
+  diarization model alone often gives a known name (`gufo model install
+  redimnet2-plus`, [ReDimNet2+](docs/models/redimnet2-plus/README.md)).
 * A client's WebSocket ping keeps its connection open: realtime and speech
   sessions on which nobody spoke for two minutes were closed with 1001 even
   when the client pinged ([realtime sessions](docs/SERVER.md#other-model-services)).

@@ -2,17 +2,19 @@
 //! model (only in rusty-gufo): each word goes to the speaker who talks while
 //! the model hears it, and segments end where the speaker changes. For a
 //! whole transcription ([`diarize`]) and for the items of a realtime session
-//! while their audio arrives ([`LiveSpeakers`]).
+//! while their audio arrives ([`LiveSpeakers`]). With a model of speaker
+//! prints known speakers have their name by their voice.
 
 use std::ops::Range;
 use std::time::Instant;
 
 use gufo_ext_asr::{
-    Diarizer, LiveDiarization, SpeakerActivity, TranscriptionResult, TranscriptionSegment,
-    TranscriptionWord,
+    AUDIO_SAMPLE_RATE, Diarizer, LiveDiarization, SpeakerActivity, SpeakerPrints,
+    TranscriptionResult, TranscriptionSegment, TranscriptionWord,
 };
 
 use crate::known_speakers::KnownSpeakers;
+use crate::voices::{Heard, Voice, Voices};
 
 /// The probability above which a frame is speech of a speaker.
 pub(crate) const SPEECH: f32 = 0.5;
@@ -23,12 +25,34 @@ const FLOOR: f64 = 0.01;
 /// probability: a clear word in between changes the speaker, a doubtful one
 /// stays with its neighbours.
 const CHANGE: f64 = 1.0;
+/// The longest pause within a speaker's turn, in seconds: after it someone
+/// else may talk whom the diarization model takes for them.
+const PAUSE: f64 = 1.0;
+/// The seconds of a turn's latest speech a print is made of.
+const PRINTED: f64 = 5.0;
+/// The seconds of a live item whose audio is kept for prints, from which its
+/// next segment takes its speech.
+const KEPT: usize = 60;
 
-/// Runs `diarizer` over the audio of `result` and labels its words and
+/// The models that tell speakers apart.
+pub struct SpeakerModels {
+    pub diarizer: Box<dyn Diarizer>,
+    /// Tells known speakers from strangers.
+    pub prints: Option<Box<dyn SpeakerPrints>>,
+}
+
+impl SpeakerModels {
+    /// The voices of `known` speakers, where prints name them.
+    pub(crate) fn voices(&self, known: Option<&KnownSpeakers>) -> Option<Voices<'_>> {
+        Some(Voices::new(self.prints.as_deref()?, &known?.voices))
+    }
+}
+
+/// Runs `models` over the audio of `result` and labels its words and
 /// segments, those of `known` speakers with their names. A result without
 /// word times stays as it is.
 pub fn diarize(
-    diarizer: &dyn Diarizer,
+    models: &SpeakerModels,
     pcm16k: &[f32],
     known: Option<&KnownSpeakers>,
     result: &mut TranscriptionResult,
@@ -38,61 +62,103 @@ pub fn diarize(
         return Ok(());
     }
     let begin = Instant::now();
-    let activity = diarizer.diarize(pcm16k, known.map(|known| &known.heard), is_cancelled)?;
-    label_speakers(result, &activity, known);
+    let heard = known.map(|known| &known.heard);
+    let activity = models.diarizer.diarize(pcm16k, heard, is_cancelled)?;
+    let voices = models.voices(known);
+    let heard = Heard { activity: &activity, samples: pcm16k, rate: AUDIO_SAMPLE_RATE, start: 0.0 };
+    let mut labels = Labels::new(known);
+    label_speakers(result, &activity, |speaker, turn| {
+        let voice = match &voices {
+            Some(voices) => voices.of(heard, speaker, (turn, PRINTED), is_cancelled)?,
+            None => Voice::Unclear,
+        };
+        Ok(labels.of(speaker, voice))
+    })?;
     let elapsed = begin.elapsed().as_secs_f64() * 1000.0;
     result.timings.diarization_ms += elapsed;
     result.timings.total_ms += elapsed;
     Ok(())
 }
 
-/// Labels the words of `result` with the speakers of `activity`, heard from
-/// `known` ones on, and splits its segments where the speaker changes.
-/// Nothing is labelled when nobody talks.
-pub fn label_speakers(
+/// Labels the words of `result` with the speakers of `activity`, and splits
+/// its segments where the label changes. `name` gives a speaker's turn, those
+/// seconds of the activity, its label. Nothing is labelled when nobody talks.
+fn label_speakers(
     result: &mut TranscriptionResult,
     activity: &SpeakerActivity,
-    known: Option<&KnownSpeakers>,
-) {
+    mut name: impl FnMut(usize, Range<f64>) -> Result<String, String>,
+) -> Result<(), String> {
     let talking = talking(&activity.probabilities, activity.speakers);
-    let Some(assigned) = assign(&result.words, 0.0, activity, &talking, None) else {
-        return;
+    let Some(Assigned { speakers, .. }) = assign(&result.words, 0.0, activity, &talking, None)
+    else {
+        return Ok(());
     };
-    let speakers: Vec<_> = assigned.speakers.into_iter().map(Some).collect();
-    let mut labels = Labels::new(known);
-    for (word, &speaker) in result.words.iter_mut().zip(&speakers) {
-        word.speaker = speaker.map(|speaker| labels.of(speaker));
+    // The place of each word's label among all there are.
+    let mut labels: Vec<String> = Vec::new();
+    let mut places = Vec::with_capacity(speakers.len());
+    for end in 1..=speakers.len() {
+        let words = &mut result.words;
+        let goes_on = words.get(end).is_some_and(|next| {
+            speakers[end] == speakers[end - 1] && next.start - words[end - 1].end <= PAUSE
+        });
+        if goes_on {
+            continue;
+        }
+        let turn = places.len()..end;
+        let label = name(speakers[turn.start], words[turn.start].start..words[end - 1].end)?;
+        words[turn].iter_mut().for_each(|word| word.speaker = Some(label.clone()));
+        let place = labels.iter().position(|known| *known == label).unwrap_or(labels.len());
+        if place == labels.len() {
+            labels.push(label);
+        }
+        places.resize(end, Some(place));
     }
     // Without the words' places in the transcript there are no segments: the
     // labelled words then stand for themselves.
-    let pieces = pieces(&result.text, &result.words, &result.segments, &speakers);
+    let pieces = pieces(&result.text, &result.words, &result.segments, &places);
     result.segments = segments(&result.text, &result.words, &pieces.unwrap_or_default());
     result.segment_timestamp_source =
         result.word_timestamp_source.filter(|_| !result.segments.is_empty());
+    Ok(())
 }
 
 /// The speakers with a label: their name when they are known, and otherwise A
 /// for the first to say a word, B for the second and so on.
 #[derive(Debug, Default)]
-struct Labels(Vec<(usize, String)>);
+struct Labels {
+    names: Vec<(usize, String)>,
+    letters: Vec<(usize, String)>,
+}
 
 impl Labels {
     fn new(known: Option<&KnownSpeakers>) -> Self {
         let voices = known.map_or(&[][..], |known| &known.voices);
-        Self(voices.iter().map(|voice| (voice.channel, voice.name.clone())).collect())
+        let names = voices.iter().map(|voice| (voice.channel, voice.name.clone())).collect();
+        Self { names, letters: Vec::new() }
     }
 
-    fn of(&mut self, speaker: usize) -> String {
-        if let Some((_, label)) = self.0.iter().find(|(known, _)| *known == speaker) {
-            return label.clone();
-        }
-        // The first letter nobody has yet, as a known speaker's name may be
-        // one. Models tell far fewer speakers apart than there are letters.
+    /// The label of `speaker`, whose voice the prints heard as `voice`.
+    fn of(&mut self, speaker: usize, voice: Voice<'_>) -> String {
+        let label = |labels: &[(usize, String)]| {
+            labels.iter().find(|(known, _)| *known == speaker).map(|(_, label)| label.clone())
+        };
+        let name = match voice {
+            Voice::Known(name) => Some(name.to_owned()),
+            Voice::Unclear => label(&self.names),
+            Voice::Stranger => None,
+        };
+        name.or_else(|| label(&self.letters)).unwrap_or_else(|| self.letter(speaker))
+    }
+
+    /// The first letter nobody has yet, as a known speaker's name may be
+    /// one, for `speaker`. Models tell far fewer speakers apart than there
+    /// are letters.
+    fn letter(&mut self, speaker: usize) -> String {
         let label = (b'A'..=b'Z')
             .map(|letter| char::from(letter).to_string())
-            .find(|letter| self.0.iter().all(|(_, label)| label != letter))
-            .unwrap_or_else(|| format!("S{}", self.0.len() + 1));
-        self.0.push((speaker, label.clone()));
+            .find(|letter| self.names.iter().chain(&self.letters).all(|(_, label)| label != letter))
+            .unwrap_or_else(|| format!("S{}", self.letters.len() + 1));
+        self.letters.push((speaker, label.clone()));
         label
     }
 }
@@ -251,6 +317,7 @@ pub struct LiveSpeakers<'a> {
     stream: Box<dyn LiveDiarization + 'a>,
     rate: u32,
     labels: Labels,
+    voices: Option<Voices<'a>>,
     /// Samples pushed and frames decided over all items.
     samples: u64,
     decided: usize,
@@ -266,11 +333,15 @@ struct Item {
     activity: SpeakerActivity,
     /// The speakers who talk in it, in their order.
     talking: Vec<usize>,
-    /// Its words in the segments returned so far, the end of their text and
-    /// the last one's speaker.
+    /// Its words in the segments returned so far, the end of their text, the
+    /// last one's speaker and when that speaker's turn began and ended.
     words: usize,
     text: usize,
     speaker: Option<usize>,
+    turn: Range<f64>,
+    /// Its latest audio when prints need it, and the samples before.
+    audio: Vec<f32>,
+    dropped: usize,
 }
 
 impl Item {
@@ -301,14 +372,15 @@ impl<'a> LiveSpeakers<'a> {
     /// Labels for a session whose audio arrives at `rate` Hz, those of
     /// `known` speakers their names.
     pub fn new(
-        diarizer: &'a dyn Diarizer,
+        models: &'a SpeakerModels,
         rate: u32,
         known: Option<&KnownSpeakers>,
     ) -> Result<Self, String> {
         Ok(Self {
-            stream: diarizer.live(rate, known.map(|known| &known.heard))?,
+            stream: models.diarizer.live(rate, known.map(|known| &known.heard))?,
             rate,
             labels: Labels::new(known),
+            voices: models.voices(known),
             samples: 0,
             decided: 0,
             item: Item::default(),
@@ -327,6 +399,15 @@ impl<'a> LiveSpeakers<'a> {
         self.samples += samples.len() as u64;
         self.item.hear(&heard, self.decided);
         self.decided += heard.probabilities.len().checked_div(heard.speakers).unwrap_or(0);
+        if self.voices.is_some() {
+            let Item { audio, dropped, .. } = &mut self.item;
+            audio.extend_from_slice(samples);
+            let kept = KEPT * self.rate as usize;
+            if audio.len() > 2 * kept {
+                *dropped += audio.len() - kept;
+                audio.drain(..audio.len() - kept);
+            }
+        }
         Ok(())
     }
 
@@ -388,11 +469,26 @@ impl<'a> LiveSpeakers<'a> {
         if let Some(last) = pieces.last() {
             self.item.words += last.words.end;
             self.item.text += last.text.end;
-            self.item.speaker = last.speaker;
         }
         let mut rows = segments(text, words, &pieces);
+        let Item { activity, audio, dropped, speaker: before, turn, .. } = &mut self.item;
+        let start = shift + *dropped as f64 / f64::from(self.rate);
+        let heard = Heard { activity, samples: audio, rate: self.rate, start };
         for (row, piece) in rows.iter_mut().zip(&pieces) {
-            row.speaker = piece.speaker.map(|speaker| self.labels.of(speaker));
+            let goes_on = *before == piece.speaker && row.start - turn.end <= PAUSE;
+            *turn = if goes_on { turn.start } else { row.start }..row.end;
+            *before = piece.speaker;
+            let Some(speaker) = piece.speaker else {
+                continue;
+            };
+            let voice = match &self.voices {
+                Some(voices) => {
+                    let turn = turn.start + shift..turn.end + shift;
+                    voices.of(heard, speaker, (turn, PRINTED), is_cancelled)?
+                }
+                None => Voice::Unclear,
+            };
+            row.speaker = Some(self.labels.of(speaker, voice));
         }
         Ok(rows)
     }
@@ -438,6 +534,17 @@ mod tests {
         }
     }
 
+    /// Labels a result without prints.
+    fn label(
+        result: &mut TranscriptionResult,
+        activity: &SpeakerActivity,
+        known: Option<&KnownSpeakers>,
+    ) {
+        let mut labels = Labels::new(known);
+        label_speakers(result, activity, |speaker, _| Ok(labels.of(speaker, Voice::Unclear)))
+            .unwrap();
+    }
+
     fn rows(result: &TranscriptionResult) -> Vec<(f64, f64, &str, &str)> {
         let speaker = |row: &TranscriptionSegment| (row.start, row.end);
         result
@@ -462,7 +569,7 @@ mod tests {
         let mut result = result("Kommst du? Ja, gleich. Gut.", words, &[0.0, 1.0, 2.5]);
         // The first to talk is the model's third speaker.
         let activity = activity(3, &[&[2], &[2], &[0], &[0], &[], &[0]]);
-        label_speakers(&mut result, &activity, None);
+        label(&mut result, &activity, None);
         assert_eq!(
             rows(&result),
             [
@@ -488,7 +595,7 @@ mod tests {
         // speaker fades: it stays with them.
         let mut fading = activity(2, &[&[0], &[], &[1], &[1]]);
         fading.probabilities[2] = 0.1;
-        label_speakers(&mut both, &fading, None);
+        label(&mut both, &fading, None);
         assert_eq!(rows(&both), [(0.0, 1.0, "A", "我用"), (1.0, 2.0, "B", "Rust写。")]);
     }
 
@@ -496,7 +603,7 @@ mod tests {
     fn overlapping_speech_stays_with_the_speaker_who_was_talking() {
         let words = vec![word(0.0, 0.5, "a"), word(0.5, 1.0, "b"), word(1.0, 1.5, "c")];
         let mut result = result("a b c", words, &[0.0]);
-        label_speakers(&mut result, &activity(2, &[&[1], &[0, 1], &[1]]), None);
+        label(&mut result, &activity(2, &[&[1], &[0, 1], &[1]]), None);
         assert_eq!(rows(&result), [(0.0, 1.5, "A", "a b c")]);
     }
 
@@ -505,14 +612,14 @@ mod tests {
         let words = vec![word(0.0, 0.5, "a"), word(9.0, 9.5, "b")];
         let mut silent = result("a b", words.clone(), &[0.0]);
         let unchanged = silent.clone();
-        label_speakers(&mut silent, &activity(2, &[&[], &[]]), None);
-        label_speakers(&mut silent, &activity(2, &[]), None);
-        label_speakers(&mut silent, &SpeakerActivity::default(), None);
+        label(&mut silent, &activity(2, &[&[], &[]]), None);
+        label(&mut silent, &activity(2, &[]), None);
+        label(&mut silent, &SpeakerActivity::default(), None);
         assert_eq!(silent, unchanged);
 
         // The transcript lacks a word, and the second is past the activity.
         let mut other = result("a", words, &[0.0]);
-        label_speakers(&mut other, &activity(1, &[&[0]]), None);
+        label(&mut other, &activity(1, &[&[0]]), None);
         assert!(other.segments.is_empty() && other.segment_timestamp_source.is_none());
         assert!(other.words.iter().all(|word| word.speaker.as_deref() == Some("A")));
     }
@@ -520,8 +627,12 @@ mod tests {
     /// Known speakers have their names, the others letters nobody has.
     #[test]
     fn known_speakers_have_their_names() {
-        let voice =
-            |name: &str, channel| KnownVoice { name: name.into(), channel, speech_seconds: 2.0 };
+        let voice = |name: &str, channel| KnownVoice {
+            name: name.into(),
+            channel,
+            speech_seconds: 2.0,
+            print: Vec::new(),
+        };
         let known = KnownSpeakers {
             id: "spk_1".into(),
             created_at: 0,
@@ -530,7 +641,7 @@ mod tests {
         };
         let words = vec![word(0.0, 0.5, "Ja."), word(0.5, 1.0, "Nein."), word(1.0, 1.5, "Doch.")];
         let mut result = result("Ja. Nein. Doch.", words, &[0.0, 0.5, 1.0]);
-        label_speakers(&mut result, &activity(3, &[&[2], &[1], &[0]]), Some(&known));
+        label(&mut result, &activity(3, &[&[2], &[1], &[0]]), Some(&known));
         let labels: Vec<_> = rows(&result).into_iter().map(|row| row.2).collect();
         assert_eq!(labels, ["B", "Anna", "A"]);
     }
@@ -590,6 +701,10 @@ mod tests {
     }
 
     struct Streams;
+
+    fn models() -> SpeakerModels {
+        SpeakerModels { diarizer: Box::new(Streams), prints: None }
+    }
 
     impl Diarizer for Streams {
         fn model_id(&self) -> &str {
@@ -674,7 +789,8 @@ mod tests {
 
     #[test]
     fn live_segments_come_once_nothing_can_change_them() {
-        let mut speakers = LiveSpeakers::new(&Streams, RATE, None).unwrap();
+        let models = models();
+        let mut speakers = LiveSpeakers::new(&models, RATE, None).unwrap();
         let words = [("Kommst", 4), ("du.", 4), ("Ja", 1), ("gleich", 1), ("gut", 4), ("dann", 4)];
         let rows = live(&mut speakers, &words);
         let brief: Vec<_> = rows
@@ -687,7 +803,7 @@ mod tests {
         assert_eq!(brief, [(4, "A", "Kommst du."), (0, "B", "Ja gleich"), (0, "A", "gut dann")]);
         assert_eq!((rows[1].1.start, rows[1].1.end), (1.0, 2.0));
         let words = [words.as_slice(), &[("bis", 4), ("morgen", 4)]].concat();
-        let mut speakers = LiveSpeakers::new(&Streams, RATE, None).unwrap();
+        let mut speakers = LiveSpeakers::new(&models, RATE, None).unwrap();
         let came: Vec<usize> =
             live(&mut speakers, &words).iter().map(|(words, _)| *words).collect();
         assert_eq!(came, [4, 8, 0]);
@@ -695,7 +811,8 @@ mod tests {
 
     #[test]
     fn speakers_keep_their_label_over_the_items_of_a_session() {
-        let mut speakers = LiveSpeakers::new(&Streams, RATE, None).unwrap();
+        let models = models();
+        let mut speakers = LiveSpeakers::new(&models, RATE, None).unwrap();
         let said = |rows: Vec<(usize, TranscriptionSegment)>| -> Vec<(String, f64, String)> {
             rows.into_iter().map(|(_, row)| (row.speaker.unwrap(), row.start, row.text)).collect()
         };
@@ -717,6 +834,52 @@ mod tests {
         assert!(speakers.push(&[0.0], &|| true).is_err());
     }
 
+    /// Prints of voices that are the amplitude of their samples.
+    struct Amplitudes;
+
+    impl SpeakerPrints for Amplitudes {
+        fn model_id(&self) -> &str {
+            "amplitudes"
+        }
+
+        fn same_voice(&self) -> f32 {
+            0.4
+        }
+
+        fn print(&self, pcm16k: &[f32], _: &dyn Fn() -> bool) -> Result<Vec<f32>, String> {
+            let voice = pcm16k[pcm16k.len() / 2].round() as usize;
+            Ok((0..5).map(|other| if other == voice { 1.0 } else { 0.0 }).collect())
+        }
+    }
+
+    /// The diarization model has Anna's voice on another channel than the one
+    /// she was learned with, which a stranger has instead.
+    #[test]
+    fn prints_name_the_speakers_of_live_segments() {
+        let models = SpeakerModels { prints: Some(Box::new(Amplitudes)), ..models() };
+        let known = KnownSpeakers {
+            id: "spk_1".into(),
+            created_at: 0,
+            voices: vec![KnownVoice {
+                name: "Anna".into(),
+                channel: 0,
+                speech_seconds: 2.0,
+                print: vec![0.0, 0.0, 1.0, 0.0, 0.0],
+            }],
+            heard: Arc::new(()),
+        };
+        let mut speakers = LiveSpeakers::new(&models, RATE, Some(&known)).unwrap();
+        let mut said = |words: &[(&str, u32)]| -> Vec<String> {
+            live(&mut speakers, words).into_iter().map(|(_, row)| row.speaker.unwrap()).collect()
+        };
+        assert_eq!(said(&[("eins", 1), ("zwei.", 1), ("drei", 2)]), ["A", "Anna"]);
+        // An item so long that its first audio is dropped before its end.
+        let mut long = vec![("so", 1); 4 * KEPT];
+        long.extend([("ja", 2); 4]);
+        assert_eq!(said(&long), ["A", "Anna"]);
+        assert_eq!(said(&[("eins", 4), ("zwei", 2)]), ["B", "Anna"]);
+    }
+
     #[test]
     fn live_labels_are_those_of_the_whole_item() {
         let mut random = 11u32;
@@ -724,6 +887,7 @@ mod tests {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (random >> 16) % below
         };
+        let models = models();
         let names = ["ja", "nein.", "gut", "so.", "eben"];
         for _ in 0..200 {
             // Up to three talk at once. A word nobody says could go to a
@@ -732,8 +896,8 @@ mod tests {
                 (0..next(30) + 1).map(|_| (names[next(5) as usize], next(7) + 1)).collect();
             let (audio, mut whole) = item(&words);
             let activity = Stream { samples: audio, decided: 0 }.from(0, usize::MAX);
-            label_speakers(&mut whole, &activity, None);
-            let mut speakers = LiveSpeakers::new(&Streams, RATE, None).unwrap();
+            label(&mut whole, &activity, None);
+            let mut speakers = LiveSpeakers::new(&models, RATE, None).unwrap();
             let rows: Vec<_> =
                 live(&mut speakers, &words).into_iter().map(|(_, row)| row).collect();
             assert_eq!(rows, whole.segments, "{words:?}");

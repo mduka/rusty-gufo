@@ -478,7 +478,7 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
     }
 
     fn clear_speakers(&self, known: Known<'_>) -> std::result::Result<Option<String>, String> {
-        if self.service.diarizer().is_none() {
+        if self.service.speaker_models().is_none() {
             return Err(NO_SPEAKERS.into());
         }
         match known {

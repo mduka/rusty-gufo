@@ -116,6 +116,84 @@ impl Complex {
     }
 }
 
+/// The power spectra of blocks of n real samples, by complex transforms of
+/// n / 2 points. The speaker prints' front end computes them too.
+#[derive(Debug, Clone)]
+pub struct PowerSpectrum {
+    /// e^(-2 pi i k / n).
+    twiddles: Vec<Complex>,
+    /// Bit reversal of n / 2 points.
+    reversal: Vec<usize>,
+    fft: Vec<Complex>,
+}
+
+impl PowerSpectrum {
+    /// `n` is a power of two of at least 2.
+    pub fn new(n: usize) -> Self {
+        // std::polar(1.0, theta): (1.0 * cos, 1.0 * sin), the products exact.
+        let twiddles = (0..n / 2)
+            .map(|k| {
+                let theta = -2.0 * PI * k as f64 / n as f64;
+                Complex::new(theta.cos(), theta.sin())
+            })
+            .collect();
+        // The real transform of n samples is a complex one of n / 2.
+        let half = n / 2;
+        let mut bits = 0;
+        while (1usize << bits) < half {
+            bits += 1;
+        }
+        let reversal = (0..half)
+            .map(|i| {
+                let mut r = 0;
+                for b in 0..bits {
+                    r |= ((i >> b) & 1) << (bits - 1 - b);
+                }
+                r
+            })
+            .collect();
+        Self { twiddles, reversal, fft: vec![Complex::default(); half] }
+    }
+
+    /// `power[k]` = |X\[k\]|² for k = 0..=n / 2 of the samples, which come as
+    /// n / 2 pairs of neighbours.
+    pub fn compute(&mut self, pairs: impl Iterator<Item = [f64; 2]>, power: &mut [f32]) {
+        // Even samples as real parts, odd ones as imaginary parts.
+        for ([re, im], &slot) in pairs.zip(&self.reversal) {
+            self.fft[slot] = Complex::new(re, im);
+        }
+        // Radix-2 butterflies over slices: the same products and sums, in
+        // the same order, as the indexed loops of C++.
+        let half = self.fft.len();
+        let twiddles = &self.twiddles;
+        let mut size = 2;
+        while size <= half {
+            let stride = 2 * half / size;
+            for block in self.fft.chunks_exact_mut(size) {
+                let (low, high) = block.split_at_mut(size / 2);
+                for ((a, b), twiddle) in
+                    low.iter_mut().zip(high.iter_mut()).zip(twiddles.iter().step_by(stride))
+                {
+                    let t = twiddle.mul(*b);
+                    *b = a.sub(t);
+                    *a = a.add(t);
+                }
+            }
+            size *= 2;
+        }
+        // Split into the transforms of the even and odd samples and combine:
+        // X[k] = E[k] + e^(-2 pi i k / n) O[k] for k = 0..n / 2.
+        for (k, power) in power.iter_mut().enumerate().take(half + 1) {
+            let z = self.fft[k % half];
+            let mirror = self.fft[(half - k) % half].conj();
+            let even = z.add(mirror).scale(0.5);
+            let odd = Complex::new(0.0, -0.5).mul(z.sub(mirror));
+            let turn = if k < half { self.twiddles[k] } else { Complex::new(-1.0, 0.0) };
+            *power = even.add(turn.mul(odd)).norm() as f32;
+        }
+    }
+}
+
 /// The incremental log-mel front end (`FeatureStream`).
 #[derive(Debug, Clone)]
 pub struct FeatureStream {
@@ -129,11 +207,7 @@ pub struct FeatureStream {
     /// Each filter's nonzero columns: `[filter_begin[m], filter_end[m])`.
     filter_begin: Vec<usize>,
     filter_end: Vec<usize>,
-    /// e^(-2 pi i k / n_fft).
-    twiddles: Vec<Complex>,
-    /// Bit reversal of n_fft / 2 points.
-    reversal: Vec<usize>,
-    fft: Vec<Complex>,
+    transform: PowerSpectrum,
     power: Vec<f32>,
     /// Pre-emphasized signal from absolute sample `base` on.
     signal: Vec<f32>,
@@ -177,28 +251,6 @@ impl FeatureStream {
             filter_begin[m] = begin;
             filter_end[m] = end;
         }
-        // std::polar(1.0, theta): (1.0 * cos, 1.0 * sin), the products exact.
-        let twiddles = (0..n / 2)
-            .map(|k| {
-                let theta = -2.0 * PI * k as f64 / n as f64;
-                Complex::new(theta.cos(), theta.sin())
-            })
-            .collect();
-        // The real transform of n samples is a complex one of n / 2.
-        let half = n / 2;
-        let mut bits = 0;
-        while (1usize << bits) < half {
-            bits += 1;
-        }
-        let reversal = (0..half)
-            .map(|i| {
-                let mut r = 0;
-                for b in 0..bits {
-                    r |= ((i >> b) & 1) << (bits - 1 - b);
-                }
-                r
-            })
-            .collect();
         Ok(Self {
             config: config.clone(),
             bins: mel_bins,
@@ -207,9 +259,7 @@ impl FeatureStream {
             filters,
             filter_begin,
             filter_end,
-            twiddles,
-            reversal,
-            fft: vec![Complex::default(); half],
+            transform: PowerSpectrum::new(n),
             power: vec![0.0; spectrum],
             signal: Vec::new(),
             base: 0,
@@ -285,73 +335,32 @@ impl FeatureStream {
         }
     }
 
-    /// The windowed sample `i` of frame `start` (`windowed`), widened after
-    /// the float32 product.
-    fn windowed(&self, start: isize, i: usize) -> f64 {
-        let at = start + i as isize;
-        let mut sample = 0.0f32;
-        if at >= 0 && (at as usize) < self.length {
-            sample = self.signal[at as usize - self.base];
-        }
-        f64::from(sample * self.window[i])
-    }
-
     fn frame(&mut self, index: usize, out: &mut [f32]) {
         let n = self.config.n_fft;
         let half = n / 2;
         // Window start in the centered signal: index * hop - n_fft / 2.
         let start = (index * self.config.hop) as isize - half as isize;
-        // Even samples as real parts, odd ones as imaginary parts. Frames
-        // inside the signal read it as one slice; the edges sample by sample.
-        let inside = start >= 0 && start as usize + n <= self.length;
-        if inside {
+        // Samples are widened after the float32 product with the window.
+        // Frames inside the signal read it as one slice; the edges sample by
+        // sample, zeros beyond them.
+        let (signal, window) = (&self.signal, &self.window);
+        if start >= 0 && start as usize + n <= self.length {
             let from = start as usize - self.base;
-            let signal = &self.signal[from..from + n];
-            for ((pair, window), &slot) in signal
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .zip(self.window.as_chunks::<2>().0)
-                .zip(&self.reversal[..half])
-            {
-                self.fft[slot] =
-                    Complex::new(f64::from(pair[0] * window[0]), f64::from(pair[1] * window[1]));
-            }
+            let pairs = signal[from..from + n].as_chunks::<2>().0.iter();
+            let pairs = pairs.zip(window.as_chunks::<2>().0).map(|(pair, window)| {
+                [f64::from(pair[0] * window[0]), f64::from(pair[1] * window[1])]
+            });
+            self.transform.compute(pairs, &mut self.power);
         } else {
-            for i in 0..half {
-                let value =
-                    Complex::new(self.windowed(start, 2 * i), self.windowed(start, 2 * i + 1));
-                self.fft[self.reversal[i]] = value;
-            }
-        }
-        // Radix-2 butterflies over slices: the same products and sums, in
-        // the same order, as the indexed loops of C++.
-        let twiddles = &self.twiddles;
-        let fft = &mut self.fft[..half];
-        let mut size = 2;
-        while size <= half {
-            let stride = n / size;
-            for block in fft.chunks_exact_mut(size) {
-                let (low, high) = block.split_at_mut(size / 2);
-                for ((a, b), twiddle) in
-                    low.iter_mut().zip(high.iter_mut()).zip(twiddles.iter().step_by(stride))
-                {
-                    let t = twiddle.mul(*b);
-                    *b = a.sub(t);
-                    *a = a.add(t);
-                }
-            }
-            size *= 2;
-        }
-        // Split into the transforms of the even and odd samples and combine:
-        // X[k] = E[k] + e^(-2 pi i k / n) O[k] for k = 0..n / 2.
-        for k in 0..=half {
-            let z = self.fft[k % half];
-            let mirror = self.fft[(half - k) % half].conj();
-            let even = z.add(mirror).scale(0.5);
-            let odd = Complex::new(0.0, -0.5).mul(z.sub(mirror));
-            let turn = if k < half { self.twiddles[k] } else { Complex::new(-1.0, 0.0) };
-            self.power[k] = even.add(turn.mul(odd)).norm() as f32;
+            let (length, base) = (self.length as isize, self.base);
+            let windowed = |i: usize| {
+                let at = start + i as isize;
+                let inside = (0..length).contains(&at);
+                let sample = if inside { signal[at as usize - base] } else { 0.0 };
+                f64::from(sample * window[i])
+            };
+            let pairs = (0..half).map(|i| [windowed(2 * i), windowed(2 * i + 1)]);
+            self.transform.compute(pairs, &mut self.power);
         }
         for (m, value) in out.iter_mut().enumerate().take(self.bins) {
             // Zero filter weights add exact zeros: skip them.

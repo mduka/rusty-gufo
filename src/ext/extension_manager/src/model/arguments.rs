@@ -1,7 +1,7 @@
 //! `--model <id>` for every other command (model.cpp
 //! `ResolveModelArguments`): an installed model's ID or repository becomes
 //! the path of its `--model` component. rusty-gufo: `--diarization-model`
-//! takes one too.
+//! and `--speaker-model` take one too.
 
 use super::{catalog, find_installed, pattern, source, store};
 use crate::config::Config;
@@ -24,7 +24,9 @@ pub fn resolve_arguments(
     let mut i = 2;
     while i < args.len() {
         let (index, prefix): (usize, &[u8]) = match args[i] {
-            b"--model" | b"-m" | b"--diarization-model" if i + 1 < args.len() => {
+            b"--model" | b"-m" | b"--diarization-model" | b"--speaker-model"
+                if i + 1 < args.len() =>
+            {
                 i += 1;
                 (i, b"")
             }
@@ -32,6 +34,7 @@ pub fn resolve_arguments(
             argument if argument.starts_with(b"--diarization-model=") => {
                 (i, b"--diarization-model=")
             }
+            argument if argument.starts_with(b"--speaker-model=") => (i, b"--speaker-model="),
             _ => {
                 i += 1;
                 continue;

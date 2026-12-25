@@ -949,6 +949,18 @@ audio. About ten seconds of clear speech per voice are enough;
 are refused with 400 `indistinct_known_speakers`, as is a recording without
 speech: other or longer recordings often help.
 
+The diarization model gives every voice the place of the most similar one it
+has heard, so strangers sometimes get a known speaker's name, about one in
+five with a short utterance. `gufo serve asr
+--speaker-model DIR` loads
+[ReDimNet2+](models/redimnet2-plus/README.md) beside it, which compares the
+voices themselves: about one in twenty strangers then still gets a name, so
+a name alone should not unlock anything. In return known speakers go unnamed
+more often, above all in utterances of less than two or three seconds
+([limits](models/redimnet2-plus/README.md#known-limits)). Requests and answers
+keep their form. Without the option everything works as described, by the
+diarization model alone.
+
 The set can then be used by its ID, as often as wanted and by several
 requests at once. Each starts from the set as it was learned, so what one
 hears changes neither the set nor the others:
@@ -988,7 +1000,9 @@ curl -s localhost:8080/v1/audio/diarizations \
 `probabilities` has a row per `frame_seconds` of audio with the probability
 that the speaker of each channel talks; several can at once. A speaker talks
 where the value is above 0.5. The channels that belong to no known speaker
-are strangers in the order they are heard. `Server-Timing` gives the times of
+are strangers in the order they are heard. With `--speaker-model` the
+channels in `known_speakers` are those whose voice is a known speaker's in
+this file: one that a stranger got is missing, and a name can have two. `Server-Timing` gives the times of
 `decode_audio` and `diarization`.
 
 #### Clearing the speakers of a session

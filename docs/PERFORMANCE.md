@@ -161,6 +161,20 @@ transcript (medians):
 | 33.5 s | 0.17 s | 0.52 s |
 | 120 s, the longest | 0.57 s | 2.30 s |
 
+## ReDimNet2+
+
+A print takes 6 ms for up to 2 s of speech, 9 ms for 3 s, 20 ms for 6 s and
+35 ms for 10 s, and the model 28 MB of GPU memory. `POST
+/v1/audio/diarizations` with three known speakers and a clip of one voice,
+timed at the client (medians), beside Qwen4 35B-A3B Q4 writing 59 tokens per
+second:
+
+| Clip | Diarization alone | With prints | With prints, beside the text model |
+| --- | --- | --- | --- |
+| 1.5 s | 9 ms | 16 ms | 42 ms |
+| 3 s | 12 ms | 20 ms | 45 ms |
+| 6 s | 15 ms | 30 ms | 70 ms |
+
 ## Qwen3-TTS
 
 The 1.7B models, streamed, seed 42, `max_new_tokens` 64 (5.12 s of audio) of

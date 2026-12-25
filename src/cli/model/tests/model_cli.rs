@@ -618,6 +618,12 @@ fn install_verify_and_remove() {
         resolve(&context, &["serve", "asr", "--diarization-model=fixture-model"]).unwrap(),
         ["serve", "asr", format!("--diarization-model={path}").as_str()]
     );
+    for option in
+        [["--speaker-model", "fixture-model"].as_slice(), &["--speaker-model=fixture-model"]]
+    {
+        let resolved = resolve(&context, &[&["serve", "asr"], option].concat()).unwrap();
+        assert!(resolved.last().unwrap().ends_with(&path), "{resolved:?}");
+    }
     // An existing file keeps its name, and `model` and `help` keep theirs.
     let file = root.path().join("fixture-model");
     std::fs::write(&file, b"").unwrap();

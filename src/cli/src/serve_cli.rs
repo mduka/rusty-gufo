@@ -229,6 +229,8 @@ pub struct SpeechOptions {
     pub voice_lang_specs: BTreeMap<String, String>,
     /// `--diarization-model` of `serve asr`; empty without one.
     pub diarization_model: PathBuf,
+    /// `--speaker-model` of `serve asr`; empty without one.
+    pub speaker_model: PathBuf,
     /// `--live-delay` of `serve asr`.
     pub live_delay: Option<LiveDelay>,
 }
@@ -645,8 +647,12 @@ pub fn request_of(
                 voice_text_specs: pairs(&config.voice_texts).collect(),
                 voice_lang_specs: pairs(&config.voice_languages).collect(),
                 diarization_model: path(&config.diarization_model),
+                speaker_model: path(&config.speaker_model),
                 live_delay: live_delay(&config.live_delay)?,
             };
+            if !config.speaker_model.is_empty() && config.diarization_model.is_empty() {
+                return Err("--speaker-model requires --diarization-model".into());
+            }
             let minimum = if config.tts { 1 } else { 32 };
             if options.context < minimum {
                 return Err(format!("--context must be at least {minimum}"));
@@ -1609,6 +1615,12 @@ mod tests {
             Modality::Asr(SpeechOptions { diarization_model, .. })
                 if diarization_model == Path::new("who")
         ));
+        let both = ["asr", "-m", "asr", "--diarization-model", "who", "--speaker-model=voices"];
+        assert!(matches!(
+            run_request(&both, &[]).modality,
+            Modality::Asr(SpeechOptions { speaker_model, .. })
+                if speaker_model == Path::new("voices")
+        ));
         let request = run_request(&["asr", "-m", "asr", "--live-delay", "xhigh"], &[]);
         assert!(matches!(
             request.modality,
@@ -1875,6 +1887,7 @@ mod tests {
             voice_text_specs: BTreeMap::new(),
             voice_lang_specs: BTreeMap::new(),
             diarization_model: PathBuf::new(),
+            speaker_model: PathBuf::new(),
             live_delay: None,
         };
         let spec = |name: &str, path: &Path| (name.to_owned(), path.display().to_string());

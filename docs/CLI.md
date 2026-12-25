@@ -237,6 +237,10 @@ which Qwen3-ASR applies and Nemotron 3.5 ASR ignores, and Ctrl-C stops it.
 model that times words, Nemotron 3.5 ASR, and labels the transcript with
 speakers (only in rusty-gufo). With `--live` the text comes segment by
 segment instead, a line per turn, and the report lists the `segments`.
+`--speaker-model DIR`, of `gufo serve asr`, loads
+[ReDimNet2+](models/redimnet2-plus/README.md) beside the diarization model and
+tells [known speakers](SERVER.md#known-speakers) from strangers by their voice
+(only in rusty-gufo).
 `--live-delay LEVEL`, of `gufo serve asr` and `gufo transcribe --live`, says
 how long live transcription waits for more audio before it writes text:
 `minimal`, `low`, `medium` (the default), `high` or `xhigh`, for Nemotron 3.5

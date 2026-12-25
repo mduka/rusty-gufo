@@ -17,8 +17,8 @@ hardware. Its engines, server, scheduler, CLI and HIP runtime layer are a
 new implementation in Rust; its GPU kernels are the HIP sources of Gufo and
 of the C++ extensions for Gufo that brought Qwen3.6 35B-A3B, Gemma 4,
 Nemotron 3.5 Bolt, Nemotron 3.5 ASR, OmniVoice and VoxCPM2; Nemotron 3
-Diarization, which neither has, is rusty-gufo's own port. Every other model
-produces the same
+Diarization and ReDimNet2+, which neither has, are rusty-gufo's own ports.
+Every other model produces the same
 output tokens as the C++ build it comes from, checked bit for bit, and its
 speed, load time and memory are measured against that build
 ([relation to Gufo](docs/development/PARITY.md)). The binary is still called
@@ -27,8 +27,8 @@ speed, load time and memory are measured against that build
 - **Models:** Qwen3.8 27B and the dense Qwen3.5 0.8B to 9B, Qwen3.6 35B-A3B,
   Qwen3.8 Flash-Next, Qwen4 35B-A3B, DeepSeek V4 Flash, Gemma 4, Nemotron 3.5
   Bolt, NemoChonk Nano 95B-A7B (Mistral 5), Qwen3-ASR, Nemotron 3.5 ASR,
-  Nemotron 3 Diarization, Qwen3-TTS, OmniVoice, VoxCPM2, EmbeddingGemma 2, Qwen3-Reranker-0.6B,
-  Qwen-Image-2.1 and MiniMax H3.
+  Nemotron 3 Diarization, ReDimNet2+, Qwen3-TTS, OmniVoice, VoxCPM2,
+  EmbeddingGemma 2, Qwen3-Reranker-0.6B, Qwen-Image-2.1 and MiniMax H3.
 - **Speculative decoding:** DFlash2, MTP, DSpark and LiLiCorr drafters, with
   greedy output identical to decoding without them.
 - **APIs:** OpenAI Chat Completions, Responses, embeddings, audio, images and
@@ -73,6 +73,7 @@ about 88% of its speed. Rules, interfaces and the measurements:
 | Qwen3-ASR 1.7B | Audio → text | Batch and streaming transcription | [Qwen3-ASR](docs/models/qwen3-asr/README.md) |
 | Nemotron 3.5 ASR Streaming 0.6B | Audio → text in 40 languages | Batch and streaming transcription, language detection | [Nemotron 3.5 ASR](docs/models/nemotron-3.5-asr/README.md) |
 | Nemotron 3 Diarization | Audio → who speaks when | Speaker labels for transcripts of Nemotron 3.5 ASR | [Nemotron 3 Diarization](docs/models/nemotron-3-diarization/README.md) |
+| ReDimNet2+ | Audio → whose voice it is | Names of known speakers beside Nemotron 3 Diarization | [ReDimNet2+](docs/models/redimnet2-plus/README.md) |
 | Qwen3-TTS 12Hz 1.7B | Text, reference audio → speech | Custom voices, voice design, cloning | [Qwen3-TTS](docs/models/qwen3-tts/README.md) |
 | OmniVoice | Text, reference audio → speech in 646 languages | Automatic voice, voice design, cloning | [OmniVoice](docs/models/omnivoice/README.md) |
 | VoxCPM2 | Text, reference audio → speech in 30 languages | Automatic voice, voice design, cloning | [VoxCPM2](docs/models/voxcpm2/README.md) |

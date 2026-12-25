@@ -61,4 +61,5 @@ pub mod util;
 pub mod video_api;
 pub mod video_jobs;
 pub mod voice_activity;
+mod voices;
 pub mod wav;

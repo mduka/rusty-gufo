@@ -1,0 +1,29 @@
+{
+  "schema": 1,
+  "name": "redimnet2",
+  "version": "0.1.0",
+  "models": [
+    {
+      "id": "redimnet2-plus",
+      "provider": "redimnet2",
+      "license": "apache-2.0",
+      "description": "LAB260 ReDimNet2+ speaker prints, PyTorch",
+      "components": [
+        {
+          "role": "weights",
+          "option": "--speaker-model",
+          "install": "required",
+          "entry": ".",
+          "source": {
+            "hf": "lab260/redimnet2-plus",
+            "revision": "8c27e7129ed1f532062e82f507c172ef70a4cfe5"
+          },
+          "include": [
+            "config.json",
+            "pytorch_model_fsdp.bin"
+          ]
+        }
+      ]
+    }
+  ]
+}

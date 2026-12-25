@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "models": {
+    "redimnet2-plus": {
+      "weights": {
+        "source": {
+          "hf": "lab260/redimnet2-plus",
+          "revision": "8c27e7129ed1f532062e82f507c172ef70a4cfe5"
+        },
+        "include": [
+          "config.json",
+          "pytorch_model_fsdp.bin"
+        ],
+        "exclude": [],
+        "files": [
+          {
+            "path": "config.json",
+            "size": 554,
+            "sha256": "e6a0e07a52244ac2100fdd94f71650a9097c8bf9bb788565a54144d7990cfffd"
+          },
+          {
+            "path": "pytorch_model_fsdp.bin",
+            "size": 100531990,
+            "sha256": "57056ea3ff1afcf6d825f0f44abc0a4c68fcdd6738ec36e23017df060712f02b"
+          }
+        ]
+      }
+    }
+  }
+}

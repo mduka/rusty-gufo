@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use gufo_ext_asr::{
     AUDIO_SAMPLE_RATE, AsrInfo, AsrModel, Diarizer, HeardSpeakers, LiveDiarization,
-    LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, SpeakerActivity, TextSink,
-    TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, SpeakerActivity, SpeakerPrints,
+    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 
 type Live = Box<
@@ -158,6 +158,25 @@ pub fn diarizer(
     diarize: impl Fn(&[f32], u32) -> Result<SpeakerActivity, String> + Send + Sync + 'static,
 ) -> Box<dyn Diarizer> {
     Box::new(FakeDiarizer(diarize))
+}
+
+/// A model of speaker prints for voices that are the amplitudes of their
+/// samples, a dimension for each tenth.
+pub struct FakePrints;
+
+impl SpeakerPrints for FakePrints {
+    fn model_id(&self) -> &str {
+        "fake-prints"
+    }
+
+    fn same_voice(&self) -> f32 {
+        0.4
+    }
+
+    fn print(&self, pcm16k: &[f32], _: &dyn Fn() -> bool) -> Result<Vec<f32>, String> {
+        let voice = (pcm16k[pcm16k.len() / 2] * 10.0).round() as i32 + 10;
+        Ok((0..=20).map(|dimension| if dimension == voice { 1.0 } else { 0.0 }).collect())
+    }
 }
 
 /// Four frames a second of a model that tells apart three speakers, whose

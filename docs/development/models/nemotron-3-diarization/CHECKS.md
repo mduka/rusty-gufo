@@ -84,6 +84,17 @@ Over `/v1/realtime`, the 33.5 s recording:
   `de`): both voices keep their labels in every turn.
 - `gufo transcribe --live` prints the same segments.
 
-Not checked: more than two speakers, people talking at the same time, and
+Known voices, December 25, 2026, over HTTP with three voices of Qwen3-TTS,
+each learned from two recordings, about 20 s together:
+
+- Single utterances of 0.8 to 6 s: all 18 of known voices right; 13 of 36 of
+  others had a known voice's channel, which prints of the voices prevent
+  ([ReDimNet2+](../redimnet2-plus/CHECKS.md)).
+- In a realtime session the known voices keep their names after 18 strangers
+  and after `speakers.clear`, which takes less than a millisecond; with
+  another set the voice it lacks has a letter, and without a set all have.
+- 64 sets take 26 MB of host memory; a 65th is refused.
+
+Not checked: people talking at the same time, and
 recordings with noise or distant microphones. The clips have two clean
 voices with pauses between the turns.

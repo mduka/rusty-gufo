@@ -1,6 +1,7 @@
-//! Uploading a safetensors file's float32 tensors to the device (`Loader`,
-//! `device.hpp`), as they are, as float16 or as float16 tiles of the
-//! matrix-core products. The diarization model loads through it too.
+//! Uploading float32 weights to the device, as they are, as float16 or as
+//! float16 tiles of the matrix-core products: values ([`Uploader`]) or the
+//! tensors of a safetensors file ([`Loader`], `device.hpp`). The diarization
+//! model and the speaker prints load through them too.
 
 use gufo_hip::{DeviceBuffer, DeviceCopy, DeviceTensor, F16, Stream};
 use gufo_nemotron_asr_kernels as k;
@@ -20,41 +21,21 @@ pub fn alloc<T: DeviceCopy>(stream: &Stream, len: usize) -> Result<DeviceBuffer<
     Ok(stream.alloc_persistent(len.max(1))?)
 }
 
-/// Uploads tensors to the device (`Loader`).
-pub struct Loader<'a> {
-    file: &'a SafetensorsFile,
+/// Uploads values to the device.
+pub struct Uploader<'a> {
     stream: &'a Stream,
     staging: Option<DeviceBuffer<f32>>,
     half_staging: Option<DeviceBuffer<F16>>,
 }
 
-impl<'a> Loader<'a> {
-    pub fn new(file: &'a SafetensorsFile, stream: &'a Stream) -> Self {
-        Self { file, stream, staging: None, half_staging: None }
-    }
-
-    /// The float32 tensor `name` with this shape.
-    pub fn get(&self, name: &str, shape: &[usize]) -> Result<&'a Tensor> {
-        self.file.expect(name, DType::F32, shape).map_err(|error| {
-            if error.is_empty() { failed(format!("model lacks {name}")) } else { failed(error) }
-        })
-    }
-
-    pub fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        Ok(self.get(name, shape)?.f32_values()?)
+impl<'a> Uploader<'a> {
+    pub fn new(stream: &'a Stream) -> Self {
+        Self { stream, staging: None, half_staging: None }
     }
 
     pub fn upload_values(&self, values: &[f32]) -> Result<DeviceTensor<f32>> {
         let mut buffer = alloc::<f32>(self.stream, values.len())?;
         self.stream.upload(values, buffer.slice_mut(0..values.len()))?;
-        Ok(buffer.freeze(self.stream)?)
-    }
-
-    pub fn upload(&self, name: &str, shape: &[usize]) -> Result<DeviceTensor<f32>> {
-        let tensor = self.get(name, shape)?;
-        let count = tensor.elements();
-        let mut buffer = alloc::<f32>(self.stream, count)?;
-        self.stream.upload_bytes(tensor.data(), buffer.slice_mut(0..count))?;
         Ok(buffer.freeze(self.stream)?)
     }
 
@@ -83,11 +64,6 @@ impl<'a> Loader<'a> {
         Ok(buffer.freeze(stream)?)
     }
 
-    pub fn upload_half(&mut self, name: &str, shape: &[usize]) -> Result<DeviceTensor<F16>> {
-        let tensor = self.get(name, shape)?;
-        self.upload_half_bytes(tensor.data(), tensor.elements())
-    }
-
     /// Uploads a float32 matrix `[rows][in]` as float16 tiles of the
     /// matrix-core products (`UploadTiles`).
     pub fn upload_tiles_bytes(
@@ -108,6 +84,60 @@ impl<'a> Loader<'a> {
         k::half_to_tiles(stream, half.slice(0..count), rows, input, buffer.slice_mut(0..count))?;
         stream.synchronize()?;
         Ok(buffer.freeze(stream)?)
+    }
+}
+
+/// Uploads a file's tensors to the device (`Loader`).
+pub struct Loader<'a> {
+    file: &'a SafetensorsFile,
+    uploader: Uploader<'a>,
+}
+
+impl<'a> Loader<'a> {
+    pub fn new(file: &'a SafetensorsFile, stream: &'a Stream) -> Self {
+        Self { file, uploader: Uploader::new(stream) }
+    }
+
+    /// The float32 tensor `name` with this shape.
+    pub fn get(&self, name: &str, shape: &[usize]) -> Result<&'a Tensor> {
+        self.file.expect(name, DType::F32, shape).map_err(|error| {
+            if error.is_empty() { failed(format!("model lacks {name}")) } else { failed(error) }
+        })
+    }
+
+    pub fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        Ok(self.get(name, shape)?.f32_values()?)
+    }
+
+    pub fn upload(&self, name: &str, shape: &[usize]) -> Result<DeviceTensor<f32>> {
+        let tensor = self.get(name, shape)?;
+        let count = tensor.elements();
+        let stream = self.uploader.stream;
+        let mut buffer = alloc::<f32>(stream, count)?;
+        stream.upload_bytes(tensor.data(), buffer.slice_mut(0..count))?;
+        Ok(buffer.freeze(stream)?)
+    }
+
+    pub fn upload_values(&self, values: &[f32]) -> Result<DeviceTensor<f32>> {
+        self.uploader.upload_values(values)
+    }
+
+    pub fn upload_half_bytes(&mut self, bytes: &[u8], count: usize) -> Result<DeviceTensor<F16>> {
+        self.uploader.upload_half_bytes(bytes, count)
+    }
+
+    pub fn upload_tiles_bytes(
+        &mut self,
+        bytes: &[u8],
+        rows: usize,
+        input: usize,
+    ) -> Result<DeviceTensor<F16>> {
+        self.uploader.upload_tiles_bytes(bytes, rows, input)
+    }
+
+    pub fn upload_half(&mut self, name: &str, shape: &[usize]) -> Result<DeviceTensor<F16>> {
+        let tensor = self.get(name, shape)?;
+        self.upload_half_bytes(tensor.data(), tensor.elements())
     }
 
     pub fn upload_tiles(

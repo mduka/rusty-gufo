@@ -141,7 +141,8 @@ directory), `GUFO_VOXCPM_MODEL`, `GUFO_VOXCPM_GGUF` and
 `GUFO_VOXCPM_Q8_GGUF` (the VoxCPM2 Hugging Face directory and audio.cpp's
 `voxcpm2-bf16.gguf` and `voxcpm2-q8_0.gguf`), `GUFO_NEMOTRON_ASR_MODEL`
 (the Nemotron 3.5 ASR Hugging Face directory), `GUFO_NEMOTRON_DIARIZATION_MODEL`
-(the Nemotron 3 Diarization Hugging Face directory) and `GUFO_QWEN3_RERANKER_MODEL`
+(the Nemotron 3 Diarization Hugging Face directory), `GUFO_REDIMNET2_MODEL`
+(the ReDimNet2+ Hugging Face directory) and `GUFO_QWEN3_RERANKER_MODEL`
 (the Qwen3-Reranker-0.6B Hugging Face directory, as Gufo's devlab names it). Unset, the
 variable's name stands in for the path, so the failure says what to set.
 The NemoChonk Nano tests read `GUFO_NEMOCHONK_NANO_MODEL` (the first of the

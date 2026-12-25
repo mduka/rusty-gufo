@@ -59,6 +59,8 @@ ship.
 | Nemotron ASR extension for Gufo | Ported to Rust (`src/models/nemotron_asr`); its HIP kernels compiled in | `MIT` | `c256b69` | [gufo-extensions/nemotron_asr](https://github.com/gufo-extensions/nemotron_asr) |
 | NVIDIA NeMo | Through transformers, the cache-aware FastConformer, its causal convolutions, the RNN-T decoder and the greedy decoding rules of Nemotron 3.5 ASR, through the Nemotron ASR extension | `Apache-2.0` | `079e48770098a4cffcf542a4bc974cafc84502a3` | [NVIDIA-NeMo/NeMo](https://github.com/NVIDIA-NeMo/NeMo) |
 | ESPnet | Through NeMo, the relative-position multi-head attention of Nemotron 3.5 ASR's encoder, through the Nemotron ASR extension | `Apache-2.0` | As credited in NeMo's `multi_head_attention.py` | [espnet/espnet](https://github.com/espnet/espnet) |
+| ReDimNet2 | The network and front end of ReDimNet2+, ported to Rust and HIP (`src/models/redimnet2`) | `MIT` | `v1.0.0` | [PalabraAI/redimnet2](https://github.com/PalabraAI/redimnet2) |
+| WeSpeaker | Through ReDimNet2, the attentive statistics pooling of ReDimNet2+ | `Apache-2.0` | As credited in ReDimNet2's `poolings.py` | [wenet-e2e/wespeaker](https://github.com/wenet-e2e/wespeaker) |
 | librosa | The Slaney mel filter bank of Nemotron 3.5 ASR's feature extractor, through the Nemotron ASR extension | `ISC` | `9caf46a4ecaeb8ea24bb541231065c9f761174ae` | [librosa/librosa](https://github.com/librosa/librosa) |
 | Gemma 4 extension for Gufo (Francesco Moca) | Ported to Rust (`src/models/gemma4`); its HIP kernels compiled in, among them its copies of Gufo's GGML and binary16 kernels | `MIT` | `a31ce42` | [franzmoca/gemma4-gufo-extension](https://github.com/franzmoca/gemma4-gufo-extension) |
 | Qwen3.6 35B-A3B extension for Gufo (Strycast) | Ported to Rust (`src/models/qwen35moe`); its HIP kernels compiled in, among them its copies of Gufo's Qwen kernels and, through Flash-Next's copies, llama.cpp's quantized matrix kernels (`src/models/qwen35moe/kernels/vendor`) | `MIT` | `4882b7a` (Strycast `8c946372`) | [slimsami/strycast-qwen35moe-gufo-extension](https://github.com/slimsami/strycast-qwen35moe-gufo-extension) |
@@ -79,6 +81,7 @@ The Nemotron 3.5 ASR rows' license texts are
 `licenses/NeMo.txt` (NeMo and ESPnet) and `licenses/librosa.txt`; the
 extension's safetensors reader, adapted from Gufo, keeps Gufo's MIT license
 (`LICENSE-MIT`).
+The ReDimNet2 and WeSpeaker rows' notices are in `licenses/redimnet2.txt`.
 The symphonia row's license text is `licenses/symphonia.txt`, the libopus
 row's `licenses/libopus.txt`. Gufo's
 audio decoder (`src/formats/audio_decode`), which compiles symphonia in, and the
@@ -332,6 +335,16 @@ responsible for the terms governing their location and use.
   (Apache-2.0); development-only. `src/models/nemotron_diarization` follows
   its `Nemotron3DiarizationForAudioFrameClassification`, the speaker cache
   included.
+
+### ReDimNet2+
+
+- **Artifact**: [lab260/redimnet2-plus](https://huggingface.co/lab260/redimnet2-plus)
+  at `8c27e7129ed1f532062e82f507c172ef70a4cfe5`, a PyTorch checkpoint and its
+  configuration.
+- **License**: Apache-2.0, as LAB260's model card declares. rusty-gufo
+  neither ships nor automatically downloads these weights.
+- **Reference implementation**: the `redimnet2` package (MIT);
+  development-only.
 
 ### MiniMax H3
 

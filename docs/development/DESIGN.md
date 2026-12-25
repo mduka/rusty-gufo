@@ -100,8 +100,10 @@ shared `qwen4exp` engine), `deepseek_v4_flash`,
 (MiniMax H3), `gemma4`, `inkling2` (Inkling 2 Mini), `nemochonk_nano`
 (NemoChonk Nano 95B-A7B, Mistral 5), `nemotron` (Nemotron 3.5 Bolt),
 `nemotron_asr` (Nemotron 3.5 ASR), `nemotron_diarization` (Nemotron 3
-Diarization, which labels the words of a speech recognition model), `omnivoice`, `voxcpm` (VoxCPM2) and
-`loom` (loom-fun packages, on the Loom runtime instead of HIP kernels). Each
+Diarization, which labels the words of a speech recognition model),
+`redimnet2` (ReDimNet2+, which tells its known speakers from strangers and
+uses the matrix products of the one and the attention of the other),
+`omnivoice`, `voxcpm` (VoxCPM2) and `loom` (loom-fun packages, on the Loom runtime instead of HIP kernels). Each
 implements its capability's contract (`gufo-ext-llm`, `gufo-ext-tts`,
 `gufo-ext-asr`, `gufo-ext-embedding`, `gufo-ext-rerank`, `gufo-ext-image`,
 `gufo-ext-video`) but `loom`: a

@@ -11,19 +11,23 @@ use std::time::Instant;
 
 use gufo_core::json::Value;
 use gufo_core::text::Result;
-use gufo_ext_asr::{AUDIO_SAMPLE_RATE, Diarizer, SpeakerActivity};
+use gufo_ext_asr::{AUDIO_SAMPLE_RATE, SpeakerActivity};
 
 use crate::asr_service::AsrService;
 use crate::audio_asr_api::{self, Form, format_general, read_form};
 use crate::audio_stream::decode_audio_base64;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::known_speakers::{KnownSpeakers, KnownVoice, LearnError, MAXIMUM_SETS, Recording};
+use crate::speakers::SpeakerModels;
 use crate::transcription_audio::{decode_transcription_audio, resample_mono};
+use crate::voices::{Heard, Voice};
 
 const SETS_PATH: &str = "/v1/audio/known_speakers";
 const DIARIZATIONS_PATH: &str = "/v1/audio/diarizations";
 const MAXIMUM_RECORDINGS: usize = 32;
 const MAXIMUM_NAME_BYTES: usize = 256;
+/// The seconds of a speaker's latest speech in a file that say who they are.
+const PRINTED: f64 = 30.0;
 pub(crate) const UNKNOWN_SET: &str = "known speakers not found";
 
 type Refusal = Box<HttpResponse>;
@@ -134,8 +138,8 @@ fn failed(message: &str) -> Refusal {
     error(500, "Internal Server Error", message, "diarization_failed")
 }
 
-fn diarizer(service: &AsrService) -> Answer<&dyn Diarizer> {
-    service.diarizer().ok_or_else(|| {
+fn speaker_models(service: &AsrService) -> Answer<&SpeakerModels> {
+    service.speaker_models().ok_or_else(|| {
         error(
             503,
             "Service Unavailable",
@@ -147,7 +151,7 @@ fn diarizer(service: &AsrService) -> Answer<&dyn Diarizer> {
 
 /// The set of known speakers with this ID.
 pub(crate) fn find(service: &AsrService, id: &[u8]) -> Answer<Arc<KnownSpeakers>> {
-    diarizer(service)?;
+    speaker_models(service)?;
     let found = std::str::from_utf8(id).ok().and_then(|id| service.known_speakers().find(id));
     found.ok_or_else(not_found)
 }
@@ -182,9 +186,9 @@ fn learn(
     voices: &VoiceFields,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Answer<KnownSpeakers> {
-    let diarizer = diarizer(service)?;
+    let models = speaker_models(service)?;
     let recordings = voices.recordings(service.maximum_audio_seconds(), is_cancelled)?;
-    KnownSpeakers::learn(diarizer, &recordings, is_cancelled).map_err(|failure| match failure {
+    KnownSpeakers::learn(models, &recordings, is_cancelled).map_err(|failure| match failure {
         _ if is_cancelled() => cancelled(),
         LearnError::Recordings(message) => {
             error(400, "Bad Request", &message, "indistinct_known_speakers")
@@ -255,7 +259,7 @@ fn diarize_form(
     Form { parts, voices }: &Form,
     service: &AsrService,
 ) -> Answer<HttpResponse> {
-    let diarizer = diarizer(service)?;
+    let models = speaker_models(service)?;
     let is_cancelled = || request.is_cancelled.as_ref().is_some_and(|c| c());
     let Some(file) = parts.get("file").filter(|file| !file.body.is_empty()) else {
         let message = "a non-empty audio 'file' is required";
@@ -271,14 +275,12 @@ fn diarize_form(
         },
     )?;
     let decoded = Instant::now();
-    let activity = diarizer
-        .diarize(&pcm16k, known.as_deref().map(|known| &known.heard), &is_cancelled)
+    let (activity, voices) = channels(models, known.as_deref(), &pcm16k, &is_cancelled)
         .map_err(|message| if is_cancelled() { cancelled() } else { failed(&message) })?;
     let diarization_ms = decoded.elapsed().as_secs_f64() * 1000.0;
     let decode_ms = (decoded - begin).as_secs_f64() * 1000.0;
     let audio_ms = 1000 * pcm16k.len() as u64 / u64::from(AUDIO_SAMPLE_RATE);
-    let voices = known.as_deref().map_or(&[][..], |known| &known.voices);
-    let mut response = HttpResponse::new(200, "OK", activity_json(&activity, voices, audio_ms));
+    let mut response = HttpResponse::new(200, "OK", activity_json(&activity, &voices, audio_ms));
     response = response.with_header(
         "Server-Timing",
         format!(
@@ -289,16 +291,51 @@ fn diarize_form(
     );
     response.log_details = format!(
         "model={} audio_ms={audio_ms} diarization_ms={diarization_ms:.6}",
-        diarizer.model_id()
+        models.diarizer.model_id()
     );
     Ok(response)
 }
 
+/// Who talks in a file, and the names of the channels that are `known`
+/// speakers: those they were learned with, or with a model of speaker prints
+/// those with their voice.
+fn channels(
+    models: &SpeakerModels,
+    known: Option<&KnownSpeakers>,
+    pcm16k: &[f32],
+    is_cancelled: &dyn Fn() -> bool,
+) -> std::result::Result<(SpeakerActivity, Vec<(usize, String)>), String> {
+    let heard = known.map(|known| &known.heard);
+    let activity = models.diarizer.diarize(pcm16k, heard, is_cancelled)?;
+    let learned = known.map_or(&[][..], |known| &known.voices);
+    let voices = models.voices(known);
+    let mut names = Vec::new();
+    for channel in 0..activity.speakers {
+        let audio =
+            Heard { activity: &activity, samples: pcm16k, rate: AUDIO_SAMPLE_RATE, start: 0.0 };
+        let voice = match &voices {
+            Some(voices) => {
+                voices.of(audio, channel, (0.0..f64::INFINITY, PRINTED), is_cancelled)?
+            }
+            None => Voice::Unclear,
+        };
+        let name = match voice {
+            Voice::Known(name) => Some(name),
+            Voice::Unclear => {
+                learned.iter().find(|voice| voice.channel == channel).map(|voice| &voice.name[..])
+            }
+            Voice::Stranger => None,
+        };
+        names.extend(name.map(|name| (channel, name.to_owned())));
+    }
+    Ok((activity, names))
+}
+
 /// The activity's rows as JSON text: a value tree of a long recording would
 /// take many times its size.
-fn activity_json(activity: &SpeakerActivity, voices: &[KnownVoice], audio_ms: u64) -> String {
-    let voice = |voice: &KnownVoice| {
-        Value::object().with("name", voice.name.as_str()).with("channel", voice.channel)
+fn activity_json(activity: &SpeakerActivity, voices: &[(usize, String)], audio_ms: u64) -> String {
+    let voice = |(channel, name): &(usize, String)| {
+        Value::object().with("name", name.as_str()).with("channel", *channel)
     };
     let head = Value::object()
         .with("object", "audio.diarization")
@@ -330,7 +367,7 @@ pub fn handle_known_speakers_api_request(
     request: &HttpRequest,
     service: &Arc<AsrService>,
 ) -> Result<HttpResponse> {
-    if let Err(refusal) = diarizer(service) {
+    if let Err(refusal) = speaker_models(service) {
         return Ok(*refusal);
     }
     let sets = service.known_speakers();

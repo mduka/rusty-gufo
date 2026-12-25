@@ -26,6 +26,7 @@ use gufo_serve::audio_stream::{decode_pcm16, encode_audio_base64, encode_pcm16};
 use gufo_serve::http::HttpServerOptions;
 use gufo_serve::http::server::{HttpServer, HttpServices};
 use gufo_serve::http::websocket::{WebSocket, upgrade_websocket};
+use gufo_serve::speakers::SpeakerModels;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
 use gufo_serve::voice_activity::{MIN_SPEECH_MS, VadSettings, VoiceActivity};
 use http_fixture::RunningServer;
@@ -806,7 +807,7 @@ fn speaker_server() -> HttpServer {
         Ok(fake_asr::by_arrival(samples, rate))
     });
     let service = AsrService::new(model, AsrServiceOptions::default())
-        .and_then(|service| service.with_diarizer(diarizer))
+        .and_then(|service| service.with_speaker_models(SpeakerModels { diarizer, prints: None }))
         .expect("service");
     let server = HttpServer::new(
         "127.0.0.1",

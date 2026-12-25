@@ -1,0 +1,213 @@
+# Kernel contract for the ReDimNet2 kernels (docs/development/DESIGN.md).
+# Extents are element counts; the C++ launcher takes `hipStream_t` last.
+# Trusted base: a wrong extent compiles and lets a kernel overrun its buffer.
+# Review changes like unsafe code; every launcher needs probes
+# (tests/extents.rs).
+#
+# The matrix-core products and the conversions of this model are the Nemotron
+# ASR kernels', its attention and exact GELU Nemotron 3 Diarization's.
+
+[library]
+name = "redimnet2"
+root = "../../../.."
+namespace = "gufo::models::redimnet2::kernels"
+f16_type = "std::uint16_t"
+headers = ["src/models/redimnet2/hip/kernels.hpp"]
+
+[[source]]
+path = "src/models/redimnet2/hip/kernels.hip"
+flags = ["-O3", "-Wno-unused-command-line-argument"]
+
+# --- Images [frames][bins][channels] ------------------------------------------
+
+[[launcher]]
+name = "stem"
+cpp = "Stem"
+returns = "void"
+doc = "`y [frames][bins][channels]` = `mel [frames][bins]` convolved with `weight [channels][3 bins][3 frames]`, zeros past the edges, plus `bias`."
+params = [
+  { name = "mel", kind = "in", elem = "f32", len = "frames * bins" },
+  { name = "weight", kind = "in", elem = "f32", len = "channels * 9" },
+  { name = "bias", kind = "in", elem = "f32", len = "channels" },
+  { name = "y", kind = "out", elem = "f32", len = "frames * bins * channels" },
+  { name = "frames", kind = "scalar", type = "usize" },
+  { name = "bins", kind = "scalar", type = "usize" },
+  { name = "channels", kind = "scalar", type = "usize" },
+]
+# A block holds one cell's channels; the kernel indexes cells with int.
+requires = ["channels <= 1024", "frames * bins <= 2147483647"]
+probes = [{ frames = 12, bins = 72, channels = 64 }, { frames = 1, bins = 1, channels = 3 }, { frames = 0, bins = 72, channels = 64 }]
+
+[[launcher]]
+name = "aggregate"
+cpp = "Aggregate"
+returns = "void"
+doc = "`y[r][c]` = the sum over i of `weights[i][c] * sources[i][r >> shifts[i]][c]`: source i lies at `i * rows * columns` and has a row per `2^shifts[i]` rows."
+params = [
+  { name = "sources", kind = "in", elem = "f16", len = "count * rows * columns" },
+  { name = "weights", kind = "in", elem = "f32", len = "count * columns" },
+  # Any shift keeps the row inside its source: r >> s <= r.
+  { name = "shifts", kind = "in", elem = "u32", len = "count" },
+  { name = "y", kind = "out", elem = "f16", len = "rows * columns" },
+  { name = "count", kind = "scalar", type = "usize" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+requires = ["count <= 2147483647"]
+probes = [{ count = 7, rows = 12, columns = 4608 }, { count = 1, rows = 3, columns = 5 }, { count = 2, rows = 0, columns = 5 }]
+
+[[launcher]]
+name = "patch"
+cpp = "Patch"
+returns = "void"
+doc = "The grouped convolution whose steps are its kernel: `y [frames / frame_step][bins / bin_step][out]` from `x [frames][bins][channels]` and `weight [out][channels / groups][bin_step][frame_step]`, plus `bias`."
+params = [
+  { name = "x", kind = "in", elem = "f16", len = "frames * bins * channels" },
+  { name = "weight", kind = "in", elem = "f32", len = "out * (channels / groups) * bin_step * frame_step" },
+  { name = "bias", kind = "in", elem = "f32", len = "out" },
+  { name = "y", kind = "out", elem = "f32", len = "frames / frame_step * (bins / bin_step) * out" },
+  { name = "frames", kind = "scalar", type = "usize" },
+  { name = "bins", kind = "scalar", type = "usize" },
+  { name = "channels", kind = "scalar", type = "usize" },
+  { name = "out", kind = "scalar", type = "usize" },
+  { name = "bin_step", kind = "scalar", type = "usize" },
+  { name = "frame_step", kind = "scalar", type = "usize" },
+  { name = "groups", kind = "scalar", type = "usize" },
+]
+requires = [
+  "frames % frame_step == 0",
+  "bins % bin_step == 0",
+  "channels % groups == 0",
+  "out % groups == 0",
+  "out <= 1024",
+  "frames * bins <= 2147483647",
+  "channels <= 2147483647",
+]
+probes = [
+  { frames = 12, bins = 72, channels = 64, out = 256, bin_step = 2, frame_step = 1, groups = 64 },
+  { frames = 12, bins = 18, channels = 256, out = 192, bin_step = 1, frame_step = 4, groups = 64 },
+  { frames = 0, bins = 18, channels = 8, out = 8, bin_step = 1, frame_step = 4, groups = 8 },
+]
+
+[[launcher]]
+name = "depthwise"
+cpp = "Depthwise"
+returns = "void"
+doc = "`y [frames][bins][channels]` = every channel of `x` convolved with its `weight [channels][3 bins][3 frames]`, zeros past the edges, as float16."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "frames * bins * channels" },
+  { name = "weight", kind = "in", elem = "f32", len = "channels * 9" },
+  { name = "y", kind = "out", elem = "f16", len = "frames * bins * channels" },
+  { name = "frames", kind = "scalar", type = "usize" },
+  { name = "bins", kind = "scalar", type = "usize" },
+  { name = "channels", kind = "scalar", type = "usize" },
+]
+requires = ["channels <= 1024", "frames * bins <= 2147483647"]
+probes = [{ frames = 12, bins = 72, channels = 192 }, { frames = 1, bins = 1, channels = 3 }, { frames = 0, bins = 9, channels = 8 }]
+
+[[launcher]]
+name = "depthwise_scaled"
+cpp = "DepthwiseScaled"
+returns = "void"
+doc = "`depthwise` over `x * scale[channels] + shift[channels]`."
+params = [
+  { name = "x", kind = "in", elem = "f16", len = "frames * bins * channels" },
+  { name = "scale", kind = "in", elem = "f32", len = "channels" },
+  { name = "shift", kind = "in", elem = "f32", len = "channels" },
+  { name = "weight", kind = "in", elem = "f32", len = "channels * 9" },
+  { name = "y", kind = "out", elem = "f16", len = "frames * bins * channels" },
+  { name = "frames", kind = "scalar", type = "usize" },
+  { name = "bins", kind = "scalar", type = "usize" },
+  { name = "channels", kind = "scalar", type = "usize" },
+]
+requires = ["channels <= 1024", "frames * bins <= 2147483647"]
+probes = [{ frames = 12, bins = 72, channels = 192 }, { frames = 1, bins = 1, channels = 3 }, { frames = 0, bins = 9, channels = 8 }]
+
+# --- Rows ---------------------------------------------------------------------
+
+[[launcher]]
+name = "layer_norm"
+cpp = "LayerNorm"
+returns = "void"
+doc = "Normalizes the first `width` values of every row of `stride` in place (epsilon 1e-6), times `weight` plus `bias`."
+params = [
+  { name = "x", kind = "inout", elem = "f32", len = "rows * stride" },
+  { name = "weight", kind = "in", elem = "f32", len = "width" },
+  { name = "bias", kind = "in", elem = "f32", len = "width" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "width", kind = "scalar", type = "usize" },
+  { name = "stride", kind = "scalar", type = "usize" },
+]
+# A wave per row; the thread count stays below 2^32.
+requires = ["width <= stride", "stride <= 2147483647", "rows <= 134217727"]
+probes = [{ rows = 300, width = 64, stride = 64 }, { rows = 7, width = 72, stride = 96 }, { rows = 1, width = 1, stride = 1 }, { rows = 0, width = 1, stride = 1 }]
+
+[[launcher]]
+name = "temporal_gelu"
+cpp = "TemporalGelu"
+returns = "void"
+doc = "`y[rows][columns]` = gelu(every column of `x` convolved over the rows with its `weight [columns][taps]`, zeros past the ends, plus `bias`), with the error function, as float16."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "weight", kind = "in", elem = "f32", len = "columns * taps" },
+  { name = "bias", kind = "in", elem = "f32", len = "columns" },
+  { name = "y", kind = "out", elem = "f16", len = "rows * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+  { name = "taps", kind = "scalar", type = "usize" },
+]
+requires = ["taps % 2 == 1", "columns <= 1024", "rows <= 1073741823", "taps <= 1073741823"]
+probes = [{ rows = 100, columns = 96, taps = 59 }, { rows = 3, columns = 160, taps = 19 }, { rows = 1, columns = 1, taps = 1 }, { rows = 0, columns = 1, taps = 1 }]
+
+[[launcher]]
+name = "gelu_tanh_half"
+cpp = "GeluTanhHalf"
+returns = "void"
+doc = "`y[i] = f16(gelu(x[i]))` in its tanh approximation."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "n" },
+  { name = "y", kind = "out", elem = "f16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+probes = [{ n = 1000 }, { n = 1 }, { n = 0 }]
+
+[[launcher]]
+name = "tanh_half"
+cpp = "TanhHalf"
+returns = "void"
+doc = "`y[i] = f16(tanh(x[i]))`."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "n" },
+  { name = "y", kind = "out", elem = "f16", len = "n" },
+  { name = "n", kind = "scalar", type = "usize" },
+]
+probes = [{ n = 1000 }, { n = 1 }, { n = 0 }]
+
+# --- Pooling over the rows ----------------------------------------------------
+
+[[launcher]]
+name = "moments"
+cpp = "Moments"
+returns = "void"
+doc = "`y` = the means of `x`'s columns, then their standard deviations, sqrt(the unbiased variance + 1e-7), as float16."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "y", kind = "out", elem = "f16", len = "2 * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 40, columns = 2016 }, { rows = 2, columns = 1 }, { rows = 2, columns = 0 }]
+
+[[launcher]]
+name = "attentive_pool"
+cpp = "AttentivePool"
+returns = "void"
+doc = "`y` = the means of `x`'s columns weighted by the softmax of the columns of `scores`, then sqrt(max(E[x²] - mean², 1e-7))."
+params = [
+  { name = "x", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "scores", kind = "in", elem = "f32", len = "rows * columns" },
+  { name = "y", kind = "out", elem = "f32", len = "2 * columns" },
+  { name = "rows", kind = "scalar", type = "usize" },
+  { name = "columns", kind = "scalar", type = "usize" },
+]
+probes = [{ rows = 40, columns = 2016 }, { rows = 2, columns = 1 }, { rows = 2, columns = 0 }]

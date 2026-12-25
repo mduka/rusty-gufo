@@ -13,7 +13,7 @@ use std::time::Instant;
 use gufo_cli::transcribe::Request;
 use gufo_core::json::Value;
 use gufo_ext_asr::{
-    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveDelay, LiveTranscriber, LiveTranscription,
+    AUDIO_SAMPLE_RATE, AsrModel, LiveDelay, LiveTranscriber, LiveTranscription,
     LiveTranscriptionOptions, TranscriptionRequest, TranscriptionResult, TranscriptionSegment,
     TranscriptionTimings,
 };
@@ -21,7 +21,7 @@ use gufo_nemotron_asr::asr::NemotronAsr;
 use gufo_nemotron_diarization::diarizer::NemotronDiarizer;
 use gufo_qwen3_asr::asr::Qwen3Asr;
 use gufo_serve::audio_asr_result::{TranscriptionFields, append_transcription_timestamps};
-use gufo_serve::speakers::{LiveSpeakers, diarize};
+use gufo_serve::speakers::{LiveSpeakers, SpeakerModels, diarize};
 use gufo_serve::transcription_audio::{decode_transcription_audio, resample_for_transcription};
 
 use crate::exit::ExitCode;
@@ -155,14 +155,16 @@ fn load(options: &Options) -> Result<Box<dyn AsrModel>, String> {
 fn load_diarizer(
     options: &Options,
     runtime: &dyn AsrModel,
-) -> Result<Option<Box<dyn Diarizer>>, String> {
+) -> Result<Option<SpeakerModels>, String> {
     if options.diarization_model.as_os_str().is_empty() {
         return Ok(None);
     }
     if !runtime.info().times_words {
         return Err("this model does not time words, which speaker labels need".into());
     }
-    Ok(Some(Box::new(NemotronDiarizer::load(&options.diarization_model)?)))
+    let diarizer = Box::new(NemotronDiarizer::load(&options.diarization_model)?);
+    // The command knows nobody whom prints could name.
+    Ok(Some(SpeakerModels { diarizer, prints: None }))
 }
 
 /// The recording at the diarization model's rate.
@@ -214,7 +216,7 @@ fn mono(samples: &[f32], channels: u32) -> Vec<f32> {
 /// segments with speakers (only in rusty-gufo).
 fn run_live(
     live: &dyn LiveTranscriber,
-    diarizer: Option<&dyn Diarizer>,
+    speaker_models: Option<&SpeakerModels>,
     options: LiveTranscriptionOptions<'_>,
     wav: &[u8],
     maximum_seconds: u64,
@@ -235,7 +237,7 @@ fn run_live(
         is_cancelled: Some(Box::new(|| interrupted.load(Ordering::Relaxed))),
         ..options
     };
-    let speakers = diarizer.map(|diarizer| LiveSpeakers::new(diarizer, rate, None)).transpose();
+    let speakers = speaker_models.map(|models| LiveSpeakers::new(models, rate, None)).transpose();
     let (mut stream, mut speakers) = match live.create(options).and_then(|s| Ok((s, speakers?))) {
         Ok(streams) => streams,
         Err(error) => {
@@ -316,7 +318,7 @@ fn run_live(
         .with("schema", "gufo.live-transcription.v1")
         .with("text", stream.text())
         .with("audio_seconds", if rate == 0 { 0.0 } else { pcm.len() as f64 / f64::from(rate) });
-    if diarizer.is_some() {
+    if speaker_models.is_some() {
         report.set("segments", segments.iter().enumerate().map(segment_json).collect::<Vec<_>>());
     }
     report.set(
@@ -403,8 +405,8 @@ pub fn run(request: &Request) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let diarizer = match load_diarizer(&options, runtime.as_ref()) {
-        Ok(diarizer) => diarizer,
+    let speaker_models = match load_diarizer(&options, runtime.as_ref()) {
+        Ok(models) => models,
         Err(error) => {
             eprintln!("Error loading diarization model: {error}");
             return ExitCode::FAILURE;
@@ -441,7 +443,7 @@ pub fn run(request: &Request) -> ExitCode {
         };
         return run_live(
             live,
-            diarizer.as_deref(),
+            speaker_models.as_ref(),
             live_options,
             &wav,
             runtime.maximum_audio_seconds(),
@@ -450,8 +452,8 @@ pub fn run(request: &Request) -> ExitCode {
         );
     }
 
-    let speakers = diarizer
-        .map(|diarizer| Ok((diarizer, read_pcm16k(&wav, runtime.maximum_audio_seconds())?)));
+    let speakers = speaker_models
+        .map(|models| Ok((models, read_pcm16k(&wav, runtime.maximum_audio_seconds())?)));
     let speakers = match speakers.transpose() {
         Ok(speakers) => speakers,
         Err::<_, String>(error) => {
@@ -475,8 +477,8 @@ pub fn run(request: &Request) -> ExitCode {
             .transcribe(&request, None, &cancelled)
             .map_err(|error| error.to_string())
             .and_then(|mut result| {
-                if let Some((diarizer, pcm16k)) = &speakers {
-                    diarize(diarizer.as_ref(), pcm16k, None, &mut result, &cancelled)?;
+                if let Some((models, pcm16k)) = &speakers {
+                    diarize(models, pcm16k, None, &mut result, &cancelled)?;
                 }
                 Ok(result)
             });

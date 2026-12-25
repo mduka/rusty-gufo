@@ -22,6 +22,7 @@ to make it faster. How to use a model is on its page under
 | VoxCPM2 | `src/models/voxcpm` | gufo-extensions/voxcpm `0941cd1` | [checks](voxcpm2/CHECKS.md) | [experiments](voxcpm2/EXPERIMENTS.md) |
 | Nemotron 3.5 ASR Streaming 0.6B | `src/models/nemotron_asr` | gufo-extensions/nemotron_asr `c256b69` (0.1.2) | [checks](nemotron-3.5-asr/CHECKS.md) | [experiments](nemotron-3.5-asr/EXPERIMENTS.md) |
 | Nemotron 3 Diarization | `src/models/nemotron_diarization` | Hugging Face transformers 5.27.1 | [checks](nemotron-3-diarization/CHECKS.md) | [experiments](nemotron-3-diarization/EXPERIMENTS.md) |
+| ReDimNet2+ | `src/models/redimnet2` | The authors' PyTorch network | [checks](redimnet2-plus/CHECKS.md) | [experiments](redimnet2-plus/EXPERIMENTS.md) |
 | EmbeddingGemma 2 | `src/models/embedding_gemma2` | Gufo v0.34.0 | [checks](embeddinggemma-2/CHECKS.md) | [experiments](embeddinggemma-2/EXPERIMENTS.md) |
 | Qwen3-Reranker-0.6B | `src/models/qwen3_reranker` | Gufo v0.40.0 | [checks](qwen3-reranker-0.6b/CHECKS.md) | [experiments](qwen3-reranker-0.6b/EXPERIMENTS.md) |
 | Qwen-Image-2.1 | `src/models/qwen_image_21` | Gufo v0.34.0 (inpainting of v0.43.0) | [checks](qwen-image-2.1/CHECKS.md) | [experiments](qwen-image-2.1/EXPERIMENTS.md) |

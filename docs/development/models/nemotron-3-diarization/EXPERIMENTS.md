@@ -11,6 +11,29 @@ the same, because a word's probability is averaged over the time it does
 cover. Moving the starts forward was not tried: a fixed shift would reach
 into the speaker before when two turns follow without a pause.
 
+## Known voices among many strangers
+
+December 25, 2026. Seven sessions with the low-latency windows, each started
+from three known voices of the nine of Qwen3-TTS, learned from about 20 s
+each. Strangers, the other voices and all nine at two further speeds, spoke
+15 to 30 s each, every one followed by a short utterance of a known speaker.
+In between every voice was judged by short utterances, in a copy of the
+session:
+
+| Turns of strangers before | Channels in use | Known voices right | Strangers on a known voice's channel |
+| --- | --- | --- | --- |
+| 0 | 3.0 | 99 % | 20 % |
+| 2 | 4.6 | 98 % | 11 % |
+| 6 | 8.0 | 97 % | 16 % |
+| 24 | 8.0 | 96 % | 19 % |
+| 96 (0.65 h) | 8.0 | 87 % | 23 % |
+
+Known voices keep their channel for long, but not for good, which is what
+`speakers.clear` is for. A stranger is on a known voice's channel in one of
+five short utterances from the beginning, as the model gives every voice the
+channel of the most similar one. Prints of the voices tell most of them apart
+([ReDimNet2+](../redimnet2-plus/EXPERIMENTS.md)).
+
 ## Not tried yet
 
 - A masked transcription per active speaker (`masked_asr` of NVIDIA's

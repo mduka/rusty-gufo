@@ -85,6 +85,20 @@ directory)",
     )
 }
 
+/// Registers `--speaker-model`, the model that tells known speakers from
+/// strangers.
+pub(crate) fn speaker_model(parser: &mut Parser) -> usize {
+    parser.add(
+        b"",
+        b"--speaker-model",
+        b"PATH",
+        b"Speaker print model that recognizes known speakers by their voice beside \
+--diarization-model (ReDimNet2+ directory)",
+        b"Model",
+        Kind::Bytes,
+    )
+}
+
 /// Registers `--live-delay`, how long live transcription waits for more
 /// audio.
 pub(crate) fn live_delay(parser: &mut Parser) -> usize {

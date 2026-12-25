@@ -1,0 +1,21 @@
+[package]
+name = "gufo-redimnet2-kernels"
+version = "0.1.0"
+description = "ReDimNet2 HIP kernels behind generated, checked Rust launchers"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Tests that need a gfx1151 device: cargo test -p gufo-redimnet2-kernels --features gpu
+gpu = []
+
+[dependencies]
+gufo-hip.workspace = true
+
+[build-dependencies]
+gufo-kernel-build.workspace = true
+
+[lints]
+workspace = true

@@ -59,7 +59,10 @@ an event ([server](../../SERVER.md#other-model-services)).
   so on. The labels hold within one recording or one realtime connection.
 - The server can learn voices from recordings and then use their names, in
   transcripts, in realtime sessions and to say who talks in a single
-  utterance ([known speakers](../../SERVER.md#known-speakers)).
+  utterance ([known speakers](../../SERVER.md#known-speakers)). A stranger
+  can get a known speaker's name;
+  [ReDimNet2+](../redimnet2-plus/README.md) beside the model prevents most of
+  that.
 - Each word goes to one speaker, the likeliest given its neighbours, so that a
   short doubt inside a sentence does not change the speaker. A segment ends
   with a sentence, a pause of two seconds or a change of the speaker.

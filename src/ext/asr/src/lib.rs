@@ -465,6 +465,22 @@ pub trait LiveDiarization {
     fn rest(&self, is_cancelled: &dyn Fn() -> bool) -> Result<SpeakerActivity, String>;
 }
 
+/// A loaded model of speaker prints, which the host runs beside a
+/// [`Diarizer`]: the print of a voice says whether it is one the host knows,
+/// where the diarization model only finds the most similar one it has heard.
+/// Only in rusty-gufo.
+pub trait SpeakerPrints: Send + Sync {
+    fn model_id(&self) -> &str;
+
+    /// The least cosine of two prints of the same voice; those of different
+    /// voices rarely reach it.
+    fn same_voice(&self) -> f32;
+
+    /// The print of the voice in mono audio at [`AUDIO_SAMPLE_RATE`], a
+    /// vector of length 1. `is_cancelled` is polled during the work.
+    fn print(&self, pcm16k: &[f32], is_cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>, String>;
+}
+
 /// A loaded speech recognition model (`AsrRunner`). Requests may come from
 /// several threads; [`AsrInfo::concurrent`] says whether the host lets them
 /// in together.

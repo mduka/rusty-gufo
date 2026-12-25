@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use gufo_core::json::{self, Value};
 use gufo_ext_asr::{
-    AsrInfo, TranscriptionResult, TranscriptionSegment, TranscriptionTimestampSource,
-    TranscriptionWord,
+    AsrInfo, SpeakerPrints, TranscriptionResult, TranscriptionSegment,
+    TranscriptionTimestampSource, TranscriptionWord,
 };
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions};
 use gufo_serve::audio_asr_api::handle_audio_asr_api_request;
@@ -16,6 +16,7 @@ use gufo_serve::audio_stream::{encode_audio_base64, encode_pcm16};
 use gufo_serve::http::{HttpRequest, HttpResponse};
 use gufo_serve::known_speakers::MAXIMUM_SETS;
 use gufo_serve::known_speakers_api::handle_known_speakers_api_request;
+use gufo_serve::speakers::SpeakerModels;
 
 const SETS: &str = "/v1/audio/known_speakers";
 const DIARIZATIONS: &str = "/v1/audio/diarizations";
@@ -44,6 +45,10 @@ fn data_url(voices: &[f32]) -> Vec<u8> {
 /// A model that recognizes a word every half second, and a diarization model
 /// that tells apart voices by amplitude.
 fn service() -> Arc<AsrService> {
+    service_with(None)
+}
+
+fn service_with(prints: Option<Box<dyn SpeakerPrints>>) -> Arc<AsrService> {
     let info = AsrInfo { times_words: true, ..fake_asr::qwen() };
     let model = fake_asr::declared(info, |request, _, _| {
         let words: Vec<_> = (0..request.pcm16k.len() / 8000)
@@ -72,7 +77,7 @@ fn service() -> Arc<AsrService> {
             false => Ok(fake_asr::by_arrival(samples, rate)),
         });
     let service = AsrService::new(model, AsrServiceOptions::default())
-        .and_then(|service| service.with_diarizer(diarizer))
+        .and_then(|service| service.with_speaker_models(SpeakerModels { diarizer, prints }))
         .expect("service");
     Arc::new(service)
 }
@@ -322,6 +327,44 @@ fn transcripts_name_known_speakers() {
     assert_eq!(speakers(&fields).len(), 3);
     fields.push(others[10]);
     assert_eq!(refused(&fields), (400, "invalid_multipart".into()));
+}
+
+/// The diarization model takes the fourth voice for the first, whom prints
+/// tell from Anna.
+#[test]
+fn prints_tell_strangers_from_known_speakers() {
+    let voices = [("Anna", wav(&[0.5])), ("Ben", wav(&[-0.5]))];
+    let audio = wav(&[-0.5, 0.3, 0.2]);
+    for (prints, channels, speakers) in [
+        (None, vec![("Anna", 0), ("Ben", 1)], ["Ben", "A", "Anna"]),
+        (Some(Box::new(fake_asr::FakePrints) as _), vec![("Ben", 1)], ["Ben", "A", "B"]),
+    ] {
+        let service = service_with(prints);
+        let set = id(&learn(&service, &voices));
+        let fields = [("file", &audio[..]), ("known_speakers", set.as_bytes())];
+        let diarization = parsed(&send(&service, "POST", DIARIZATIONS, &fields));
+        let known = diarization.find("known_speakers").expect("known_speakers").items();
+        let known: Vec<_> = known
+            .iter()
+            .map(|voice| (voice.member_str("name", ""), voice.member_size("channel", 9)))
+            .collect();
+        let channels: Vec<_> = channels.iter().map(|&(name, at)| (name.to_owned(), at)).collect();
+        assert_eq!(known, channels);
+        let fields = [&fields[..], &[("response_format", b"diarized_json")]].concat();
+        let transcript = parsed(&send(&service, "POST", "/v1/audio/transcriptions", &fields));
+        let segments = transcript.find("segments").expect("segments").items();
+        let labels: Vec<_> = segments.iter().map(|row| row.member_str("speaker", "")).collect();
+        assert_eq!(labels, speakers);
+    }
+    // Half a second is the least a print needs.
+    let service = service_with(Some(Box::new(fake_asr::FakePrints)));
+    let mut short = wav(&[0.5]);
+    short.truncate(short.len() - 8000);
+    short[40..44].copy_from_slice(&8000u32.to_le_bytes());
+    let (status, code, message) =
+        refusal(&send(&service, "POST", SETS, &recordings(&[("Anna", short)])));
+    assert_eq!((status, code.as_str()), (400, "indistinct_known_speakers"));
+    assert_eq!(message, "the recordings of 'Anna' are too short");
 }
 
 #[test]

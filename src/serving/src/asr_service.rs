@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use gufo_core::cancellable_gate::CancellableGate;
 use gufo_ext_asr::{
-    AUDIO_SAMPLE_RATE, AsrModel, Diarizer, LiveDelay, LiveTranscription, LiveTranscriptionOptions,
-    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult,
+    AUDIO_SAMPLE_RATE, AsrModel, LiveDelay, LiveTranscription, LiveTranscriptionOptions, TextSink,
+    TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 
 use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
 use crate::known_speakers::{KnownSpeakerSets, KnownSpeakers};
-use crate::speakers::{self, LiveSpeakers};
+use crate::speakers::{self, LiveSpeakers, SpeakerModels};
 
 /// The public ID when neither the operator nor the model names one.
 const DEFAULT_MODEL_ID: &str = "qwen3-asr-1.7b";
@@ -36,7 +36,7 @@ pub struct AsrServiceOptions {
 
 pub struct AsrService {
     model: Box<dyn AsrModel>,
-    diarizer: Option<Box<dyn Diarizer>>,
+    speaker_models: Option<SpeakerModels>,
     known_speakers: KnownSpeakerSets,
     live_delay: Option<LiveDelay>,
     model_id: String,
@@ -72,7 +72,7 @@ impl AsrService {
         }
         Ok(Self {
             model,
-            diarizer: None,
+            speaker_models: None,
             known_speakers: KnownSpeakerSets::default(),
             live_delay: None,
             model_id,
@@ -83,16 +83,16 @@ impl AsrService {
     }
 
     /// Labels the speakers of [`Self::transcribe_speakers`] and of realtime
-    /// sessions ([`Self::live_speakers`]) with `diarizer`;
-    /// refuses a model whose words have no times (only in rusty-gufo).
-    pub fn with_diarizer(mut self, diarizer: Box<dyn Diarizer>) -> Result<Self, String> {
+    /// sessions ([`Self::live_speakers`]) with `models`; refuses a speech
+    /// recognition model whose words have no times (only in rusty-gufo).
+    pub fn with_speaker_models(mut self, models: SpeakerModels) -> Result<Self, String> {
         if !self.model.info().times_words || self.model.input_sample_rate() != AUDIO_SAMPLE_RATE {
             return Err(format!(
                 "{} does not time words, which speaker labels need",
                 self.model.info().model_id
             ));
         }
-        self.diarizer = Some(diarizer);
+        self.speaker_models = Some(models);
         Ok(self)
     }
 
@@ -113,8 +113,8 @@ impl AsrService {
         self.model.info().live_delays
     }
 
-    pub fn diarizer(&self) -> Option<&dyn Diarizer> {
-        self.diarizer.as_deref()
+    pub fn speaker_models(&self) -> Option<&SpeakerModels> {
+        self.speaker_models.as_ref()
     }
 
     /// The sets of known speakers clients created.
@@ -193,9 +193,9 @@ impl AsrService {
     ) -> Result<TranscriptionResult, TranscriptionError> {
         let labelled = || {
             let mut result = self.transcribe_admitted(request, on_text, is_cancelled)?;
-            if let Some(diarizer) = self.diarizer() {
+            if let Some(models) = &self.speaker_models {
                 let pcm16k = &request.pcm16k;
-                speakers::diarize(diarizer, pcm16k, known, &mut result, is_cancelled)?;
+                speakers::diarize(models, pcm16k, known, &mut result, is_cancelled)?;
             }
             Ok(result)
         };
@@ -210,7 +210,7 @@ impl AsrService {
         rate: u32,
         known: Option<&KnownSpeakers>,
     ) -> Option<Result<LiveSpeakers<'_>, String>> {
-        self.diarizer().map(|diarizer| LiveSpeakers::new(diarizer, rate, known))
+        self.speaker_models.as_ref().map(|models| LiveSpeakers::new(models, rate, known))
     }
 
     fn metered(

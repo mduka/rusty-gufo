@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use gufo_core::text::{ChatRequest, Error, GenerationErrorCode, Result, TextModelRunner};
 use gufo_embedding_gemma2::embedding::EmbeddingGemma2;
-use gufo_ext_asr::AsrModel;
+use gufo_ext_asr::{AsrModel, SpeakerPrints};
 use gufo_ext_embedding::MAX_INPUT_TOKENS;
 use gufo_ext_rerank::RerankModel;
 use gufo_ext_tts::TtsModel;
@@ -25,6 +25,7 @@ use gufo_qwen3_reranker::Qwen3Reranker;
 use gufo_qwen3_tts::tts::Qwen3Tts;
 use gufo_qwen35::dflash::policy::DraftPolicy;
 use gufo_qwen35::runner::{DFlashOptions as QwenDFlashOptions, RunnerOptions as QwenRunnerOptions};
+use gufo_redimnet2::prints::Redimnet2Prints;
 use gufo_serve::arbiter::{ArbiterClient, Identity, PlaybackBuffer, Presence, StatusSource};
 use gufo_serve::asr_service::{AsrService, AsrServiceOptions, unrecognized_model};
 use gufo_serve::backend::TextGenerationBackend;
@@ -39,6 +40,7 @@ use gufo_serve::logging;
 use gufo_serve::pool::{TextRunnerDiskCacheOptions, TextRunnerPool};
 use gufo_serve::rerank_service::{RerankProvider, RerankService, RerankServiceOptions};
 use gufo_serve::scheduled_backend::ScheduledBackend;
+use gufo_serve::speakers::SpeakerModels;
 use gufo_serve::text_lora::TextLoraRegistry;
 use gufo_serve::tts_service::{TtsService, TtsServiceOptions};
 use gufo_serve::video_jobs::{VideoJobService, VideoJobServiceOptions};
@@ -654,7 +656,12 @@ fn load_asr(options: &SpeechOptions) -> std::result::Result<AsrService, u8> {
         if options.diarization_model.as_os_str().is_empty() {
             return Ok(service);
         }
-        service.with_diarizer(Box::new(NemotronDiarizer::load(&options.diarization_model)?))
+        let diarizer = Box::new(NemotronDiarizer::load(&options.diarization_model)?);
+        let prints = (!options.speaker_model.as_os_str().is_empty())
+            .then(|| Redimnet2Prints::load(&options.speaker_model))
+            .transpose()?;
+        let prints = prints.map(|prints| Box::new(prints) as Box<dyn SpeakerPrints>);
+        service.with_speaker_models(SpeakerModels { diarizer, prints })
     }) {
         Ok(service) => service,
         Err(error) => {
