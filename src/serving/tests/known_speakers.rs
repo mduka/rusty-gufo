@@ -20,6 +20,7 @@ use gufo_serve::speakers::SpeakerModels;
 
 const SETS: &str = "/v1/audio/known_speakers";
 const DIARIZATIONS: &str = "/v1/audio/diarizations";
+const EMBEDDINGS: &str = "/v1/audio/embeddings";
 
 /// Half a second of each voice as a WAV file at 16 kHz.
 fn wav(voices: &[f32]) -> Vec<u8> {
@@ -365,6 +366,41 @@ fn prints_tell_strangers_from_known_speakers() {
         refusal(&send(&service, "POST", SETS, &recordings(&[("Anna", short)])));
     assert_eq!((status, code.as_str()), (400, "indistinct_known_speakers"));
     assert_eq!(message, "the recordings of 'Anna' are too short");
+}
+
+#[test]
+fn prints_are_returned_as_embeddings() {
+    let service = service_with(Some(Box::new(fake_asr::FakePrints)));
+    let (anna, ben) = (wav(&[0.5]), wav(&[-0.5, -0.5]));
+    let fields = [("file", &anna[..]), ("model", b"any"), ("file", &ben[..])];
+    let response = send(&service, "POST", EMBEDDINGS, &fields);
+    // The place of the voice's 1 is that of its amplitude in the fake.
+    let print = |place: usize| {
+        let values: Vec<_> = (0..=20).map(|at| if at == place { "1" } else { "0" }).collect();
+        values.join(",")
+    };
+    let expected = format!(
+        r#"{{"object":"list","data":[{{"object":"embedding","index":0,"embedding":[{}]}},{{"object":"embedding","index":1,"embedding":[{}]}}],"model":"fake-prints"}}"#,
+        print(15),
+        print(5)
+    );
+    assert_eq!((response.status, response.body), (200, expected.into_bytes()));
+
+    let empty = wav(&[]);
+    for (fields, code, message) in [
+        (&[("model", &b"any"[..])][..], "missing_file", "a non-empty audio 'file' is required"),
+        (&[("file", &anna), ("file", b"")], "missing_file", "a non-empty audio 'file' is required"),
+        (&[("file", &anna), ("file", b"text")], "invalid_audio_input", "file at index 1: "),
+        (&[("file", &empty)], "invalid_audio_input", "file at index 0: "),
+    ] {
+        let (status, found, said) = refusal(&send(&service, "POST", EMBEDDINGS, fields));
+        assert_eq!((status, found.as_str()), (400, code));
+        assert!(said.starts_with(message), "{said}");
+    }
+    assert_eq!(refusal(&send(&service, "GET", EMBEDDINGS, &[])).0, 405);
+    let (status, code, _) =
+        refusal(&send(&self::service(), "POST", EMBEDDINGS, &[("file", &anna)]));
+    assert_eq!((status, code.as_str()), (503, "speaker_prints_unavailable"));
 }
 
 #[test]

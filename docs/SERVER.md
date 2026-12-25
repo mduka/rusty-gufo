@@ -545,6 +545,7 @@ A text server (`gufo serve llm`) answers:
 | `POST` | `/v1/audio/transcriptions` | `gufo serve asr` (Qwen3-ASR, Nemotron 3.5 ASR) |
 | `GET` | `/v1/realtime?intent=transcription` | `gufo serve asr`: OpenAI's realtime transcription WebSocket, live for Qwen3-ASR and Nemotron 3.5 ASR |
 | `POST` | `/v1/audio/diarizations` | `gufo serve asr --diarization-model`: who talks when in an audio file (only in rusty-gufo) |
+| `POST` | `/v1/audio/embeddings` | `gufo serve asr --speaker-model`: the prints of voices, for clients that compare them themselves (only in rusty-gufo) |
 | `POST`, `GET` | `/v1/audio/known_speakers` | `gufo serve asr --diarization-model`: learn voices, list the sets of them (only in rusty-gufo) |
 | `GET`, `DELETE` | `/v1/audio/known_speakers/{id}` | One set of known voices |
 | `POST` | `/v1/audio/speech` | `gufo serve tts` (Qwen3-TTS, OmniVoice, VoxCPM2) |
@@ -1002,8 +1003,43 @@ that the speaker of each channel talks; several can at once. A speaker talks
 where the value is above 0.5. The channels that belong to no known speaker
 are strangers in the order they are heard. With `--speaker-model` the
 channels in `known_speakers` are those whose voice is a known speaker's in
-this file: one that a stranger got is missing, and a name can have two. `Server-Timing` gives the times of
-`decode_audio` and `diarization`.
+this file: one that a stranger got is missing, and a name can have two.
+`Server-Timing` gives the times of `decode_audio` and `diarization`.
+
+#### Voice prints
+
+With `--speaker-model` the server also returns the prints themselves (only in
+rusty-gufo), for a client that keeps its own voices and decides itself when
+two are the same. `POST /v1/audio/embeddings` takes one or more `file` fields,
+each an audio file as a transcription takes it, and answers in the form of
+OpenAI's embeddings, in the order of the files:
+
+```sh
+curl -s localhost:8080/v1/audio/embeddings -F file=@anna.wav -F file=@who.wav
+```
+
+```json
+{"object":"list","data":[{"object":"embedding","index":0,"embedding":[-0.0148,0.0329]},{"object":"embedding","index":1,"embedding":[-0.0819,-0.0999]}],"model":"redimnet2-plus"}
+```
+
+An `embedding` has 192 numbers, here cut to two, and length 1, so the cosine
+of two is the sum of their products. For its own names the server takes a
+cosine of 0.45 as the same voice, and as the print of a voice with several
+recordings their mean, scaled to length 1. Which threshold suits depends on
+the microphones and on what a wrong name costs: measure it with recordings
+from the place of use.
+
+A print is made of the whole file as it is. Nothing looks for speech in it, so
+silence, noise and other people's words count too, and a file without speech
+gets a print as well: cut the clips to one person's words first. Audio under
+two seconds is repeated up to there and says less about the voice; audio over
+ten seconds is heard in parts, whose prints are averaged. The files of a
+request can be as long together as the speech recognition model's longest
+audio, and a form can have twelve fields. A file that cannot be read is
+refused with 400 `invalid_audio_input` and its index, a request without a file
+with 400 `missing_file`, and without the model the route answers 503
+`speaker_prints_unavailable`. `Server-Timing` gives the times of
+`decode_audio` and `embedding`.
 
 #### Clearing the speakers of a session
 

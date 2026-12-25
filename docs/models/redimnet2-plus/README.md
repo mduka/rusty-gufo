@@ -22,7 +22,7 @@ checked against the authors' network ([verification](#verification)).
 
 | Model ID | Files | Inputs |
 | --- | --- | --- |
-| `redimnet2-plus` | The Hugging Face directory [`lab260/redimnet2-plus`](https://huggingface.co/lab260/redimnet2-plus/tree/8c27e7129ed1f532062e82f507c172ef70a4cfe5) | The audio of a transcription or diarization |
+| `redimnet2-plus` | The Hugging Face directory [`lab260/redimnet2-plus`](https://huggingface.co/lab260/redimnet2-plus/tree/8c27e7129ed1f532062e82f507c172ef70a4cfe5) | The audio of a transcription or diarization, or files to `/v1/audio/embeddings` |
 
 | File | Repository | Size | Checked |
 | --- | --- | --- | --- |
@@ -48,7 +48,8 @@ hf download lab260/redimnet2-plus \
   --speaker-model models/redimnet2-plus
 ```
 
-Requests stay as they are. With the model the server
+Requests for transcriptions and diarizations stay as they are. With the model
+the server
 
 - makes a print of every recording a voice is learned from and keeps their
   mean with the set. A recording needs half a second of clear speech;
@@ -57,7 +58,10 @@ Requests stay as they are. With the model the server
   least 0.45, or 0.40 where the diarization model heard that speaker too, and
   a letter otherwise;
 - lists in `known_speakers` of `/v1/audio/diarizations` only the channels
-  with the voice of a known speaker, judged by up to 30 seconds of each.
+  with the voice of a known speaker, judged by up to 30 seconds of each;
+- returns the print of a whole audio file from
+  [`/v1/audio/embeddings`](../../SERVER.md#voice-prints), for clients that
+  compare voices themselves.
 
 ## Known limits
 

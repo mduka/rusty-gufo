@@ -30,6 +30,9 @@ Notable user-facing changes are recorded here. Versions follow
   model and tells known voices from strangers by their sound, whom the
   diarization model alone often gives a known name (`gufo model install
   redimnet2-plus`, [ReDimNet2+](docs/models/redimnet2-plus/README.md)).
+  `POST /v1/audio/embeddings` returns the prints of voices, 192 numbers each,
+  to clients that compare them themselves
+  ([voice prints](docs/SERVER.md#voice-prints)).
 * A client's WebSocket ping keeps its connection open: realtime and speech
   sessions on which nobody spoke for two minutes were closed with 1001 even
   when the client pinged ([realtime sessions](docs/SERVER.md#other-model-services)).

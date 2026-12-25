@@ -104,7 +104,7 @@ pub(crate) fn format_f32(value: f32) -> String {
 }
 
 /// The shortest decimal text of every value, as a JSON array.
-fn append_floats(out: &mut String, values: &[f32]) {
+pub(crate) fn append_floats(out: &mut String, values: &[f32]) {
     out.push('[');
     for (index, &value) in values.iter().enumerate() {
         if index != 0 {

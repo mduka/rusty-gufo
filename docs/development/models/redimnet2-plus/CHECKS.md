@@ -31,6 +31,8 @@ cargo test -p gufo-serve --test known_speakers                    # the server's
 - `known_speakers`: a stranger whom the diarization model takes for a known
   speaker has the name without prints and none with them, in a diarization
   and a transcript; recordings too short for a print are refused.
+  `/v1/audio/embeddings` returns a print per file in their order, names the
+  file it cannot read, and answers 503 without the model.
 - The kernel crate's extents test probes every launcher of `launch.toml`.
 
 ## The reference
@@ -66,6 +68,10 @@ known voices, each learned from two recordings, about 20 s together):
 - In a realtime session the known voices keep their names after 18 strangers,
   after `speakers.clear`, and after a change to another set, where the voice
   that is not in it gets a letter.
+- `/v1/audio/embeddings`: the prints of the three reference recordings, sent
+  as PCM16 WAV files, have a cosine of 0.9999998 with the reference's. 72
+  clips of nine voices get the same bits alone, four requests at a time and
+  twelve files in one request.
 
 All voices are synthetic, from Qwen3-TTS, and clean. People on a headset were
 measured [separately](EXPERIMENTS.md#people-instead-of-synthetic-voices). Not

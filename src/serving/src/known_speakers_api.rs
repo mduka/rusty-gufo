@@ -1,9 +1,11 @@
-//! Known speakers and diarization without a transcription (only in
-//! rusty-gufo): `/v1/audio/known_speakers` learns voices from recordings and
-//! keeps them under an ID, and `/v1/audio/diarizations` says who talks when
-//! in an audio file. Transcriptions, realtime sessions and diarizations take
-//! the ID; the first and the last also take the recordings themselves, in
-//! OpenAI's fields `known_speaker_names[]` and `known_speaker_references[]`.
+//! Known speakers, diarization without a transcription and speaker prints
+//! (only in rusty-gufo): `/v1/audio/known_speakers` learns voices from
+//! recordings and keeps them under an ID, `/v1/audio/diarizations` says who
+//! talks when in an audio file, and `/v1/audio/embeddings` gives the prints
+//! of voices to clients that compare them themselves. Transcriptions,
+//! realtime sessions and diarizations take the ID; the first and the last
+//! also take the recordings themselves, in OpenAI's fields
+//! `known_speaker_names[]` and `known_speaker_references[]`.
 
 use std::fmt::Write;
 use std::sync::Arc;
@@ -11,11 +13,12 @@ use std::time::Instant;
 
 use gufo_core::json::Value;
 use gufo_core::text::Result;
-use gufo_ext_asr::{AUDIO_SAMPLE_RATE, SpeakerActivity};
+use gufo_ext_asr::{AUDIO_SAMPLE_RATE, SpeakerActivity, SpeakerPrints};
 
 use crate::asr_service::AsrService;
 use crate::audio_asr_api::{self, Form, format_general, read_form};
 use crate::audio_stream::decode_audio_base64;
+use crate::embeddings_api::append_floats;
 use crate::http::{HttpRequest, HttpResponse};
 use crate::known_speakers::{KnownSpeakers, KnownVoice, LearnError, MAXIMUM_SETS, Recording};
 use crate::speakers::SpeakerModels;
@@ -24,6 +27,7 @@ use crate::voices::{Heard, Voice};
 
 const SETS_PATH: &str = "/v1/audio/known_speakers";
 const DIARIZATIONS_PATH: &str = "/v1/audio/diarizations";
+const EMBEDDINGS_PATH: &str = "/v1/audio/embeddings";
 const MAXIMUM_RECORDINGS: usize = 32;
 const MAXIMUM_NAME_BYTES: usize = 256;
 /// The seconds of a speaker's latest speech in a file that say who they are.
@@ -296,6 +300,91 @@ fn diarize_form(
     Ok(response)
 }
 
+/// `POST /v1/audio/embeddings`: the print of each `file`, of all its audio as
+/// it is.
+fn embed(request: &HttpRequest, service: &AsrService) -> Result<Answer<HttpResponse>> {
+    let Some(prints) = service.speaker_models().and_then(|models| models.prints.as_deref()) else {
+        return Ok(Err(error(
+            503,
+            "Service Unavailable",
+            "the server has no model of speaker prints (--speaker-model)",
+            "speaker_prints_unavailable",
+        )));
+    };
+    let mut files: Vec<Vec<u8>> = Vec::new();
+    let form = read_form(request, &mut |name, content| {
+        let file = name == "file";
+        if file {
+            files.push(content.to_vec());
+        }
+        file
+    })?;
+    Ok(form.and_then(|_| embed_files(request, &files, prints, service.maximum_audio_seconds())))
+}
+
+fn embed_files(
+    request: &HttpRequest,
+    files: &[Vec<u8>],
+    prints: &dyn SpeakerPrints,
+    maximum_seconds: u64,
+) -> Answer<HttpResponse> {
+    let is_cancelled = || request.is_cancelled.as_ref().is_some_and(|c| c());
+    let refused = |status, reason, message: &str, code| match is_cancelled() {
+        true => error(499, "Client Closed Request", "embedding request cancelled", "cancelled"),
+        false => error(status, reason, message, code),
+    };
+    if files.is_empty() || files.iter().any(Vec::is_empty) {
+        let message = "a non-empty audio 'file' is required";
+        return Err(error(400, "Bad Request", message, "missing_file"));
+    }
+    let begin = Instant::now();
+    let mut samples = 0;
+    let mut voices = Vec::with_capacity(files.len());
+    for (index, file) in files.iter().enumerate() {
+        let pcm16k = decode_16k(file, maximum_seconds, &is_cancelled).map_err(|message| {
+            let message = format!("file at index {index}: {message}");
+            refused(400, "Bad Request", &message, "invalid_audio_input")
+        })?;
+        samples += pcm16k.len() as u64;
+        if samples > maximum_seconds * u64::from(AUDIO_SAMPLE_RATE) {
+            let message = format!("the files must be at most {maximum_seconds} seconds together");
+            return Err(refused(400, "Bad Request", &message, "invalid_audio_input"));
+        }
+        voices.push(pcm16k);
+    }
+    let decoded = Instant::now();
+    let mut body = String::from(r#"{"object":"list","data":["#);
+    for (index, pcm16k) in voices.iter().enumerate() {
+        let print = prints.print(pcm16k, &is_cancelled).map_err(|message| {
+            refused(500, "Internal Server Error", &message, "embedding_failed")
+        })?;
+        let comma = if index == 0 { "" } else { "," };
+        // Writing to a string does not fail.
+        let _ = write!(body, r#"{comma}{{"object":"embedding","index":{index},"embedding":"#);
+        append_floats(&mut body, &print);
+        body.push('}');
+    }
+    let model = Value::from(prints.model_id()).dump().unwrap_or_default();
+    let _ = write!(body, r#"],"model":{model}}}"#);
+    let embedding_ms = decoded.elapsed().as_secs_f64() * 1000.0;
+    let decode_ms = (decoded - begin).as_secs_f64() * 1000.0;
+    let mut response = HttpResponse::new(200, "OK", body).with_header(
+        "Server-Timing",
+        format!(
+            "decode_audio;dur={}, embedding;dur={}",
+            format_general(decode_ms),
+            format_general(embedding_ms)
+        ),
+    );
+    response.log_details = format!(
+        "model={} inputs={} audio_ms={} embedding_ms={embedding_ms:.6}",
+        prints.model_id(),
+        voices.len(),
+        1000 * samples / u64::from(AUDIO_SAMPLE_RATE)
+    );
+    Ok(response)
+}
+
 /// Who talks in a file, and the names of the channels that are `known`
 /// speakers: those they were learned with, or with a model of speaker prints
 /// those with their voice.
@@ -360,6 +449,7 @@ fn activity_json(activity: &SpeakerActivity, voices: &[(usize, String)], audio_m
 
 pub fn is_known_speakers_api_path(path: &str) -> bool {
     path == DIARIZATIONS_PATH
+        || path == EMBEDDINGS_PATH
         || path.strip_prefix(SETS_PATH).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
@@ -367,6 +457,9 @@ pub fn handle_known_speakers_api_request(
     request: &HttpRequest,
     service: &Arc<AsrService>,
 ) -> Result<HttpResponse> {
+    if request.path == EMBEDDINGS_PATH && request.method == "POST" {
+        return Ok(embed(request, service)?.unwrap_or_else(|refusal| *refusal));
+    }
     if let Err(refusal) = speaker_models(service) {
         return Ok(*refusal);
     }
