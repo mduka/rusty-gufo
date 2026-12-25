@@ -44,7 +44,7 @@ __global__ void HalfToTilesKernel(const std::uint16_t* weights, int rows,
 
 // One wave per 16 weight rows (output columns n) and kTiles tiles of 16
 // activation rows (the group blockIdx.y); the block's four waves share the
-// activations, which they stage block by block of 32 columns in LDS
+// activations, which they stage kAhead blocks of 32 columns at a time in LDS
 // (double-buffered). A (16 x 16) is 16 activation rows, B the 16 weight
 // rows: lane L holds activation row L % 16 and weight row L % 16 with 16
 // consecutive k, replicated in both half-waves; element i of lane L's sums
@@ -55,7 +55,7 @@ __global__ void HalfToTilesKernel(const std::uint16_t* weights, int rows,
 // stores them as float16 (saturated), without accumulation.
 constexpr int kStride = 40;  // halves per LDS row: 32 and padding
 
-template<int kTiles, bool kHalf>
+template<int kTiles, int kAhead, bool kHalf>
 __global__ __launch_bounds__(kWaves * 32) void WmmaKernel(
     const std::uint16_t* x, const std::uint16_t* w, void* y, int rows,
     int in, int out, bool accumulate, float scale, const float* bias,
@@ -64,7 +64,7 @@ __global__ __launch_bounds__(kWaves * 32) void WmmaKernel(
   // Each thread stages kChunks pieces of 16 bytes of a block's activations
   // ([kRows][32] halves = kRows * 4 pieces).
   constexpr int kChunks = (kRows * 4 + kWaves * 32 - 1) / (kWaves * 32);
-  __shared__ __align__(16) std::uint16_t staged[2][kRows * kStride];
+  __shared__ __align__(16) std::uint16_t staged[2][kAhead][kRows * kStride];
   const int lane = threadIdx.x % 32;
   const int tile = static_cast<int>(blockIdx.x) * kWaves + threadIdx.x / 32;
   const bool active = tile < out / 16;
@@ -77,10 +77,10 @@ __global__ __launch_bounds__(kWaves * 32) void WmmaKernel(
       column * 32;
 
   // Each thread's pieces of the activations and the lane's 64 weight bytes
-  // of the next block, requested before this block's products. Without
-  // branches around them the pieces stay in registers: threads beyond the
-  // last piece repeat it (the same bytes to the same place), and the last
-  // block is requested twice.
+  // of the next kAhead blocks, requested together before the products of the
+  // blocks before them. Without branches around them the pieces stay in
+  // registers: threads beyond the last piece repeat it (the same bytes to the
+  // same place), and blocks beyond the last one request it again.
   int piece_offset[kChunks];
   int piece_lds[kChunks];
 #pragma unroll
@@ -92,47 +92,61 @@ __global__ __launch_bounds__(kWaves * 32) void WmmaKernel(
     piece_lds[c] = (piece / 4) * kStride + (piece % 4) * 8;
   }
   const auto* weights4 = reinterpret_cast<const uint4*>(lane_weights);
-  uint4 pieces[kChunks];
-  uint4 next[4];
+  uint4 pieces[kAhead][kChunks];
+  uint4 next[kAhead][4];
+  const auto request = [&](int first) {
+#pragma unroll
+    for (int a = 0; a < kAhead; ++a) {
+      const int block = min(first + a, k_blocks - 1);
+#pragma unroll
+      for (int c = 0; c < kChunks; ++c)
+        pieces[a][c] =
+            *reinterpret_cast<const uint4*>(x + piece_offset[c] + block * 32);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        next[a][i] = weights4[block * (kTileHalves / 8) + i];
+    }
+  };
+  const auto stage = [&](int buffer) {
+#pragma unroll
+    for (int a = 0; a < kAhead; ++a)
+#pragma unroll
+      for (int c = 0; c < kChunks; ++c)
+        *reinterpret_cast<uint4*>(&staged[buffer][a][piece_lds[c]]) =
+            pieces[a][c];
+    __syncthreads();
+  };
 
   Accumulator acc[kTiles];
 #pragma unroll
   for (int t = 0; t < kTiles; ++t)
     acc[t] = Accumulator{};
+  request(0);
+  stage(0);
+  for (int b = 0; b < k_blocks; b += kAhead) {
+    const int buffer = (b / kAhead) & 1;
+    Fragment b0[kAhead], b1[kAhead];
 #pragma unroll
-  for (int c = 0; c < kChunks; ++c)
-    pieces[c] = *reinterpret_cast<const uint4*>(x + piece_offset[c]);
-#pragma unroll
-  for (int i = 0; i < 4; ++i)
-    next[i] = weights4[i];
-#pragma unroll
-  for (int c = 0; c < kChunks; ++c)
-    *reinterpret_cast<uint4*>(&staged[0][piece_lds[c]]) = pieces[c];
-  __syncthreads();
-  for (int b = 0; b < k_blocks; ++b) {
-    const int buffer = b & 1;
-    const Fragment b0 = FromWords(next[0], next[1]);
-    const Fragment b1 = FromWords(next[2], next[3]);
-    const int following = min(b + 1, k_blocks - 1);
-#pragma unroll
-    for (int c = 0; c < kChunks; ++c)
-      pieces[c] =
-          *reinterpret_cast<const uint4*>(x + piece_offset[c] + following * 32);
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-      next[i] = weights4[following * (kTileHalves / 8) + i];
-#pragma unroll
-    for (int t = 0; t < kTiles; ++t) {
-      const std::uint16_t* row = &staged[buffer][(t * 16 + column) * kStride];
-      acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(LoadFragment(row),
-                                                          b0, acc[t]);
-      acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
-          LoadFragment(row + 16), b1, acc[t]);
+    for (int a = 0; a < kAhead; ++a) {
+      b0[a] = FromWords(next[a][0], next[a][1]);
+      b1[a] = FromWords(next[a][2], next[a][3]);
     }
+    request(b + kAhead);
 #pragma unroll
-    for (int c = 0; c < kChunks; ++c)
-      *reinterpret_cast<uint4*>(&staged[buffer ^ 1][piece_lds[c]]) = pieces[c];
-    __syncthreads();
+    for (int a = 0; a < kAhead; ++a) {
+      if (a > 0 && b + a >= k_blocks)
+        break;
+#pragma unroll
+      for (int t = 0; t < kTiles; ++t) {
+        const std::uint16_t* row =
+            &staged[buffer][a][(t * 16 + column) * kStride];
+        acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(LoadFragment(row),
+                                                            b0[a], acc[t]);
+        acc[t] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            LoadFragment(row + 16), b1[a], acc[t]);
+      }
+    }
+    stage(buffer ^ 1);
   }
   if (!active)
     return;
@@ -165,7 +179,7 @@ __global__ __launch_bounds__(kWaves * 32) void WmmaKernel(
   }
 }
 
-template<int kTiles, bool kHalf>
+template<int kTiles, int kAhead, bool kHalf>
 void Launch(const std::uint16_t* x, const std::uint16_t* w, void* y,
             std::size_t rows, std::size_t in, std::size_t out,
             bool accumulate, float scale, const float* bias, bool relu,
@@ -174,7 +188,7 @@ void Launch(const std::uint16_t* x, const std::uint16_t* w, void* y,
   const std::size_t groups = (rows + kTiles * 16 - 1) / (kTiles * 16);
   const dim3 grid(static_cast<unsigned>((tiles + kWaves - 1) / kWaves),
                   static_cast<unsigned>(groups));
-  WmmaKernel<kTiles, kHalf><<<grid, kWaves * 32, 0, stream>>>(
+  WmmaKernel<kTiles, kAhead, kHalf><<<grid, kWaves * 32, 0, stream>>>(
       x, w, y, static_cast<int>(rows), static_cast<int>(in),
       static_cast<int>(out), accumulate, scale, bias, relu);
 }
@@ -197,19 +211,19 @@ bool Dispatch(const std::uint16_t* x, const std::uint16_t* tiles, void* y,
   const std::size_t groups = (row_tiles + per_wave - 1) / per_wave;
   per_wave = (row_tiles + groups - 1) / groups;
   switch (per_wave) {
-#define GUFO_NEMOTRON_ASR_WMMA(n)                                          \
+#define GUFO_NEMOTRON_ASR_WMMA(n, ahead)                                   \
   case n:                                                                  \
-    Launch<n, kHalf>(x, tiles, y, rows, in, out, accumulate, scale, bias,  \
-                     relu, stream);                                        \
+    Launch<n, ahead, kHalf>(x, tiles, y, rows, in, out, accumulate, scale, \
+                            bias, relu, stream);                           \
     return true;
-    GUFO_NEMOTRON_ASR_WMMA(1)
-    GUFO_NEMOTRON_ASR_WMMA(2)
-    GUFO_NEMOTRON_ASR_WMMA(3)
-    GUFO_NEMOTRON_ASR_WMMA(4)
-    GUFO_NEMOTRON_ASR_WMMA(5)
-    GUFO_NEMOTRON_ASR_WMMA(6)
-    GUFO_NEMOTRON_ASR_WMMA(7)
-    GUFO_NEMOTRON_ASR_WMMA(8)
+    GUFO_NEMOTRON_ASR_WMMA(1, 4)
+    GUFO_NEMOTRON_ASR_WMMA(2, 1)
+    GUFO_NEMOTRON_ASR_WMMA(3, 1)
+    GUFO_NEMOTRON_ASR_WMMA(4, 1)
+    GUFO_NEMOTRON_ASR_WMMA(5, 1)
+    GUFO_NEMOTRON_ASR_WMMA(6, 1)
+    GUFO_NEMOTRON_ASR_WMMA(7, 1)
+    GUFO_NEMOTRON_ASR_WMMA(8, 1)
 #undef GUFO_NEMOTRON_ASR_WMMA
     default:
       return false;

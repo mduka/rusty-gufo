@@ -33,6 +33,9 @@ Notable user-facing changes are recorded here. Versions follow
   `POST /v1/audio/embeddings` returns the prints of voices, 192 numbers each,
   to clients that compare them themselves
   ([voice prints](docs/SERVER.md#voice-prints)).
+* Nemotron 3.5 ASR computes its log-mel features in less than half the time,
+  and the matrix products of live transcription wait less for memory; the
+  texts are the same ([times](docs/PERFORMANCE.md#nemotron-35-asr)).
 * A client's WebSocket ping keeps its connection open: realtime and speech
   sessions on which nobody spoke for two minutes were closed with 1001 even
   when the client pinged ([realtime sessions](docs/SERVER.md#other-model-services)).

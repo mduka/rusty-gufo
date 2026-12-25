@@ -80,7 +80,7 @@ names where to look, not a measured gain.
 | Logits written to host-visible memory by a compute-queue kernel (F1) | per-token download | downloads queue behind copy-engine work (snapshots); on ROCm 10.1 they run as copy kernels already | dense Qwen (F1), only where a trace shows the download on the copy engine |
 | One quantized input for every projection of the same rows (F8 step 1) | shared and routed experts | two launchers quantize the same rows | DeepSeek V4 Flash's MoE (own `ds4_mmq` quantizer) |
 | The producing kernel writes the next GEMV's Q8_1 rows (`StoreQ8_1`, F8 step 2) | five producers, 376 kernels fewer per step | a wave holds 32 consecutive values; padded rows get zero blocks; write only when the next projection reads Q8_1 | dense Qwen already fuses norm and SwiGLU quantization (`batched_*_quantize_q8_1`): check its decode trace for standalone `quantize_q8_1`; DeepSeek V4 Flash |
-| Load-first kernels for small grids (F9) | HC combine, HC mix epilogue, small F16 GEMM: 2 to 3.7 times faster | far below bandwidth with few blocks per token; element mapping and sum order stay | decode kernels with a short grid and a loop over K or streams, in every engine |
+| Load-first kernels for small grids (F9) | HC combine, HC mix epilogue, small F16 GEMM: 2 to 3.7 times faster | far below bandwidth with few blocks per token; element mapping and sum order stay | decode kernels with a short grid and a loop over K or streams, in every engine; done in ReDimNet2+ ([2 to 5 times faster](models/redimnet2-plus/EXPERIMENTS.md#kernels-that-waited-for-memory)) and [Nemotron 3.5 ASR](models/nemotron-3.5-asr/EXPERIMENTS.md#asking-for-more-blocks-at-once) |
 
 Bit-exact pitfalls, all met here (details in
 `.agents/skills/optimize-kernel/SKILL.md`):

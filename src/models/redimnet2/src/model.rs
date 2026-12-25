@@ -7,12 +7,10 @@
 //! streams, norms and biases are float32, everything between them float16.
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
 
-use gufo_core::cancellable_gate::CancellableGate;
-use gufo_hip::{DeviceBuffer, DeviceTensor, F16, Launch, Stream};
+use gufo_hip::{DeviceBuffer, DeviceTensor, F16, Stream};
 pub use gufo_nemotron_asr::model::Error;
-use gufo_nemotron_asr::weights::{Uploader, alloc, bytes_of};
+use gufo_nemotron_asr::weights::{Uploader, alloc};
 use gufo_nemotron_asr_kernels as asr;
 use gufo_nemotron_diarization_kernels as diarization;
 use gufo_redimnet2_kernels as k;
@@ -22,7 +20,12 @@ use crate::config::{
     self, COLUMNS, EMBEDDING, FRAME_STEP, HEADS, LAST_BINS, POOL_WIDTH, POOLED_CHANNELS, STAGES,
     STEM, Stage, TAPS,
 };
+use crate::dense::{
+    Affine, Dense, HostLinear, Linear, Result, Source, failed, halve, padded, product, supported,
+    upload,
+};
 use crate::features::{BINS, Features, HOP, SAMPLE_RATE};
+use crate::passes::{Passes, print_of_parts};
 
 /// Dimensions of an attention head's operands; narrower heads are padded.
 const HEAD_DIM: usize = 64;
@@ -52,147 +55,6 @@ const WIDEST: usize = {
     }
     widest
 };
-
-type Result<T> = std::result::Result<T, Error>;
-
-fn failed(message: impl Into<String>) -> Error {
-    Error::Failed(message.into())
-}
-
-fn supported(launch: Launch) -> Result<()> {
-    match launch {
-        Launch::Launched => Ok(()),
-        Launch::Unsupported => Err(failed("unsupported kernel shape")),
-    }
-}
-
-/// The matrix cores take columns in blocks of 32.
-fn padded(width: usize) -> usize {
-    width.next_multiple_of(32)
-}
-
-/// A matrix `[outputs][inputs]` with its bias, on the host.
-struct Dense {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
-    inputs: usize,
-    outputs: usize,
-}
-
-impl Dense {
-    /// The matrix with every output and input moved to where `outputs` and
-    /// `inputs` put it, among zeros.
-    fn placed(
-        &self,
-        (outputs, output): (usize, impl Fn(usize) -> usize),
-        (inputs, input): (usize, impl Fn(usize) -> usize),
-    ) -> Self {
-        let mut weight = vec![0.0; outputs * inputs];
-        let mut bias = vec![0.0; outputs];
-        for (o, row) in self.weight.chunks_exact(self.inputs).enumerate() {
-            let to = output(o);
-            bias[to] = self.bias[o];
-            for (i, &value) in row.iter().enumerate() {
-                weight[to * inputs + input(i)] = value;
-            }
-        }
-        Self { weight, bias, inputs, outputs }
-    }
-
-    /// The matrix with a norm of its outputs: `scale * y + shift`.
-    fn then(mut self, norm: &Affine) -> Self {
-        for (row, scale) in self.weight.chunks_exact_mut(self.inputs).zip(&norm.scale) {
-            row.iter_mut().for_each(|value| *value *= scale);
-        }
-        for ((bias, scale), shift) in self.bias.iter_mut().zip(&norm.scale).zip(&norm.shift) {
-            *bias = *bias * scale + shift;
-        }
-        self
-    }
-
-    /// The matrix with a norm of its inputs: `scale * x + shift`.
-    fn after(mut self, norm: &Affine) -> Self {
-        for (row, bias) in self.weight.chunks_exact_mut(self.inputs).zip(&mut self.bias) {
-            for ((value, scale), shift) in row.iter_mut().zip(&norm.scale).zip(&norm.shift) {
-                *bias += *value * shift;
-                *value *= scale;
-            }
-        }
-        self
-    }
-}
-
-/// A batch norm with its running statistics: `scale * x + shift`.
-struct Affine {
-    scale: Vec<f32>,
-    shift: Vec<f32>,
-}
-
-/// Reads tensors by the names inside the network.
-struct Source {
-    file: Checkpoint,
-}
-
-impl Source {
-    fn values(&self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
-        Ok(self.file.values(&format!("_orig_mod.encoder.model.{name}"), shape)?)
-    }
-
-    /// `name.weight [outputs][inputs]` with `ones` more dimensions of size 1,
-    /// and `name.bias`.
-    fn dense(&self, name: &str, outputs: usize, inputs: usize, ones: usize) -> Result<Dense> {
-        let shape: Vec<usize> =
-            [outputs, inputs].into_iter().chain(std::iter::repeat_n(1, ones)).collect();
-        Ok(Dense {
-            weight: self.values(&format!("{name}.weight"), &shape)?,
-            bias: self.values(&format!("{name}.bias"), &[outputs])?,
-            inputs,
-            outputs,
-        })
-    }
-
-    fn batch_norm(&self, name: &str, width: usize, epsilon: f32) -> Result<Affine> {
-        let part = |part: &str| self.values(&format!("{name}.{part}"), &[width]);
-        let (weight, bias) = (part("weight")?, part("bias")?);
-        let (mean, variance) = (part("running_mean")?, part("running_var")?);
-        let scale: Vec<f32> =
-            weight.iter().zip(&variance).map(|(w, v)| w / (v + epsilon).sqrt()).collect();
-        let shift = bias.iter().zip(&mean).zip(&scale).map(|((b, m), s)| b - m * s).collect();
-        Ok(Affine { scale, shift })
-    }
-
-    /// The softmax over the `sources` a stage sums, for each column.
-    fn shares(&self, name: &str, sources: usize) -> Result<Vec<f32>> {
-        let mut shares = self.values(name, &[1, sources, COLUMNS, 1])?;
-        for column in 0..COLUMNS {
-            let of = |source: usize| source * COLUMNS + column;
-            let best = (0..sources).map(|s| shares[of(s)]).fold(f32::NEG_INFINITY, f32::max);
-            let total: f32 = (0..sources).map(|s| (shares[of(s)] - best).exp()).sum();
-            for source in 0..sources {
-                shares[of(source)] = (shares[of(source)] - best).exp() / total;
-            }
-        }
-        Ok(shares)
-    }
-}
-
-/// A matrix in tiles and its bias.
-struct Linear {
-    tiles: DeviceTensor<F16>,
-    bias: DeviceTensor<f32>,
-    inputs: usize,
-    outputs: usize,
-}
-
-fn upload(load: &mut Uploader<'_>, dense: &Dense) -> Result<Linear> {
-    let Dense { inputs, outputs, .. } = *dense;
-    Ok(Linear {
-        tiles: load.upload_tiles_bytes(&bytes_of(&dense.weight), outputs, inputs)?,
-        bias: load.upload_values(&dense.bias)?,
-        inputs,
-        outputs,
-    })
-}
 
 struct Norm {
     weight: DeviceTensor<f32>,
@@ -234,7 +96,8 @@ struct StageWeights {
     input_channels: usize,
     bins: usize,
     groups: usize,
-    shares: DeviceTensor<f32>,
+    /// The first stage has one source and takes it as it is.
+    shares: Option<DeviceTensor<f32>>,
     patch: DeviceTensor<f32>,
     patch_bias: DeviceTensor<f32>,
     blocks: Vec<Block>,
@@ -269,7 +132,7 @@ struct Weights {
     /// The attention's positions: none.
     rope: DeviceTensor<f32>,
     /// From the pooled moments to the print, on the host.
-    print: Dense,
+    print: HostLinear,
 }
 
 fn load_block(
@@ -314,13 +177,22 @@ fn load_temporal(
         taps,
         weight: load.upload_values(&convolution.weight)?,
         bias: load.upload_values(&convolution.bias)?,
-        mix: upload(load, &square(&mix))?,
+        mix: upload(load, &mix.square())?,
     })
 }
 
-/// A matrix padded with zeros to what the matrix cores take.
-fn square(dense: &Dense) -> Dense {
-    dense.placed((padded(dense.outputs), |o| o), (padded(dense.inputs), |i| i))
+/// The softmax over the `sources` a stage sums, for each column.
+fn load_shares(source: &Source, name: &str, sources: usize) -> Result<Vec<f32>> {
+    let mut shares = source.values(name, &[1, sources, COLUMNS, 1])?;
+    for column in 0..COLUMNS {
+        let of = |source: usize| source * COLUMNS + column;
+        let best = (0..sources).map(|s| shares[of(s)]).fold(f32::NEG_INFINITY, f32::max);
+        let total: f32 = (0..sources).map(|s| (shares[of(s)] - best).exp()).sum();
+        for source in 0..sources {
+            shares[of(source)] = (shares[of(source)] - best).exp() / total;
+        }
+    }
+    Ok(shares)
 }
 
 /// Queries, keys and values as one matrix, `[q heads | k heads | v heads]` of
@@ -401,7 +273,12 @@ fn load_stages(load: &mut Uploader<'_>, source: &Source) -> Result<Vec<StageWeig
         let up = format!("{layer}.feed_forward.intermediate_dense");
         let down = format!("{layer}.feed_forward.output_dense");
         let expand = source.dense(&format!("{time}.exp_dim_conv"), COLUMNS, width, 1)?;
-        let shares = source.shares(&format!("{stage}.0.w"), index + 1)?;
+        let shares = if index == 0 {
+            None
+        } else {
+            let shares = load_shares(source, &format!("{stage}.0.w"), index + 1)?;
+            Some(load.upload_values(&shares)?)
+        };
         let patch = source.values(
             &format!("{stage}.2.weight"),
             &[channels, input_channels / groups, shape.bin_step, frame_step],
@@ -414,19 +291,19 @@ fn load_stages(load: &mut Uploader<'_>, source: &Source) -> Result<Vec<StageWeig
             input_channels,
             bins,
             groups,
-            shares: load.upload_values(&shares)?,
+            shares,
             patch: load.upload_values(&patch)?,
             patch_bias: load.upload_values(&patch_bias)?,
             blocks,
             shrink,
-            reduce: upload(load, &square(&reduce))?,
+            reduce: upload(load, &reduce.square())?,
             reduce_norm: load_norm(load, source, &format!("{time}.red_dim_conv.1"), width)?,
             temporal,
             qkv,
             attention,
             attention_norm: load_norm(load, source, &format!("{layer}.layer_norm"), width)?,
-            up: upload(load, &square(&source.dense(&up, width, width, 0)?))?,
-            down: upload(load, &square(&source.dense(&down, width, width, 0)?))?,
+            up: upload(load, &source.dense(&up, width, width, 0)?.square())?,
+            down: upload(load, &source.dense(&down, width, width, 0)?.square())?,
             down_norm: load_norm(load, source, &format!("{layer}.final_layer_norm"), width)?,
             expand: upload(load, &expand.placed((COLUMNS, |o| o), (stride, |i| i)))?,
         });
@@ -435,7 +312,8 @@ fn load_stages(load: &mut Uploader<'_>, source: &Source) -> Result<Vec<StageWeig
 }
 
 fn load_weights(root: &Path, stream: &Stream) -> Result<Weights> {
-    let source = Source { file: Checkpoint::open(&root.join(config::WEIGHTS))? };
+    let source =
+        Source::new(Checkpoint::open(&root.join(config::WEIGHTS))?, "_orig_mod.encoder.model.");
     let load = &mut Uploader::new(stream);
     let stages = load_stages(load, &source)?;
     let mut shifts = vec![0u32];
@@ -445,14 +323,8 @@ fn load_weights(root: &Path, stream: &Stream) -> Result<Weights> {
     let ours = |theirs: usize| theirs % LAST_BINS * POOLED_CHANNELS + theirs / LAST_BINS;
     let pool = source.dense("pool.linear1", POOL_WIDTH, 3 * POOLED, 1)?;
     // Its inputs: the frame, then the means and deviations of all frames.
-    let part = |begin: usize, len: usize, bias: Vec<f32>| {
-        let rows = pool.weight.as_chunks::<{ 3 * POOLED }>().0.iter();
-        let weight = rows.flat_map(|row| &row[begin..begin + len]).copied().collect();
-        Dense { weight, bias, inputs: len, outputs: POOL_WIDTH }
-    };
+    let (pool_in, pool_context) = pool.split(POOLED);
     let moment = |i: usize| i / POOLED * POOLED + ours(i % POOLED);
-    let pool_in = part(0, POOLED, vec![0.0; POOL_WIDTH]);
-    let pool_context = part(POOLED, 2 * POOLED, pool.bias.clone());
     let pool_out = source.dense("pool.linear2", POOLED, POOL_WIDTH, 1)?;
     let norm = source.batch_norm("bn", 2 * POOLED, 1e-5)?;
     let print = source.dense("linear", EMBEDDING, 2 * POOLED, 0)?.after(&norm);
@@ -469,7 +341,7 @@ fn load_weights(root: &Path, stream: &Stream) -> Result<Weights> {
         stem_bias: load.upload_values(&source.values("backbone.stem.0.bias", &[STEM])?)?,
         stem_norm: load_norm(load, &source, "backbone.stem.1", STEM)?,
         stages,
-        shares: load.upload_values(&source.shares("backbone.fin_wght1d.w", SOURCES)?)?,
+        shares: load.upload_values(&load_shares(&source, "backbone.fin_wght1d.w", SOURCES)?)?,
         head: upload(load, &source.dense("backbone.head", POOLED_CHANNELS, channels, 2)?)?,
         pool_in: upload(load, &pool_in.placed((POOL_WIDTH, |o| o), (POOLED, ours)))?,
         pool_context: upload(
@@ -479,9 +351,9 @@ fn load_weights(root: &Path, stream: &Stream) -> Result<Weights> {
         pool_out: upload(load, &pool_out.placed((POOLED, ours), (POOL_WIDTH, |i| i)))?,
         shifts: shift_buffer.freeze(stream)?,
         rope: load.upload_values(&rope)?,
-        print: print.placed((EMBEDDING, |o| o), (2 * POOLED, moment)),
+        print: HostLinear::new(&print.placed((EMBEDDING, |o| o), (2 * POOLED, moment))),
     };
-    source.file.release_pages();
+    source.release_pages();
     Ok(weights)
 }
 
@@ -504,42 +376,6 @@ struct PassDevice {
     v: DeviceBuffer<F16>,
     moments: DeviceBuffer<f32>,
     stream: Stream,
-}
-
-/// `$y[rows][outputs] = $x Wᵀ + bias` in float32, plus `$y` with `add`, then
-/// ReLU with `relu`.
-fn product(
-    stream: &Stream,
-    x: &DeviceBuffer<F16>,
-    weights: &Linear,
-    y: &mut DeviceBuffer<f32>,
-    rows: usize,
-    add: bool,
-    relu: bool,
-) -> Result<()> {
-    supported(asr::wmma_linear(
-        stream,
-        x.slice(0..rows * weights.inputs),
-        weights.tiles.view(),
-        y.slice_mut(0..rows * weights.outputs),
-        rows,
-        weights.inputs,
-        weights.outputs,
-        add,
-        1.0,
-        Some(weights.bias.view()),
-        relu,
-    )?)
-}
-
-/// `to = from` as float16 over `len` elements.
-fn halve(
-    stream: &Stream,
-    from: &DeviceBuffer<f32>,
-    to: &mut DeviceBuffer<F16>,
-    len: usize,
-) -> Result<()> {
-    Ok(asr::to_half(stream, from.slice(0..len), to.slice_mut(0..len), len)?)
 }
 
 fn normalize(
@@ -584,7 +420,7 @@ impl PassDevice {
         count: usize,
         t: usize,
     ) -> Result<()> {
-        k::aggregate(
+        supported(k::aggregate(
             &self.stream,
             self.sources.slice(0..count * t * COLUMNS),
             shares.view(),
@@ -593,8 +429,7 @@ impl PassDevice {
             count,
             t,
             COLUMNS,
-        )?;
-        Ok(())
+        )?)
     }
 
     /// `x` becomes the source `index` of passes over `t` frames.
@@ -734,12 +569,17 @@ impl PassDevice {
         normalize(&self.stream, &mut self.x, &w.stem_norm, t * BINS, STEM)?;
         self.keep(0, t, t)?;
         for (index, stage) in w.stages.iter().enumerate() {
-            self.aggregate(w, &stage.shares, index + 1, t)?;
+            let input = if let Some(shares) = &stage.shares {
+                self.aggregate(w, shares, index + 1, t)?;
+                &self.b
+            } else {
+                &self.sources
+            };
             let rows = t / stage.frame_step;
             let channels = stage.shape.channels;
             k::patch(
                 &self.stream,
-                self.b.slice(0..t * COLUMNS),
+                input.slice(0..t * COLUMNS),
                 stage.patch.view(),
                 stage.patch_bias.view(),
                 self.x.slice_mut(0..rows * stage.bins * channels),
@@ -798,21 +638,7 @@ impl PassDevice {
 pub struct Model {
     features: Features,
     weights: Weights,
-    /// The buffers of the one pass that computes at a time, as long as the
-    /// longest part so far; `None` before the first pass, during one and
-    /// after a failed one.
-    device: Mutex<Option<PassDevice>>,
-    /// Passes compute in the order callers ask.
-    gate: CancellableGate,
-}
-
-/// `values` scaled to length 1.
-fn unit(mut values: Vec<f32>) -> Vec<f32> {
-    let length = values.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if length > 0.0 {
-        values.iter_mut().for_each(|value| *value /= length);
-    }
-    values
+    passes: Passes<PassDevice>,
 }
 
 impl Model {
@@ -824,16 +650,7 @@ impl Model {
     fn load_inner(root: &Path) -> Result<Self> {
         config::check_directory(root)?;
         let weights = load_weights(root, &Stream::new()?)?;
-        Ok(Self {
-            features: Features::default(),
-            weights,
-            device: Mutex::new(None),
-            gate: CancellableGate::default(),
-        })
-    }
-
-    fn device(&self) -> MutexGuard<'_, Option<PassDevice>> {
-        self.device.lock().unwrap_or_else(|e| e.into_inner())
+        Ok(Self { features: Features::default(), weights, passes: Passes::default() })
     }
 
     /// The print of the voice in 16 kHz samples, of length 1. The cosine of
@@ -841,21 +658,7 @@ impl Model {
     /// repeated up to there; a recording over ten seconds is heard in parts
     /// of equal length, whose prints are averaged.
     pub fn print(&self, samples: &[f32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
-        if samples.is_empty() {
-            return Err(failed("no audio"));
-        }
-        if samples.len() < SHORTEST {
-            let repeated: Vec<f32> = samples.iter().copied().cycle().take(SHORTEST).collect();
-            return self.part(&repeated, cancelled).map(unit);
-        }
-        let parts = samples.len().div_ceil(LONGEST);
-        let mut sum = vec![0.0f32; EMBEDDING];
-        for part in 0..parts {
-            let at = |part: usize| samples.len() * part / parts;
-            let print = unit(self.part(&samples[at(part)..at(part + 1)], cancelled)?);
-            sum.iter_mut().zip(print).for_each(|(sum, value)| *sum += value);
-        }
-        Ok(unit(sum))
+        print_of_parts(samples, SHORTEST, LONGEST, |part| self.part(part, cancelled))
     }
 
     /// The network's output for two to ten seconds, as the reference gives
@@ -867,28 +670,12 @@ impl Model {
             return Err(failed("a part is between 0.05 and 10 seconds long"));
         }
         mel.truncate(frames * BINS);
-        let _lease = match self.gate.acquire(cancelled) {
-            Ok(lease) => lease,
-            Err(_) if cancelled() => return Err(Error::Cancelled),
-            Err(error) => return Err(failed(error)),
-        };
-        // After a failure the stream may be broken: the buffers are dropped.
-        let taken = self.device().take().filter(|device| device.frames >= frames);
-        let mut device = match taken {
-            Some(device) => device,
-            None => PassDevice::new(frames)?,
-        };
-        let moments = device.run(&self.weights, &mel)?;
-        *self.device() = Some(device);
-
-        let print = &self.weights.print;
-        let rows = print.weight.chunks_exact(print.inputs).zip(&print.bias);
-        let print: Vec<f32> = rows
-            .map(|(row, bias)| row.iter().zip(&moments).map(|(w, x)| w * x).sum::<f32>() + bias)
-            .collect();
-        if print.iter().any(|value| !value.is_finite()) {
-            return Err(failed("the model produced values that are not finite"));
-        }
-        Ok(print)
+        let moments = self.passes.run(
+            cancelled,
+            |device| device.frames >= frames,
+            || PassDevice::new(frames),
+            |device| device.run(&self.weights, &mel),
+        )?;
+        self.weights.print.apply(&moments)
     }
 }

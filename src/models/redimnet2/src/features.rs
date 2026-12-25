@@ -5,7 +5,7 @@
 
 use std::f64::consts::PI;
 
-use gufo_nemotron_asr::features::PowerSpectrum;
+use gufo_nemotron_asr::features::{LANES, PowerSpectrum, filtered};
 
 /// Samples per second.
 pub const SAMPLE_RATE: usize = 16_000;
@@ -92,25 +92,27 @@ impl Features {
             previous = sample;
         }
         let mut transform = PowerSpectrum::new(FFT);
-        let mut power = [0.0f32; SPECTRUM + 1];
-        let mut mel = Vec::with_capacity(count * BINS);
-        for frame in 0..count {
-            let signal = &signal[frame * HOP..][..WINDOW];
-            let windowed = signal.as_chunks::<2>().0.iter().zip(self.window.as_chunks::<2>().0);
-            let pairs = windowed.map(|(pair, window)| {
-                [f64::from(pair[0] * window[0]), f64::from(pair[1] * window[1])]
+        let mut power = [[0.0f32; LANES]; SPECTRUM + 1];
+        let mut mel = vec![0.0f32; count * BINS];
+        for (first, rows) in (0..).step_by(LANES).zip(mel.chunks_mut(LANES * BINS)) {
+            // Lanes without a frame repeat the last one.
+            let signals: [&[f32]; LANES] = std::array::from_fn(|lane| {
+                &signal[(first + lane).min(count - 1) * HOP..][..WINDOW]
             });
-            let zeros = std::iter::repeat_n([0.0; 2], (FFT - WINDOW) / 2);
-            transform.compute(pairs.chain(zeros), &mut power);
-            power.iter_mut().for_each(|power| *power = power.clamp(FLOOR, CEILING));
-            mel.extend(self.filters.iter().map(|(first, weights)| {
-                let sum: f32 = weights
-                    .iter()
-                    .zip(&power[*first..])
-                    .map(|(weight, power)| weight * power)
-                    .sum();
-                (sum.clamp(FLOOR, CEILING) + FLOOR).ln()
-            }));
+            let windowed = |lane: usize, i: usize| {
+                if i < WINDOW { f64::from(signals[lane][i] * self.window[i]) } else { 0.0 }
+            };
+            transform.compute(windowed, &mut power);
+            power
+                .as_flattened_mut()
+                .iter_mut()
+                .for_each(|power| *power = power.clamp(FLOOR, CEILING));
+            for (bin, (first, weights)) in self.filters.iter().enumerate() {
+                let sums = filtered(weights, &power[*first..]);
+                for (row, sum) in rows.as_chunks_mut::<BINS>().0.iter_mut().zip(sums) {
+                    row[bin] = (sum.clamp(FLOOR, CEILING) + FLOOR).ln();
+                }
+            }
         }
         let mut means = [0.0f64; BINS];
         for row in mel.as_chunks::<BINS>().0 {

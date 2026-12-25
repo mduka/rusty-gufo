@@ -21,6 +21,38 @@ checks and compute the same products and sums in the same order: the
 frames stay bit-identical to C++'s. The features then took 66 ms alone and
 10 to 12 % less than C++ at the same position in an alternating round.
 
+The transform now takes four frames at once, one in each lane of an AVX2
+register (December 25, 2026): the same operations per frame, so the frames
+stay bit-identical. Lanes without a frame repeat the last one, so a stream
+that brings frames one by one takes longer:
+
+| Samples pushed at once | Before | After |
+| --- | --- | --- |
+| 160, one frame | 2.05 µs a frame | 2.9 µs |
+| 320 | 2.05 µs | 1.5 µs |
+| 1280, the shortest live delay | 2.04 µs | 0.78 µs |
+| 160,000 | 2.04 µs | 0.87 µs |
+
+## Asking for more blocks at once
+
+December 25, 2026. A matrix product stages its inputs in blocks of 32 columns
+and asked for the next block during the products of the current one. With at
+most 16 rows, as in live transcription, a wave has little to compute and
+waited for memory at every block. It now asks for four blocks at once; sums
+and outputs are the same bits. Weights rotated through 64 MB:
+
+| Rows, inputs -> outputs | 1 block (before) | 2 | 4 | 8 |
+| --- | --- | --- | --- | --- |
+| 1, 1024 -> 4096 | 57 µs | 54 µs | **45 µs** | 55 µs |
+| 14, 4096 -> 1024 | 69 µs | 49 µs | **41 µs** | 48 µs |
+| 14, 1024 -> 3072 | 44 µs | 42 µs | **34 µs** | 40 µs |
+| 100, 1024 -> 1024 | **18 µs** | 17 µs | 16 µs | 30 µs |
+| 140, 1024 -> 4096 | **72 µs** | 92 µs | 84 µs | |
+| 300, 1024 -> 1024 | **28 µs** | 30 µs | 38 µs | |
+
+Waves with more than 16 rows keep one block: they have enough to compute, and
+more blocks only cost registers.
+
 ## Not tried yet
 
 - Live transcription and its lookahead-6 passes, once the server has a live

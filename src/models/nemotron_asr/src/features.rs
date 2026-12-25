@@ -76,43 +76,58 @@ fn mel_filters(rate: usize, n_fft: usize, bins: usize) -> Vec<f32> {
     filters
 }
 
-/// A complex float64 with the arithmetic of libstdc++'s `std::complex`
+/// Frames transformed side by side: the lanes of a vector register, each with
+/// the arithmetic of a transform alone.
+pub const LANES: usize = 4;
+
+/// A float64 of every frame.
+type Lanes = [f64; LANES];
+
+fn each(value: impl Fn(usize) -> f64) -> Lanes {
+    std::array::from_fn(value)
+}
+
+/// Complex float64s with the arithmetic of libstdc++'s `std::complex`
 /// for finite values (no fused operations, as GCC builds the extension).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Complex {
-    re: f64,
-    im: f64,
+    re: Lanes,
+    im: Lanes,
 }
 
 impl Complex {
-    const fn new(re: f64, im: f64) -> Self {
-        Self { re, im }
+    /// The same number in every lane.
+    fn all([re, im]: [f64; 2]) -> Self {
+        Self { re: [re; LANES], im: [im; LANES] }
     }
 
     fn add(self, other: Self) -> Self {
-        Self::new(self.re + other.re, self.im + other.im)
+        Self { re: each(|l| self.re[l] + other.re[l]), im: each(|l| self.im[l] + other.im[l]) }
     }
 
     fn sub(self, other: Self) -> Self {
-        Self::new(self.re - other.re, self.im - other.im)
+        Self { re: each(|l| self.re[l] - other.re[l]), im: each(|l| self.im[l] - other.im[l]) }
     }
 
     /// (a + bi)(c + di) = (ac - bd) + (ad + bc)i.
     fn mul(self, other: Self) -> Self {
-        Self::new(self.re * other.re - self.im * other.im, self.re * other.im + self.im * other.re)
+        Self {
+            re: each(|l| self.re[l] * other.re[l] - self.im[l] * other.im[l]),
+            im: each(|l| self.re[l] * other.im[l] + self.im[l] * other.re[l]),
+        }
     }
 
     fn scale(self, factor: f64) -> Self {
-        Self::new(self.re * factor, self.im * factor)
+        Self { re: self.re.map(|re| re * factor), im: self.im.map(|im| im * factor) }
     }
 
     fn conj(self) -> Self {
-        Self::new(self.re, -self.im)
+        Self { re: self.re, im: self.im.map(|im| -im) }
     }
 
     /// `std::norm`: re² + im².
-    fn norm(self) -> f64 {
-        self.re * self.re + self.im * self.im
+    fn norm(self) -> Lanes {
+        each(|l| self.re[l] * self.re[l] + self.im[l] * self.im[l])
     }
 }
 
@@ -121,7 +136,7 @@ impl Complex {
 #[derive(Debug, Clone)]
 pub struct PowerSpectrum {
     /// e^(-2 pi i k / n).
-    twiddles: Vec<Complex>,
+    twiddles: Vec<[f64; 2]>,
     /// Bit reversal of n / 2 points.
     reversal: Vec<usize>,
     fft: Vec<Complex>,
@@ -134,7 +149,7 @@ impl PowerSpectrum {
         let twiddles = (0..n / 2)
             .map(|k| {
                 let theta = -2.0 * PI * k as f64 / n as f64;
-                Complex::new(theta.cos(), theta.sin())
+                [theta.cos(), theta.sin()]
             })
             .collect();
         // The real transform of n samples is a complex one of n / 2.
@@ -155,13 +170,19 @@ impl PowerSpectrum {
         Self { twiddles, reversal, fft: vec![Complex::default(); half] }
     }
 
-    /// `power[k]` = |X\[k\]|² for k = 0..=n / 2 of the samples, which come as
-    /// n / 2 pairs of neighbours.
-    pub fn compute(&mut self, pairs: impl Iterator<Item = [f64; 2]>, power: &mut [f32]) {
+    /// `power[k][l]` = |X\[k\]|² for k = 0..=n / 2 of the n samples
+    /// `sample(l, i)` of each lane's frame.
+    pub fn compute(&mut self, sample: impl Fn(usize, usize) -> f64, power: &mut [[f32; LANES]]) {
         // Even samples as real parts, odd ones as imaginary parts.
-        for ([re, im], &slot) in pairs.zip(&self.reversal) {
-            self.fft[slot] = Complex::new(re, im);
+        for (i, &slot) in self.reversal.iter().enumerate() {
+            self.fft[slot] =
+                Complex { re: each(|l| sample(l, 2 * i)), im: each(|l| sample(l, 2 * i + 1)) };
         }
+        self.transform(power);
+    }
+
+    /// The powers of the frames in `fft`, whose samples are in reversed order.
+    fn transform(&mut self, power: &mut [[f32; LANES]]) {
         // Radix-2 butterflies over slices: the same products and sums, in
         // the same order, as the indexed loops of C++.
         let half = self.fft.len();
@@ -171,10 +192,10 @@ impl PowerSpectrum {
             let stride = 2 * half / size;
             for block in self.fft.chunks_exact_mut(size) {
                 let (low, high) = block.split_at_mut(size / 2);
-                for ((a, b), twiddle) in
+                for ((a, b), &twiddle) in
                     low.iter_mut().zip(high.iter_mut()).zip(twiddles.iter().step_by(stride))
                 {
-                    let t = twiddle.mul(*b);
+                    let t = Complex::all(twiddle).mul(*b);
                     *b = a.sub(t);
                     *a = a.add(t);
                 }
@@ -187,11 +208,21 @@ impl PowerSpectrum {
             let z = self.fft[k % half];
             let mirror = self.fft[(half - k) % half].conj();
             let even = z.add(mirror).scale(0.5);
-            let odd = Complex::new(0.0, -0.5).mul(z.sub(mirror));
-            let turn = if k < half { self.twiddles[k] } else { Complex::new(-1.0, 0.0) };
-            *power = even.add(turn.mul(odd)).norm() as f32;
+            let odd = Complex::all([0.0, -0.5]).mul(z.sub(mirror));
+            let turn = if k < half { self.twiddles[k] } else { [-1.0, 0.0] };
+            *power = even.add(Complex::all(turn).mul(odd)).norm().map(|norm| norm as f32);
         }
     }
+}
+
+/// The sums of a filter's `weights` times the powers from its first bin on,
+/// for every lane.
+pub fn filtered(weights: &[f32], power: &[[f32; LANES]]) -> [f32; LANES] {
+    let mut sums = [0.0f32; LANES];
+    for (weight, power) in weights.iter().zip(power) {
+        sums.iter_mut().zip(power).for_each(|(sum, power)| *sum += weight * power);
+    }
+    sums
 }
 
 /// The incremental log-mel front end (`FeatureStream`).
@@ -208,12 +239,11 @@ pub struct FeatureStream {
     filter_begin: Vec<usize>,
     filter_end: Vec<usize>,
     transform: PowerSpectrum,
-    power: Vec<f32>,
-    /// Pre-emphasized signal from absolute sample `base` on.
+    power: Vec<[f32; LANES]>,
+    /// n_fft / 2 zeros, so that the first frame is centered at the signal's
+    /// begin, and the pre-emphasized signal, from position `base` on.
     signal: Vec<f32>,
     base: usize,
-    /// Emphasized samples so far, silence included.
-    length: usize,
     pushed: usize,
     frames: usize,
     previous: f32,
@@ -260,10 +290,9 @@ impl FeatureStream {
             filter_begin,
             filter_end,
             transform: PowerSpectrum::new(n),
-            power: vec![0.0; spectrum],
-            signal: Vec::new(),
+            power: vec![[0.0; LANES]; spectrum],
+            signal: vec![0.0; n / 2],
             base: 0,
-            length: 0,
             pushed: 0,
             frames: 0,
             previous: 0.0,
@@ -274,30 +303,26 @@ impl FeatureStream {
     /// Forgets the signal: the stream starts a new one (`Reset`).
     pub fn reset(&mut self) {
         self.signal.clear();
+        self.signal.resize(self.config.n_fft / 2, 0.0);
         self.base = 0;
-        self.length = 0;
         self.pushed = 0;
         self.frames = 0;
         self.previous = 0.0;
         self.started = false;
     }
 
-    fn append(&mut self, emphasized: f32) {
-        self.signal.push(emphasized);
-        self.length += 1;
-    }
-
     /// Appends 16 kHz samples; completed frames are appended to `frames`
     /// (`[frames][mel_bins]`) (`Push`).
     pub fn push(&mut self, samples: &[f32], frames: &mut Vec<f32>) {
         let coefficient = self.config.preemphasis as f32;
-        for &sample in samples {
-            let emphasized =
-                if self.started { sample - coefficient * self.previous } else { sample };
-            self.append(emphasized);
-            self.previous = sample;
-            self.started = true;
-        }
+        let (Some(&first), Some(&last)) = (samples.first(), samples.last()) else {
+            return;
+        };
+        let before = if self.started { coefficient * self.previous } else { 0.0 };
+        self.signal.push(first - before);
+        self.signal.extend(samples.windows(2).map(|pair| pair[1] - coefficient * pair[0]));
+        self.previous = last;
+        self.started = true;
         self.pushed += samples.len();
         self.emit(frames);
     }
@@ -306,71 +331,54 @@ impl FeatureStream {
     /// a centered STFT pads) until `total` frames exist; the new frames are
     /// appended to `frames`.
     pub fn flush(&mut self, total: usize, frames: &mut Vec<f32>) {
-        let half = self.config.n_fft / 2;
         if self.frames >= total {
             return;
         }
         // Zeros until frame `total - 1` is complete.
-        let needed = (total - 1) * self.config.hop + half;
-        while self.length < needed {
-            self.append(0.0);
+        let needed = (total - 1) * self.config.hop + self.config.n_fft - self.base;
+        if self.signal.len() < needed {
+            self.signal.resize(needed, 0.0);
         }
         self.emit(frames);
     }
 
     fn emit(&mut self, frames: &mut Vec<f32>) {
-        let half = self.config.n_fft / 2;
-        while self.length >= self.frames * self.config.hop + half {
-            let at = frames.len();
-            frames.resize(at + self.bins, 0.0);
-            self.frame(self.frames, &mut frames[at..]);
-            self.frames += 1;
+        let FeatureConfig { hop, n_fft, .. } = self.config;
+        let end = self.base + self.signal.len();
+        let complete = end.checked_sub(n_fft).map_or(0, |last| last / hop + 1);
+        while self.frames < complete {
+            let count = LANES.min(complete - self.frames);
+            self.transform(count, frames);
+            self.frames += count;
         }
         // Keep the samples later frames still read.
-        let first = self.frames * self.config.hop;
-        let keep_from = first.saturating_sub(half);
+        let keep_from = self.frames * hop;
         if keep_from > self.base + 4096 {
             self.signal.drain(..keep_from - self.base);
             self.base = keep_from;
         }
     }
 
-    fn frame(&mut self, index: usize, out: &mut [f32]) {
-        let n = self.config.n_fft;
-        let half = n / 2;
-        // Window start in the centered signal: index * hop - n_fft / 2.
-        let start = (index * self.config.hop) as isize - half as isize;
+    /// Appends the next `count` frames, at most [`LANES`].
+    fn transform(&mut self, count: usize, frames: &mut Vec<f32>) {
+        let FeatureConfig { hop, n_fft, .. } = self.config;
+        // Lanes without a frame repeat the last one.
+        let signals: [&[f32]; LANES] = std::array::from_fn(|lane| {
+            &self.signal[(self.frames + lane.min(count - 1)) * hop - self.base..][..n_fft]
+        });
         // Samples are widened after the float32 product with the window.
-        // Frames inside the signal read it as one slice; the edges sample by
-        // sample, zeros beyond them.
-        let (signal, window) = (&self.signal, &self.window);
-        if start >= 0 && start as usize + n <= self.length {
-            let from = start as usize - self.base;
-            let pairs = signal[from..from + n].as_chunks::<2>().0.iter();
-            let pairs = pairs.zip(window.as_chunks::<2>().0).map(|(pair, window)| {
-                [f64::from(pair[0] * window[0]), f64::from(pair[1] * window[1])]
-            });
-            self.transform.compute(pairs, &mut self.power);
-        } else {
-            let (length, base) = (self.length as isize, self.base);
-            let windowed = |i: usize| {
-                let at = start + i as isize;
-                let inside = (0..length).contains(&at);
-                let sample = if inside { signal[at as usize - base] } else { 0.0 };
-                f64::from(sample * window[i])
-            };
-            let pairs = (0..half).map(|i| [windowed(2 * i), windowed(2 * i + 1)]);
-            self.transform.compute(pairs, &mut self.power);
-        }
-        for (m, value) in out.iter_mut().enumerate().take(self.bins) {
+        let window = &self.window[..n_fft];
+        self.transform.compute(|lane, i| f64::from(signals[lane][i] * window[i]), &mut self.power);
+        let at = frames.len();
+        frames.resize(at + count * self.bins, 0.0);
+        for m in 0..self.bins {
             // Zero filter weights add exact zeros: skip them.
-            let filter = &self.filters[m * self.spectrum..(m + 1) * self.spectrum];
             let columns = self.filter_begin[m]..self.filter_end[m];
-            let mut sum = 0.0f32;
-            for (weight, power) in filter[columns.clone()].iter().zip(&self.power[columns]) {
-                sum += weight * power;
+            let filter = &self.filters[m * self.spectrum..][columns.clone()];
+            let sums = filtered(filter, &self.power[columns]);
+            for (lane, sum) in sums.into_iter().enumerate().take(count) {
+                frames[at + lane * self.bins + m] = (sum + LOG_GUARD).ln();
             }
-            *value = (sum + LOG_GUARD).ln();
         }
     }
 

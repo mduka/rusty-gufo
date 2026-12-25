@@ -67,7 +67,45 @@ less than half a second is therefore not made. A voice is learned as the mean
 of one print per recording; one print of the joined recordings and the mean
 over windows of 3 or 6 s were no better.
 
+## Kernels that waited for memory
+
+December 25, 2026. A profile of 3 s of audio: 7.9 ms on the GPU, 39 % of it in
+the depthwise convolutions, though their data needs less than half that time
+at 240 GB/s. A block of threads computed one cell, so every value was read
+nine times and every weight once per cell, and most threads waited. The new
+kernels ask for all they need before the first sum and share it between
+neighbours; every sum keeps its order, and the outputs are the same bits. Old
+and new kernels on the same random data, 296 frames:
+
+| Kernel | Change | Before | After |
+| --- | --- | --- | --- |
+| Depthwise convolution, 72 bins x 192 channels | A block per 9 bins of a frame | 208 µs | 101 µs |
+| The same with scaled float16 input | The same | 177 µs | 44 µs |
+| Patches, 72 x 192 | A block per 9 patches of a row | 126 µs | 25 µs |
+| Sum of 7 sources | Pairs of columns, 4 rows a block, all sources asked for at once | 83 µs | 23 µs |
+| Means and deviations over time | 16 rows asked for at once | 95 µs | 24 µs |
+| Attentive pooling | The same | 102 µs | 36 µs |
+| Matrix product 4608 -> 192 of 74 rows | 4 blocks of columns asked for at once | 48 µs | 22 µs |
+
+The last one is Nemotron 3.5 ASR's kernel for few rows
+([its experiments](../nemotron-3.5-asr/EXPERIMENTS.md#asking-for-more-blocks-at-once)).
+The first stage has one source and now takes it as it is. On the CPU, the
+spectra of four frames are computed side by side (2.4 times faster) and the
+last matrix sums all outputs side by side (9 times). A print of 3 s takes 5.7
+instead of 9.2 ms.
+
+Beside Qwen4 35B-A3B writing text, a diarization with prints takes 47, 58 and
+75 ms for clips of 1.5, 3 and 6 s, and 61, 76 and 114 ms with the old kernels:
+medians of 30 rounds in turn. An earlier comparison, with nine processes on
+the GPU, ended after four rounds because it stopped answering: more than twice
+what it holds ([limit](../../../SERVER.md#hardware-compute-queues)). With three
+processes, 2122 requests in a minute beside the text model all succeeded.
+
 ## Not tried yet
+
+- A depthwise convolution inside the matrix product behind it, which would
+  save writing and reading its output: for 3 s of audio a third of the memory
+  traffic of the residual blocks, which now take most of the time.
 
 - Letters by the voice too, so that a stranger who comes back after many
   others keeps their letter.

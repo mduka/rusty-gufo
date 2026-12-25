@@ -41,8 +41,8 @@ probes = [{ frames = 12, bins = 72, channels = 64 }, { frames = 1, bins = 1, cha
 [[launcher]]
 name = "aggregate"
 cpp = "Aggregate"
-returns = "void"
-doc = "`y[r][c]` = the sum over i of `weights[i][c] * sources[i][r >> shifts[i]][c]`: source i lies at `i * rows * columns` and has a row per `2^shifts[i]` rows."
+returns = "supported"
+doc = "`y[r][c]` = the sum over i of `weights[i][c] * sources[i][r >> shifts[i]][c]`: source i lies at `i * rows * columns` and has a row per `2^shifts[i]` rows. Unsupported (nothing launched) unless there are 2 to 7 sources and an even number of columns."
 params = [
   { name = "sources", kind = "in", elem = "f16", len = "count * rows * columns" },
   { name = "weights", kind = "in", elem = "f32", len = "count * columns" },
@@ -53,8 +53,9 @@ params = [
   { name = "rows", kind = "scalar", type = "usize" },
   { name = "columns", kind = "scalar", type = "usize" },
 ]
-requires = ["count <= 2147483647"]
-probes = [{ count = 7, rows = 12, columns = 4608 }, { count = 1, rows = 3, columns = 5 }, { count = 2, rows = 0, columns = 5 }]
+# The launch grid's second dimension holds groups of 4 rows.
+requires = ["count <= 7", "rows <= 1073741823"]
+probes = [{ count = 7, rows = 14, columns = 4608 }, { count = 2, rows = 1, columns = 2 }, { count = 3, rows = 0, columns = 6 }]
 
 [[launcher]]
 name = "patch"
@@ -86,6 +87,7 @@ requires = [
 probes = [
   { frames = 12, bins = 72, channels = 64, out = 256, bin_step = 2, frame_step = 1, groups = 64 },
   { frames = 12, bins = 18, channels = 256, out = 192, bin_step = 1, frame_step = 4, groups = 64 },
+  { frames = 2, bins = 11, channels = 8, out = 16, bin_step = 1, frame_step = 1, groups = 8 },
   { frames = 0, bins = 18, channels = 8, out = 8, bin_step = 1, frame_step = 4, groups = 8 },
 ]
 

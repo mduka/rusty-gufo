@@ -128,11 +128,11 @@ Nemotron 3.5 ASR Streaming 0.6B transcribes uploads at its widest lookahead
 
 | Recording | Whole request | Faster than real time |
 | --- | --- | --- |
-| 10.08 s, English | 25 ms | 403 times |
-| 308.7 s, English and German | 0.56 s | 551 times |
+| 10.08 s, English | 23 ms | 434 times |
+| 308.7 s, English and German | 0.55 s | 565 times |
 
-Of the long recording's time, the encoder takes 279 ms, the RNN-T decoder
-163 ms and the log-mel features 79 ms.
+Of the long recording's time, the encoder takes 329 ms, the RNN-T decoder
+159 ms and the log-mel features 37 ms.
 
 ## Nemotron 3 Diarization
 
@@ -163,17 +163,19 @@ transcript (medians):
 
 ## ReDimNet2+
 
-A print takes 6 ms for up to 2 s of speech, 9 ms for 3 s, 20 ms for 6 s and
-35 ms for 10 s, and the model 28 MB of GPU memory. `POST
+A print takes 4 ms for up to 2 s of speech, 6 ms for 3 s, 12 ms for 6 s and
+26 ms for 10 s, and the model 28 MB of GPU memory. `POST
 /v1/audio/diarizations` with three known speakers and a clip of one voice,
-timed at the client (medians), beside Qwen4 35B-A3B Q4 writing 59 tokens per
-second:
+timed at the client (medians of 30 requests, the servers in turn):
 
-| Clip | Diarization alone | With prints | With prints, beside the text model |
-| --- | --- | --- | --- |
-| 1.5 s | 9 ms | 16 ms | 42 ms |
-| 3 s | 12 ms | 20 ms | 45 ms |
-| 6 s | 15 ms | 30 ms | 70 ms |
+| Clip | Diarization alone | With prints |
+| --- | --- | --- |
+| 1.5 s | 10 ms | 15 ms |
+| 3 s | 13 ms | 18 ms |
+| 6 s | 16 ms | 26 ms |
+
+Beside Qwen4 35B-A3B Q4, which alone writes 59 tokens per second and 51 beside
+requests without a pause, the same clips take 49, 54 and 79 ms.
 
 ## Qwen3-TTS
 

@@ -31,7 +31,9 @@ void LayerNorm(float* x, const float* weight, const float* bias,
 
 /// y[r][c] = sum over i of weights[i][c] * sources[i][r >> shifts[i]][c]:
 /// source i lies at i * rows * columns and has a row per 2^shifts[i] rows.
-void Aggregate(const std::uint16_t* sources, const float* weights,
+/// Returns false, nothing launched, unless there are 2 to 7 sources and an
+/// even number of columns.
+bool Aggregate(const std::uint16_t* sources, const float* weights,
                const std::uint32_t* shifts, std::uint16_t* y, std::size_t count,
                std::size_t rows, std::size_t columns, hipStream_t stream);
 

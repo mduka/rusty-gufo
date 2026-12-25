@@ -8,8 +8,10 @@
 
 pub mod checkpoint;
 pub mod config;
+pub mod dense;
 pub mod features;
 pub mod model;
+pub mod passes;
 pub mod prints;
 
 /// The weights `gufo model install` downloads for this model (`models.json`).
