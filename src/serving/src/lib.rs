@@ -31,6 +31,8 @@ pub mod http;
 pub mod image_api;
 pub mod image_service;
 pub mod image_url;
+pub mod known_speakers;
+pub mod known_speakers_api;
 pub mod layered_prefill;
 pub mod logging;
 pub mod logprobs;

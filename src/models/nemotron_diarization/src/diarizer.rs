@@ -2,12 +2,13 @@
 //! `gufo transcribe`.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use gufo_ext_asr::{Diarizer, LiveDiarization, SpeakerActivity};
+use gufo_ext_asr::{Diarizer, HeardSpeakers, LiveDiarization, SpeakerActivity};
 use gufo_nemotron_asr::resampler::Resampler;
 
-use crate::config::Config;
-use crate::model::{Error, Model, Session};
+use crate::config::{Config, Windows};
+use crate::model::{Error, Model, Session, Speakers};
 use crate::probe::probe;
 
 pub const MODEL_ID: &str = "nemotron-3-diarization";
@@ -27,6 +28,35 @@ impl NemotronDiarizer {
             return Err(format!("{} is not a Nemotron 3 Diarization directory", root.display()));
         }
         Ok(Self { model: Model::load(root)? })
+    }
+
+    /// A session that starts from the `known` speakers.
+    fn session(
+        &self,
+        windows: Windows,
+        known: Option<&HeardSpeakers>,
+    ) -> Result<Session<'_>, String> {
+        let Some(known) = known else {
+            return Session::new(&self.model, windows).map_err(message);
+        };
+        let speakers = known
+            .downcast_ref::<Speakers>()
+            .ok_or("the known speakers were heard by another model")?;
+        Session::with_speakers(&self.model, windows, speakers).map_err(message)
+    }
+
+    /// `pcm16k` through a session for whole recordings.
+    fn listen(
+        &self,
+        pcm16k: &[f32],
+        known: Option<&HeardSpeakers>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(SpeakerActivity, Session<'_>), String> {
+        let config = self.model.config();
+        let mut session = self.session(config.offline, known)?;
+        session.push(pcm16k, is_cancelled).map_err(message)?;
+        session.finish(is_cancelled).map_err(message)?;
+        Ok((activity(config, session.take_probabilities()), session))
     }
 }
 
@@ -50,13 +80,26 @@ impl Diarizer for NemotronDiarizer {
     fn diarize(
         &self,
         pcm16k: &[f32],
+        known: Option<&HeardSpeakers>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SpeakerActivity, String> {
-        let probabilities = self.model.diarize(pcm16k, is_cancelled).map_err(message)?;
-        Ok(activity(self.model.config(), probabilities))
+        Ok(self.listen(pcm16k, known, is_cancelled)?.0)
     }
 
-    fn live(&self, rate: u32) -> Result<Box<dyn LiveDiarization + '_>, String> {
+    fn hear(
+        &self,
+        pcm16k: &[f32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(SpeakerActivity, HeardSpeakers), String> {
+        let (activity, session) = self.listen(pcm16k, None, is_cancelled)?;
+        Ok((activity, Arc::new(session.speakers())))
+    }
+
+    fn live(
+        &self,
+        rate: u32,
+        known: Option<&HeardSpeakers>,
+    ) -> Result<Box<dyn LiveDiarization + '_>, String> {
         let config = self.model.config();
         let windows = config
             .streaming_mode(LIVE_MODE)
@@ -64,7 +107,7 @@ impl Diarizer for NemotronDiarizer {
         Ok(Box::new(Live {
             config,
             resampler: Resampler::new(rate, config.features.sample_rate as u32)?,
-            session: Session::new(&self.model, windows).map_err(message)?,
+            session: self.session(windows, known)?,
         }))
     }
 }

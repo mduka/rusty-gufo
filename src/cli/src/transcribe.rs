@@ -229,7 +229,7 @@ fn run_live(
         is_cancelled: Some(Box::new(|| interrupted.load(Ordering::Relaxed))),
         ..options
     };
-    let speakers = diarizer.map(|diarizer| LiveSpeakers::new(diarizer, rate)).transpose();
+    let speakers = diarizer.map(|diarizer| LiveSpeakers::new(diarizer, rate, None)).transpose();
     let (mut stream, mut speakers) = match live.create(options).and_then(|s| Ok((s, speakers?))) {
         Ok(streams) => streams,
         Err(error) => {
@@ -465,7 +465,7 @@ pub fn run(request: &Request) -> ExitCode {
             .map_err(|error| error.to_string())
             .and_then(|mut result| {
                 if let Some((diarizer, pcm16k)) = &speakers {
-                    diarize(diarizer.as_ref(), pcm16k, &mut result, &cancelled)?;
+                    diarize(diarizer.as_ref(), pcm16k, None, &mut result, &cancelled)?;
                 }
                 Ok(result)
             });

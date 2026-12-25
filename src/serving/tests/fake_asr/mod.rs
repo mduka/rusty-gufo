@@ -6,10 +6,12 @@
 
 #![allow(dead_code)]
 
+use std::sync::Arc;
+
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, Diarizer, LiveDiarization, LiveTranscriber, LiveTranscription,
-    LiveTranscriptionOptions, SpeakerActivity, TextSink, TranscriptionError, TranscriptionRequest,
-    TranscriptionResult,
+    AUDIO_SAMPLE_RATE, AsrInfo, AsrModel, Diarizer, HeardSpeakers, LiveDiarization,
+    LiveTranscriber, LiveTranscription, LiveTranscriptionOptions, SpeakerActivity, TextSink,
+    TranscriptionError, TranscriptionRequest, TranscriptionResult,
 };
 
 type Live = Box<
@@ -52,11 +54,21 @@ where
     }
 }
 
+/// Answers with the activity of samples at a rate. What it heard is the
+/// audio itself, which then goes before what it hears next.
 struct FakeDiarizer<F>(F);
+
+/// The audio of `known` speakers at `rate` Hz.
+fn heard_before(known: Option<&HeardSpeakers>, rate: u32) -> Vec<f32> {
+    let samples = known.map(|known| known.downcast_ref::<Vec<f32>>().expect("heard by the fake"));
+    let samples = samples.map_or(&[][..], |samples| samples);
+    let count = samples.len() * rate as usize / AUDIO_SAMPLE_RATE as usize;
+    (0..count).map(|at| samples[at * AUDIO_SAMPLE_RATE as usize / rate as usize]).collect()
+}
 
 impl<F> Diarizer for FakeDiarizer<F>
 where
-    F: Fn(&[f32], &dyn Fn() -> bool) -> Result<SpeakerActivity, String> + Send + Sync,
+    F: Fn(&[f32], u32) -> Result<SpeakerActivity, String> + Send + Sync,
 {
     fn model_id(&self) -> &str {
         "fake-diarization"
@@ -65,13 +77,28 @@ where
     fn diarize(
         &self,
         pcm16k: &[f32],
+        known: Option<&HeardSpeakers>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SpeakerActivity, String> {
-        (self.0)(pcm16k, is_cancelled)
+        let mut stream = FakeActivity::new(&self.0, AUDIO_SAMPLE_RATE, known)?;
+        stream.samples.extend_from_slice(pcm16k);
+        stream.rest(is_cancelled)
     }
 
-    fn live(&self, rate: u32) -> Result<Box<dyn LiveDiarization + '_>, String> {
-        Ok(Box::new(FakeActivity { diarize: &self.0, rate, samples: Vec::new(), decided: 0 }))
+    fn hear(
+        &self,
+        pcm16k: &[f32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(SpeakerActivity, HeardSpeakers), String> {
+        Ok((self.diarize(pcm16k, None, is_cancelled)?, Arc::new(pcm16k.to_vec())))
+    }
+
+    fn live(
+        &self,
+        rate: u32,
+        known: Option<&HeardSpeakers>,
+    ) -> Result<Box<dyn LiveDiarization + '_>, String> {
+        Ok(Box::new(FakeActivity::new(&self.0, rate, known)?))
     }
 }
 
@@ -85,12 +112,24 @@ struct FakeActivity<'a, F> {
     decided: usize,
 }
 
+impl<'a, F> FakeActivity<'a, F>
+where
+    F: Fn(&[f32], u32) -> Result<SpeakerActivity, String>,
+{
+    fn new(diarize: &'a F, rate: u32, known: Option<&HeardSpeakers>) -> Result<Self, String> {
+        let samples = heard_before(known, rate);
+        let decided =
+            if known.is_some() { diarize(&samples, rate)?.probabilities.len() } else { 0 };
+        Ok(Self { diarize, rate, samples, decided })
+    }
+}
+
 /// Audio a live diarization model hears after a frame before it decides it.
 pub const LATER: f64 = 1.0;
 
 impl<F> LiveDiarization for FakeActivity<'_, F>
 where
-    F: Fn(&[f32], &dyn Fn() -> bool) -> Result<SpeakerActivity, String> + Send + Sync,
+    F: Fn(&[f32], u32) -> Result<SpeakerActivity, String>,
 {
     fn push(
         &mut self,
@@ -106,21 +145,41 @@ where
         Ok(rest)
     }
 
-    fn rest(&self, is_cancelled: &dyn Fn() -> bool) -> Result<SpeakerActivity, String> {
-        let mut activity = (self.diarize)(&self.samples, is_cancelled)?;
+    fn rest(&self, _: &dyn Fn() -> bool) -> Result<SpeakerActivity, String> {
+        let mut activity = (self.diarize)(&self.samples, self.rate)?;
         activity.probabilities.drain(..self.decided);
         Ok(activity)
     }
 }
 
-/// A diarization model that answers with `diarize`.
+/// A diarization model that answers with `diarize`, given samples and their
+/// rate.
 pub fn diarizer(
-    diarize: impl Fn(&[f32], &dyn Fn() -> bool) -> Result<SpeakerActivity, String>
-    + Send
-    + Sync
-    + 'static,
+    diarize: impl Fn(&[f32], u32) -> Result<SpeakerActivity, String> + Send + Sync + 'static,
 ) -> Box<dyn Diarizer> {
     Box::new(FakeDiarizer(diarize))
+}
+
+/// Four frames a second of a model that tells apart three speakers, whose
+/// voices are the amplitudes of their samples, in the order they first talk;
+/// it takes any further one for the first.
+pub fn by_arrival(samples: &[f32], rate: u32) -> SpeakerActivity {
+    const SPEAKERS: usize = 3;
+    let mut voices: Vec<i32> = Vec::new();
+    let mut probabilities = Vec::new();
+    for frame in samples.chunks_exact(rate as usize / 4) {
+        let voice = (frame[frame.len() / 2] * 10.0).round() as i32;
+        let place = voices.iter().position(|&known| known == voice);
+        let speaker = (voice != 0).then(|| {
+            place.unwrap_or_else(|| {
+                voices.push(voice);
+                (voices.len() - 1) % SPEAKERS
+            }) % SPEAKERS
+        });
+        let talks = |other| if speaker == Some(other) { 0.95 } else { 0.02 };
+        probabilities.extend((0..SPEAKERS).map(talks));
+    }
+    SpeakerActivity { frame_seconds: 0.25, speakers: SPEAKERS, probabilities }
 }
 
 /// The names Qwen3-ASR declares.

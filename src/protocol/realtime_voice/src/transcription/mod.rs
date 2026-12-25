@@ -8,6 +8,7 @@ mod config;
 pub mod ffi;
 // rusty-gufo: segments with speakers.
 mod segments;
+use segments::{Known, NO_SPEAKERS};
 #[cfg(test)]
 mod tests;
 mod turns;
@@ -67,6 +68,10 @@ pub(crate) trait Host {
     /// The item's segments the last runner call completed.
     fn segments(&self) -> Vec<segments::Segment> {
         Vec::new()
+    }
+    /// Forgets the speakers heard; see `TranscriptionHost::clear_speakers`.
+    fn clear_speakers(&self, _: Known<'_>) -> Result<Option<String>, String> {
+        Err(NO_SPEAKERS.into())
     }
 }
 
@@ -183,6 +188,11 @@ impl<H: Host> Session<H> {
                     return Err("commit requires at least 100 ms of audio".into());
                 }
                 self.commit()
+            }
+            // rusty-gufo: segments with speakers.
+            "speakers.clear" => {
+                members(&["type", "event_id", "known_speakers"])?;
+                self.clear_speakers(obj.get("known_speakers"))
             }
             _ => Err("unsupported realtime transcription event".into()),
         }

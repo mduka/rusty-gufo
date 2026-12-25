@@ -136,7 +136,7 @@ fn sessions_start_from_the_speakers_of_another() {
             session.finish(&never).unwrap();
             session.take_probabilities()
         };
-        let from = || Session::with_speakers(model(), &speakers).unwrap();
+        let from = || Session::with_speakers(model(), windows, &speakers).unwrap();
         // The German voice is the second known one, and the first of a
         // session that knows nobody.
         let german = run(from(), clip(3));
@@ -150,6 +150,44 @@ fn sessions_start_from_the_speakers_of_another() {
         assert_eq!(run(from(), clip(3)), german);
         println!("{windows:?}: german {seconds:?}, english {english:?}");
     }
+}
+
+/// Voices heard as a whole recording are known to live streams and to other
+/// recordings, each of which starts from them anew.
+#[test]
+fn heard_speakers_are_known_live_and_in_recordings() {
+    let (samples, parts) = support::conversation();
+    let clip = |index: usize| &samples[parts[index].0..parts[index].1];
+    let diarizer = NemotronDiarizer::load(&support::model_root()).unwrap();
+    let recordings = [clip(0), clip(1)].concat();
+    let (activity, heard) = diarizer.hear(&recordings, &never).unwrap();
+    assert_eq!(
+        activity.probabilities,
+        diarizer.diarize(&recordings, None, &never).unwrap().probabilities
+    );
+    let live = |clip: &[f32]| {
+        let mut live = diarizer.live(16_000, Some(&heard)).unwrap();
+        let mut heard = live.push(clip, &never).unwrap().probabilities;
+        heard.extend(live.rest(&never).unwrap().probabilities);
+        heard
+    };
+    let recorded =
+        |clip: &[f32]| diarizer.diarize(clip, Some(&heard), &never).unwrap().probabilities;
+    for (name, judge) in [("live", &live as &dyn Fn(&[f32]) -> Vec<f32>), ("recorded", &recorded)] {
+        // The German voice first, which is the second known one; then a
+        // second of each.
+        for (clip, speaker) in
+            [(clip(3), 1), (clip(2), 0), (&clip(3)[..16_000], 1), (&clip(2)[..16_000], 0)]
+        {
+            let seconds = spoken(&judge(clip));
+            println!("{name}, {:.1} s: {seconds:?}", clip.len() as f32 / 16_000.0);
+            let others = seconds.iter().sum::<f32>() - seconds[speaker];
+            assert!(seconds[speaker] > 0.3 && others < 0.2, "{name}: {seconds:?}");
+        }
+        assert_eq!(judge(clip(3)), judge(clip(3)));
+    }
+    let foreign: gufo_ext_asr::HeardSpeakers = std::sync::Arc::new(());
+    assert!(diarizer.live(16_000, Some(&foreign)).is_err());
 }
 
 /// A copy of a session ends or goes on without the session noticing.
@@ -166,7 +204,7 @@ fn a_live_stream_goes_on_after_its_rest() {
         session.finish(&never).unwrap();
         session.take_probabilities()
     };
-    let mut live = diarizer.live(16_000).unwrap();
+    let mut live = diarizer.live(16_000, None).unwrap();
     let mut decided = Vec::new();
     for block in samples.chunks(1600) {
         decided.extend(live.push(block, &never).unwrap().probabilities);
@@ -181,7 +219,7 @@ fn a_live_stream_goes_on_after_its_rest() {
 
     // At a realtime session's rate, up to the end of the first turn: the
     // rest holds the turn's last second.
-    let mut live = diarizer.live(24_000).unwrap();
+    let mut live = diarizer.live(24_000, None).unwrap();
     let turn = &samples[parts[0].0..parts[0].1];
     let resampled: Vec<f32> = (0..turn.len() * 3 / 2)
         .map(|index| {

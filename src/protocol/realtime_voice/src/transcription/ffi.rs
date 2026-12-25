@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::ptr::NonNull;
 
-pub use super::segments::Segment;
+pub use super::segments::{Known, NO_SPEAKERS, Segment};
 use super::{Call, Failure, Handle, Host, OnText, Session};
 
 /// A detector event: speech started or stopped at stream `sample`, at
@@ -80,6 +80,11 @@ pub trait TranscriptionHost {
     /// completed (only in rusty-gufo).
     fn segments(&self) -> Vec<Segment> {
         Vec::new()
+    }
+    /// Forgets the speakers heard so far, from the next item on; returns the
+    /// set of the speakers the session knows then (only in rusty-gufo).
+    fn clear_speakers(&self, _known: Known<'_>) -> Result<Option<String>, String> {
+        Err(NO_SPEAKERS.into())
     }
 }
 
@@ -194,6 +199,10 @@ impl<H: TranscriptionHost> Host for Adapter<H> {
 
     fn segments(&self) -> Vec<Segment> {
         self.host.segments()
+    }
+
+    fn clear_speakers(&self, known: Known<'_>) -> Result<Option<String>, String> {
+        self.host.clear_speakers(known)
     }
 }
 

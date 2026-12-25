@@ -57,6 +57,9 @@ an event ([server](../../SERVER.md#other-model-services)).
   Qwen3-ASR.
 - Speakers are anonymous: `A` is the first to say a word, `B` the second and
   so on. The labels hold within one recording or one realtime connection.
+- The server can learn voices from recordings and then use their names, in
+  transcripts, in realtime sessions and to say who talks in a single
+  utterance ([known speakers](../../SERVER.md#known-speakers)).
 - Each word goes to one speaker, the likeliest given its neighbours, so that a
   short doubt inside a sentence does not change the speaker. A segment ends
   with a sentence, a pause of two seconds or a change of the speaker.
@@ -74,7 +77,12 @@ an event ([server](../../SERVER.md#other-model-services)).
   were recognized and what the other said may be missing.
 - In realtime sessions the first words of a voice are judged before the
   model has heard more of it, so a recording labelled as a whole can differ.
-- At most eight speakers; the model gives a ninth the place of another.
+- At most eight speakers, known ones included; the model gives a ninth the
+  place of another. What it keeps of them does not grow: 21 s of their
+  clearest speech together, however long a session lasts. A session that
+  stays open long should
+  [clear its speakers](../../SERVER.md#clearing-the-speakers-of-a-session)
+  now and then.
 - Tested on Strix Halo (`gfx1151`) only.
 
 ## Verification

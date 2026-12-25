@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use gufo_core::json::{self, Value};
 use gufo_ext_asr::{
-    AsrInfo, AsrModel, LiveTranscription, LiveTranscriptionOptions, SpeakerActivity, TextDelta,
-    TextSink, TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionSegment,
+    AsrInfo, AsrModel, LiveTranscription, LiveTranscriptionOptions, TextDelta, TextSink,
+    TranscriptionError, TranscriptionRequest, TranscriptionResult, TranscriptionSegment,
     TranscriptionWord,
 };
 use gufo_ext_tts::SynthesisResult;
@@ -788,11 +788,9 @@ impl Drop for Stop<'_> {
     }
 }
 
-/// A session with a diarization model names the speaker of each segment,
-/// live and after the commit, with one label per speaker for the whole
-/// session (only in rusty-gufo).
-#[test]
-fn realtime_transcription_names_speakers() {
+/// A running server whose model recognizes words and whose diarization model
+/// tells apart voices by amplitude; a much louder one breaks it.
+fn speaker_server() -> HttpServer {
     let info = AsrInfo { times_words: true, ..fake_asr::qwen() };
     let model = fake_asr::declared_live(
         info,
@@ -801,23 +799,11 @@ fn realtime_transcription_names_speakers() {
             Ok(Box::new(WordsLive::default()))
         },
     );
-    // The first speaker's samples are positive, the second's negative; a
-    // much louder one breaks the model.
-    let diarizer = fake_asr::diarizer(|samples, _| {
+    let diarizer = fake_asr::diarizer(|samples, rate| {
         if samples.iter().any(|sample| sample.abs() > 0.9) {
             return Err("the diarization model is gone".into());
         }
-        let talks = |talks: bool| if talks { 0.95f32 } else { 0.02 };
-        Ok(SpeakerActivity {
-            frame_seconds: 0.25,
-            speakers: 2,
-            probabilities: samples
-                .as_chunks::<6000>()
-                .0
-                .iter()
-                .flat_map(|frame| [talks(frame[3000] > 0.0), talks(frame[3000] < 0.0)])
-                .collect(),
-        })
+        Ok(fake_asr::by_arrival(samples, rate))
     });
     let service = AsrService::new(model, AsrServiceOptions::default())
         .and_then(|service| service.with_diarizer(diarizer))
@@ -831,43 +817,55 @@ fn realtime_transcription_names_speakers() {
     )
     .expect("server");
     server.start().expect("start");
-    let port = server.port();
-    // Half a second of each value, then the commit.
-    let say = |client: &mut Client, values: &[f32]| {
-        for &value in values {
-            let audio = encode_audio_base64(&encode_pcm16(&[value; 12000]));
-            client.text(&format!(r#"{{"type":"input_audio_buffer.append","audio":"{audio}"}}"#));
-        }
-        client.text(r#"{"type":"input_audio_buffer.commit"}"#);
-    };
+    server
+}
+
+/// Sends half a second of each voice, then the commit.
+fn say(client: &mut Client, voices: &[f32]) {
+    for &voice in voices {
+        let audio = encode_audio_base64(&encode_pcm16(&[voice; 12000]));
+        client.text(&format!(r#"{{"type":"input_audio_buffer.append","audio":"{audio}"}}"#));
+    }
+    client.text(r#"{"type":"input_audio_buffer.commit"}"#);
+}
+
+/// Speaker, text, start, end and id of a segment.
+type Row = (String, String, f64, f64, String);
+
+/// The segments of an item, how many came before its commit, and its
+/// transcript.
+fn item(client: &mut Client) -> (Vec<Row>, usize, String) {
     const PREFIX: &str = "conversation.item.input_audio_transcription.";
-    /// Speaker, text, start, end and id.
-    type Row = (String, String, f64, f64, String);
-    /// The segments of an item, how many came before its commit, and its
-    /// transcript.
-    fn item(client: &mut Client) -> (Vec<Row>, usize, String) {
-        let (mut segments, mut before) = (Vec::new(), 0);
-        loop {
-            let event = client.next();
-            let kind = event.member_str("type", "");
-            match kind.strip_prefix(PREFIX) {
-                Some("segment") => {
-                    assert_eq!(event.member_size("content_index", 9), 0);
-                    segments.push((
-                        event.member_str("speaker", ""),
-                        event.member_str("text", ""),
-                        event.member_double("start", -1.0),
-                        event.member_double("end", -1.0),
-                        event.member_str("id", ""),
-                    ));
-                }
-                Some("completed") => return (segments, before, event.member_str("transcript", "")),
-                Some("delta") => {}
-                _ if kind == "input_audio_buffer.committed" => before = segments.len(),
-                _ => assert_eq!(kind, "conversation.item.created", "{:?}", event.dump()),
+    let (mut segments, mut before) = (Vec::new(), 0);
+    loop {
+        let event = client.next();
+        let kind = event.member_str("type", "");
+        match kind.strip_prefix(PREFIX) {
+            Some("segment") => {
+                assert_eq!(event.member_size("content_index", 9), 0);
+                segments.push((
+                    event.member_str("speaker", ""),
+                    event.member_str("text", ""),
+                    event.member_double("start", -1.0),
+                    event.member_double("end", -1.0),
+                    event.member_str("id", ""),
+                ));
             }
+            Some("completed") => return (segments, before, event.member_str("transcript", "")),
+            Some("delta") => {}
+            _ if kind == "input_audio_buffer.committed" => before = segments.len(),
+            _ => assert_eq!(kind, "conversation.item.created", "{:?}", event.dump()),
         }
     }
+}
+
+/// A session with a diarization model names the speaker of each segment,
+/// live and after the commit, with one label per speaker for the whole
+/// session (only in rusty-gufo).
+#[test]
+fn realtime_transcription_names_speakers() {
+    let server = speaker_server();
+    let port = server.port();
     let row = |speaker: &str, text: &str, start, end, id: &str| {
         (speaker.to_owned(), text.to_owned(), start, end, id.to_owned())
     };
@@ -905,11 +903,119 @@ fn realtime_transcription_names_speakers() {
             segments,
             [row("B", "w0 w1.", 0.0, 1.0, "seg_5"), row("A", "w2", 1.0, 1.5, "seg_6")]
         );
-        // Without the diarization model the session goes on without speakers.
+        // Without the diarization model the session goes on without speakers,
+        // until they are cleared.
         for loud in [1.0, 0.5] {
             say(&mut client, &[loud, 0.5]);
             assert_eq!(item(&mut client), (Vec::new(), 0, "w0 w1.".into()));
         }
+        client.text(r#"{"type":"speakers.clear"}"#);
+        client.event("speakers.cleared");
+        say(&mut client, &[0.5, 0.5]);
+        assert_eq!(item(&mut client).0, [row("A", "w0 w1.", 0.0, 1.0, "seg_7")]);
+    });
+}
+
+/// Learns voices over HTTP; returns the ID of the set.
+fn learn(port: u16, voices: &[(&str, f32)]) -> String {
+    let mut body = String::new();
+    for (name, voice) in voices {
+        let samples = [*voice; 16000];
+        let mut wav = Vec::from(*b"RIFF\x24\x7d\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        wav.extend([16_000u32, 32_000].map(u32::to_le_bytes).concat());
+        wav.extend(b"\x02\0\x10\0data\0\x7d\0\0");
+        wav.extend(encode_pcm16(&samples));
+        let url = format!("data:audio/wav;base64,{}", encode_audio_base64(&wav));
+        for (field, value) in [("names", *name), ("references", &url)] {
+            body += &format!(
+                "--v\r\nContent-Disposition: form-data; name=\"known_speaker_{field}[]\"\r\n\r\n{value}\r\n"
+            );
+        }
+    }
+    body += "--v--\r\n";
+    let answer = http(
+        port,
+        &format!(
+            "POST /v1/audio/known_speakers HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=v\r\nContent-Length: {}",
+            body.len()
+        ),
+        &body,
+    );
+    let body = answer.split_once("\r\n\r\n").expect("body").1;
+    let set = json::parse(body.as_bytes()).expect("JSON");
+    set.member_str("id", "")
+}
+
+/// The response to a request.
+fn http(port: u16, head: &str, body: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    let head = format!(
+        "{head}\r\nHost: localhost\r\nAuthorization: Bearer test\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all((head + body).as_bytes()).expect("send");
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).expect("read");
+    answer
+}
+
+/// A session knows the voices of its set, and goes back to them, or on to
+/// those of another set, whenever the client clears the speakers (only in
+/// rusty-gufo).
+#[test]
+fn realtime_transcription_knows_speakers() {
+    let server = speaker_server();
+    let port = server.port();
+    std::thread::scope(|scope| {
+        scope.spawn(|| server.run(false));
+        let _stop = Stop(&server);
+        let (anna, both) =
+            (learn(port, &[("Anna", 0.5)]), learn(port, &[("Ben", -0.5), ("Anna", 0.5)]));
+        let mut client = Client::connect(
+            port,
+            &format!("/v1/realtime?intent=transcription&known_speakers={anna}"),
+        );
+        client.event("session.created");
+        let speakers = |client: &mut Client, voices: &[f32]| -> Vec<String> {
+            say(client, voices);
+            item(client).0.into_iter().map(|row| row.0).collect()
+        };
+        assert_eq!(speakers(&mut client, &[-0.5, -0.5, 0.5, 0.5]), ["A", "Anna"]);
+        // The model has three places: the third stranger is taken for Anna.
+        assert_eq!(speakers(&mut client, &[0.3, 0.3, 0.7, 0.7]), ["B", "Anna"]);
+        let cleared = |client: &mut Client, event: &str, set: &str| {
+            client.text(event);
+            assert_eq!(client.event("speakers.cleared").member_str("known_speakers", ""), set);
+        };
+        cleared(&mut client, r#"{"type":"speakers.clear"}"#, &anna);
+        assert_eq!(speakers(&mut client, &[0.7, 0.7, 0.5, 0.5]), ["A", "Anna"]);
+        // An item keeps the speakers it began with, live as it is.
+        let audio = encode_audio_base64(&encode_pcm16(&[0.7; 12000]));
+        client.text(&format!(r#"{{"type":"input_audio_buffer.append","audio":"{audio}"}}"#));
+        client.next();
+        cleared(
+            &mut client,
+            &format!(r#"{{"type":"speakers.clear","known_speakers":"{both}"}}"#),
+            &both,
+        );
+        assert_eq!(speakers(&mut client, &[0.7, 0.5, 0.5]), ["A", "Anna"]);
+        assert_eq!(speakers(&mut client, &[0.5, 0.5, -0.5, -0.5]), ["Anna", "Ben"]);
+        // A deleted set stays with the sessions that know it.
+        let deleted = http(port, &format!("DELETE /v1/audio/known_speakers/{both} HTTP/1.1"), "");
+        assert!(deleted.starts_with("HTTP/1.1 200"), "{deleted}");
+        cleared(&mut client, r#"{"type":"speakers.clear"}"#, &both);
+        assert_eq!(speakers(&mut client, &[-0.5, -0.5]), ["Ben"]);
+        client.text(&format!(r#"{{"type":"speakers.clear","known_speakers":"{both}"}}"#));
+        assert!(client.event("error").dump().expect("dump").contains("known speakers not found"));
+        cleared(&mut client, r#"{"type":"speakers.clear","known_speakers":null}"#, "");
+        assert_eq!(speakers(&mut client, &[-0.5, -0.5, 0.5, 0.5]), ["A", "B"]);
+        // No session starts from an unknown set.
+        let refused = http(
+            port,
+            &format!("GET /v1/realtime?intent=transcription&known_speakers={both} HTTP/1.1"),
+            "",
+        );
+        assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
     });
 }
 

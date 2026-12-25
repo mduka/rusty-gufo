@@ -39,6 +39,7 @@ use crate::generation_metrics::{
     server_timing,
 };
 use crate::image_api::{ImageService, handle_image_api_request};
+use crate::known_speakers_api::{handle_known_speakers_api_request, is_known_speakers_api_path};
 use crate::logging::{self, LogLevel};
 use crate::logprobs::{completion_logprobs, parse_logprobs, unicode_length};
 use crate::metrics::{record_server_metrics, render_text_metrics};
@@ -638,6 +639,13 @@ fn handle_request(shared: &Shared, request: &HttpRequest) -> Result<HttpResponse
                 "Qwen3-ASR service is not configured",
                 "asr_service_unavailable",
             )),
+        };
+    }
+    // rusty-gufo: known speakers and diarization without a transcription.
+    if is_known_speakers_api_path(path) {
+        return match services.asr.as_ref() {
+            Some(asr) => handle_known_speakers_api_request(request, asr),
+            None => Ok(service_unavailable("ASR is not configured", "asr_service_unavailable")),
         };
     }
     // Handled before the route table. An embedding-only server has no text

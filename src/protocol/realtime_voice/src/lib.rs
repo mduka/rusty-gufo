@@ -17,5 +17,5 @@ mod session;
 pub mod transcription;
 
 pub use transcription::ffi::{
-    GufoRealtimeVadEvent, RunFailure, Segment, Transcription, TranscriptionHost,
+    GufoRealtimeVadEvent, Known, NO_SPEAKERS, RunFailure, Segment, Transcription, TranscriptionHost,
 };

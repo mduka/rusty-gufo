@@ -11,6 +11,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::any::Any;
+use std::sync::Arc;
+
 /// The rate of [`TranscriptionRequest::pcm16k`] and of the transcription
 /// frontends.
 pub const AUDIO_SAMPLE_RATE: u32 = 16_000;
@@ -371,22 +374,40 @@ pub struct SpeakerActivity {
     pub probabilities: Vec<f32>,
 }
 
+/// The speakers a [`Diarizer`] heard in a recording ([`Diarizer::hear`]), in
+/// a form of its own. It never changes: whatever starts from it uses a copy.
+pub type HeardSpeakers = Arc<dyn Any + Send + Sync>;
+
 /// A loaded speaker diarization model, which the host runs beside a speech
 /// recognition model to label its words with speakers. Only in rusty-gufo:
 /// Gufo leaves speaker labels to the speech recognition model.
 pub trait Diarizer: Send + Sync {
     fn model_id(&self) -> &str;
 
-    /// The speakers of mono audio at [`AUDIO_SAMPLE_RATE`]. `is_cancelled`
-    /// is polled during the work.
+    /// The speakers of mono audio at [`AUDIO_SAMPLE_RATE`]. Those already
+    /// `known` keep their numbers. `is_cancelled` is polled during the work.
     fn diarize(
         &self,
         pcm16k: &[f32],
+        known: Option<&HeardSpeakers>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<SpeakerActivity, String>;
 
-    /// The speakers of a stream of mono audio at `rate` Hz while it arrives.
-    fn live(&self, rate: u32) -> Result<Box<dyn LiveDiarization + '_>, String>;
+    /// [`Self::diarize`] without known speakers, which also returns those it
+    /// heard.
+    fn hear(
+        &self,
+        pcm16k: &[f32],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(SpeakerActivity, HeardSpeakers), String>;
+
+    /// The speakers of a stream of mono audio at `rate` Hz while it arrives;
+    /// those already `known` keep their numbers.
+    fn live(
+        &self,
+        rate: u32,
+        known: Option<&HeardSpeakers>,
+    ) -> Result<Box<dyn LiveDiarization + '_>, String>;
 }
 
 /// Who talks when in one audio stream ([`Diarizer::live`]).

@@ -16,7 +16,7 @@ use gufo_ext_asr::{
 };
 use gufo_ext_tts::ConditioningMode;
 use gufo_realtime_voice::{
-    GufoRealtimeVadEvent, RunFailure, Segment, Transcription, TranscriptionHost,
+    GufoRealtimeVadEvent, Known, NO_SPEAKERS, RunFailure, Segment, Transcription, TranscriptionHost,
 };
 use gufo_speech_stream::{Call, FAILED, KEEP_READING, Service, Session};
 
@@ -27,6 +27,8 @@ use crate::audio_tts_api::{
 };
 use crate::http::websocket::{WebSocket, upgrade_websocket};
 use crate::http::{HttpRequest, HttpResponse};
+use crate::known_speakers::KnownSpeakers;
+use crate::known_speakers_api::{UNKNOWN_SET, find};
 use crate::logging;
 use crate::speakers::LiveSpeakers;
 use crate::transcription_audio::{self, AudioBuffer};
@@ -180,8 +182,12 @@ struct AsrHost<'a> {
     socket: &'a WebSocket<'a>,
     service: &'a AsrService,
     id: &'a str,
-    /// Labels of the session's speakers when there is a diarization model.
+    /// The speakers the session knows before anyone talks.
+    known: RefCell<Option<Arc<KnownSpeakers>>>,
+    /// Labels of the session's speakers when there is a diarization model,
+    /// and whether the next item starts with only the known ones.
     speakers: RefCell<Option<LiveSpeakers<'a>>>,
+    anew: Cell<bool>,
     segments: RefCell<Segments>,
 }
 
@@ -194,20 +200,40 @@ struct Segments {
 }
 
 impl<'a> AsrHost<'a> {
-    fn new(socket: &'a WebSocket<'a>, service: &'a AsrService, id: &'a str) -> Self {
-        let host = Self {
+    fn new(
+        socket: &'a WebSocket<'a>,
+        service: &'a AsrService,
+        id: &'a str,
+        known: Option<Arc<KnownSpeakers>>,
+    ) -> Self {
+        Self {
             socket,
             service,
             id,
+            known: RefCell::new(known),
             speakers: RefCell::default(),
+            anew: Cell::new(true),
             segments: RefCell::default(),
-        };
-        match service.live_speakers(REALTIME_RATE) {
-            Some(Ok(speakers)) => *host.speakers.borrow_mut() = Some(speakers),
-            Some(Err(error)) => host.without_speakers(&error),
-            None => {}
         }
-        host
+    }
+
+    /// The audio from here on belongs to a new item.
+    fn begin_item(&self) {
+        let mut speakers = self.speakers.borrow_mut();
+        if self.anew.take() {
+            let known = self.known.borrow();
+            *speakers = match self.service.live_speakers(REALTIME_RATE, known.as_deref()) {
+                Some(Ok(speakers)) => Some(speakers),
+                Some(Err(error)) => {
+                    self.without_speakers(&error);
+                    None
+                }
+                None => None,
+            };
+        }
+        if let Some(speakers) = speakers.as_mut() {
+            speakers.begin();
+        }
     }
 
     fn without_speakers(&self, error: &str) {
@@ -218,8 +244,8 @@ impl<'a> AsrHost<'a> {
     }
 
     /// Labels the item's words with `work`, whose segments then wait for the
-    /// session. A diarization model that fails leaves the rest of the
-    /// session without speakers, not without its transcripts.
+    /// session. A diarization model that fails leaves the session without
+    /// speakers until they are cleared, not without its transcripts.
     fn label(
         &self,
         work: impl FnOnce(
@@ -339,9 +365,9 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
             match self.service.transcribe(&request, Some(&mut text), &|| socket.cancelled()) {
                 Ok(result) => {
                     chunks = result.chunks;
+                    self.begin_item();
                     self.label(|speakers| {
                         let cancelled = || socket.cancelled();
-                        speakers.begin();
                         speakers.push(&audio.samples, &cancelled)?;
                         let timed = (&result.words[..], &result.segments[..]);
                         speakers.segments(&result.text, timed, true, &cancelled)
@@ -362,10 +388,7 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
             is_cancelled: Some(Box::new(move || socket.cancelled())),
             ..LiveTranscriptionOptions::default()
         };
-        self.label(|speakers| {
-            speakers.begin();
-            Ok(Vec::new())
-        });
+        self.begin_item();
         match run(|| self.service.create_live_transcription(options).map_err(RunFailure::Failed)) {
             Ok(live) => Ok(live),
             Err(RunFailure::Failed(message) | RunFailure::Threw(message)) => Err(message),
@@ -438,10 +461,31 @@ impl<'a> TranscriptionHost for AsrHost<'a> {
         segments.sent += segments.ready.len();
         std::mem::take(&mut segments.ready)
     }
+
+    fn clear_speakers(&self, known: Known<'_>) -> std::result::Result<Option<String>, String> {
+        if self.service.diarizer().is_none() {
+            return Err(NO_SPEAKERS.into());
+        }
+        match known {
+            Known::Same => {}
+            Known::Nobody => *self.known.borrow_mut() = None,
+            Known::Set(id) => {
+                let set = self.service.known_speakers().find(id);
+                *self.known.borrow_mut() = Some(set.ok_or(UNKNOWN_SET)?);
+            }
+        }
+        self.anew.set(true);
+        Ok(self.known.borrow().as_ref().map(|known| known.id.clone()))
+    }
 }
 
-fn asr_session(socket: &WebSocket, service: &AsrService, id: &str) {
-    let host = AsrHost::new(socket, service, id);
+fn asr_session(
+    socket: &WebSocket,
+    service: &AsrService,
+    id: &str,
+    known: Option<Arc<KnownSpeakers>>,
+) {
+    let host = AsrHost::new(socket, service, id, known);
     let mut session =
         Transcription::new(id.to_owned(), service.model_id(), service.supports_live(), host);
     // A panic closes the session as failed, as at Gufo's C boundary
@@ -457,7 +501,8 @@ fn asr_session(socket: &WebSocket, service: &AsrService, id: &str) {
     }
 }
 
-/// `/v1/realtime?intent=transcription`.
+/// `/v1/realtime?intent=transcription`; `known_speakers` names the set whose
+/// speakers the session knows (only in rusty-gufo).
 pub fn handle_asr_websocket(
     request: &HttpRequest,
     service: &Arc<AsrService>,
@@ -473,10 +518,15 @@ pub fn handle_asr_websocket(
             r#"{"error":{"message":"unsupported realtime model or intent","code":"invalid_model"}}"#,
         ));
     }
+    let set = request.query_param("known_speakers");
+    let known = match (!set.is_empty()).then(|| find(service, set.as_bytes())).transpose() {
+        Ok(known) => known,
+        Err(refusal) => return Ok(*refusal),
+    };
     let service = service.clone();
     let id = request.request_id.clone();
     Ok(upgrade_websocket(
         request,
-        Box::new(move |socket: &WebSocket| asr_session(socket, &service, &id)),
+        Box::new(move |socket: &WebSocket| asr_session(socket, &service, &id, known)),
     ))
 }

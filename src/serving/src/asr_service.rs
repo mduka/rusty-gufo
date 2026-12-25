@@ -10,6 +10,7 @@ use gufo_ext_asr::{
 };
 
 use crate::asr_metrics::{AsrMetrics, AsrRequestScope, MeteredLiveTranscription};
+use crate::known_speakers::{KnownSpeakerSets, KnownSpeakers};
 use crate::speakers::{self, LiveSpeakers};
 
 /// The public ID when neither the operator nor the model names one.
@@ -36,6 +37,7 @@ pub struct AsrServiceOptions {
 pub struct AsrService {
     model: Box<dyn AsrModel>,
     diarizer: Option<Box<dyn Diarizer>>,
+    known_speakers: KnownSpeakerSets,
     model_id: String,
     model_aliases: Vec<String>,
     transcription_gate: CancellableGate,
@@ -70,6 +72,7 @@ impl AsrService {
         Ok(Self {
             model,
             diarizer: None,
+            known_speakers: KnownSpeakerSets::default(),
             model_id,
             model_aliases,
             transcription_gate: CancellableGate::default(),
@@ -89,6 +92,15 @@ impl AsrService {
         }
         self.diarizer = Some(diarizer);
         Ok(self)
+    }
+
+    pub fn diarizer(&self) -> Option<&dyn Diarizer> {
+        self.diarizer.as_deref()
+    }
+
+    /// The sets of known speakers clients created.
+    pub fn known_speakers(&self) -> &KnownSpeakerSets {
+        &self.known_speakers
     }
 
     pub fn model_id(&self) -> String {
@@ -151,17 +163,20 @@ impl AsrService {
     }
 
     /// [`Self::transcribe`], then speaker labels from the diarization model
-    /// when there is one; without it those the ASR model gives, if any.
+    /// when there is one, with the names of the `known` speakers; without it
+    /// those the ASR model gives, if any.
     pub fn transcribe_speakers(
         &self,
         request: &TranscriptionRequest,
+        known: Option<&KnownSpeakers>,
         on_text: Option<TextSink<'_>>,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<TranscriptionResult, TranscriptionError> {
         let labelled = || {
             let mut result = self.transcribe_admitted(request, on_text, is_cancelled)?;
-            if let Some(diarizer) = &self.diarizer {
-                speakers::diarize(diarizer.as_ref(), &request.pcm16k, &mut result, is_cancelled)?;
+            if let Some(diarizer) = self.diarizer() {
+                let pcm16k = &request.pcm16k;
+                speakers::diarize(diarizer, pcm16k, known, &mut result, is_cancelled)?;
             }
             Ok(result)
         };
@@ -169,9 +184,14 @@ impl AsrService {
     }
 
     /// Speaker labels for a realtime session whose audio arrives at `rate`
-    /// Hz, when there is a diarization model.
-    pub fn live_speakers(&self, rate: u32) -> Option<Result<LiveSpeakers<'_>, String>> {
-        self.diarizer.as_deref().map(|diarizer| LiveSpeakers::new(diarizer, rate))
+    /// Hz, when there is a diarization model; `known` speakers have their
+    /// names.
+    pub fn live_speakers(
+        &self,
+        rate: u32,
+        known: Option<&KnownSpeakers>,
+    ) -> Option<Result<LiveSpeakers<'_>, String>> {
+        self.diarizer().map(|diarizer| LiveSpeakers::new(diarizer, rate, known))
     }
 
     fn metered(

@@ -544,6 +544,9 @@ A text server (`gufo serve llm`) answers:
 | `POST` | `/v1/rerank`, `/v1/reranking`, `/rerank`, `/reranking`, `/v2/rerank` | `gufo serve rerank` (Qwen3-Reranker-0.6B). A text server answers 501, and other servers answer 404 |
 | `POST` | `/v1/audio/transcriptions` | `gufo serve asr` (Qwen3-ASR, Nemotron 3.5 ASR) |
 | `GET` | `/v1/realtime?intent=transcription` | `gufo serve asr`: OpenAI's realtime transcription WebSocket, live for Qwen3-ASR and Nemotron 3.5 ASR |
+| `POST` | `/v1/audio/diarizations` | `gufo serve asr --diarization-model`: who talks when in an audio file (only in rusty-gufo) |
+| `POST`, `GET` | `/v1/audio/known_speakers` | `gufo serve asr --diarization-model`: learn voices, list the sets of them (only in rusty-gufo) |
+| `GET`, `DELETE` | `/v1/audio/known_speakers/{id}` | One set of known voices |
 | `POST` | `/v1/audio/speech` | `gufo serve tts` (Qwen3-TTS, OmniVoice, VoxCPM2) |
 | `GET` | `/v1/audio/speech/stream` | `gufo serve tts`: the vLLM-Omni incremental-text WebSocket |
 | `GET` | `/v1/audio/voices` | `gufo serve tts`: the voices a request may name |
@@ -829,10 +832,12 @@ audio after the segment's last word. The other sessions send an item's
 segments after its commit. As with the deltas, segments of audio that is
 then discarded, by `input_audio_buffer.clear` or a failed live
 transcription, are void: the next audio takes the item's id. A speaker keeps
-their label for the whole connection, whoever commits the turns. An item in
-which nobody seems to talk has no segments, and if the diarization model
-fails, the session goes on without speakers (`event=diarization_failed` in
-the log).
+their label for the whole connection, whoever commits the turns, or until
+the client [clears the speakers](#clearing-the-speakers-of-a-session). An
+item in which nobody seems to talk has no segments, and if the diarization
+model fails, the session goes on without speakers
+(`event=diarization_failed` in the log) until they are cleared. The server
+can also [know voices](#known-speakers) by name.
 
 `verbose_json`, the streamed `transcript.text.done` event and
 `gufo transcribe --format json` (schema `gufo.transcription.v1`) carry the
@@ -884,7 +889,10 @@ utterance and `silence_duration_ms` (default 500) ends a turn.
 `semantic_vad` is refused. WebSockets use
 the same bearer authentication and connection limits as HTTP. Messages are
 bounded to 4 MiB, queued input to 8 MiB/128 messages, and unconsumed output to
-a five-second socket timeout. Native generation observes close/disconnect;
+a five-second socket timeout. A connection on which neither side sends a
+message for two minutes is closed with 1001, as in Gufo; a WebSocket ping is
+answered but does not count, an event such as `input_audio_buffer.clear`
+does. Native generation observes close/disconnect;
 no per-server streaming flag or extra model is required.
 
 The same command serves [Nemotron 3.5 ASR Streaming 0.6B](models/nemotron-3.5-asr/README.md)
@@ -900,6 +908,103 @@ speakers to `diarized_json` and to realtime sessions. Realtime
 sessions with the language unset or English and without a prompt are
 transcribed live, text every 0.56 s while audio arrives; the others after
 the commit, as in Gufo.
+
+#### Known speakers
+
+With a diarization model the server also learns voices from recordings and
+then names them (only in rusty-gufo). `POST /v1/audio/known_speakers` takes
+OpenAI's two parallel fields, a name and a recording each:
+
+```sh
+curl -s localhost:8080/v1/audio/known_speakers \
+  -F 'known_speaker_names[]=Anna' -F 'known_speaker_references[]=@anna.wav' \
+  -F 'known_speaker_names[]=Ben' -F 'known_speaker_references[]=@ben-1.wav' \
+  -F 'known_speaker_names[]=Ben' -F 'known_speaker_references[]=@ben-2.wav'
+```
+
+```json
+{"id":"spk_SSf6eAE8QNZHv1uGbkQeXg3v","object":"audio.known_speakers","created_at":1798185600,"speakers":[{"name":"Anna","speech_seconds":9.2},{"name":"Ben","speech_seconds":11.5}]}
+```
+
+A reference is an audio file, as `file` of a transcription takes it, or a
+base64 data URL of one. A name given several times has several recordings;
+up to 32 recordings are allowed, together as long as the model's longest
+audio. About ten seconds of clear speech per voice are enough;
+`speech_seconds` says how much the model heard. Voices it cannot tell apart
+are refused with 400 `indistinct_known_speakers`, as is a recording without
+speech: other or longer recordings often help.
+
+The set can then be used by its ID, as often as wanted and by several
+requests at once. Each starts from the set as it was learned, so what one
+hears changes neither the set nor the others:
+
+- `known_speakers=ID` in `/v1/audio/transcriptions` with
+  `response_format=diarized_json` puts the names on the segments. Everyone
+  else is `A`, `B` and so on. OpenAI's `known_speaker_names[]` and
+  `known_speaker_references[]` in the same request do the same without a set.
+- `/v1/realtime?intent=transcription&known_speakers=ID` starts a session
+  that knows the speakers.
+- `known_speakers=ID` in `/v1/audio/diarizations`, below.
+
+`GET /v1/audio/known_speakers` lists the sets, `GET` with an ID returns one
+and `DELETE` forgets it; sessions that started from it keep it until they
+end. The server holds at most 64 sets (409 `too_many_known_speakers`), each
+about 1 MB, in memory only: neither the recordings nor the sets are written
+to disk, and none is left after a restart. An unknown ID is refused with 404
+`known_speakers_not_found`, malformed names or references with 400
+`invalid_known_speakers`, and without a diarization model everything here
+answers 503 `diarization_service_unavailable`.
+
+A set does not change. To add or remove a voice, learn a new set of the
+recordings wanted and delete the old one.
+
+`POST /v1/audio/diarizations` says who talks when in a `file`, without a
+transcription and without a threshold:
+
+```sh
+curl -s localhost:8080/v1/audio/diarizations \
+  -F file=@utterance.wav -F known_speakers=spk_SSf6eAE8QNZHv1uGbkQeXg3v
+```
+
+```json
+{"object":"audio.diarization","duration":1.28,"frame_seconds":0.01,"known_speakers":[{"name":"Anna","channel":0},{"name":"Ben","channel":1}],"probabilities":[[0.0021,0.9713,0.0004,0,0,0,0,0]]}
+```
+
+`probabilities` has a row per `frame_seconds` of audio with the probability
+that the speaker of each channel talks; several can at once. A speaker talks
+where the value is above 0.5. The channels that belong to no known speaker
+are strangers in the order they are heard. `Server-Timing` gives the times of
+`decode_audio` and `diarization`.
+
+#### Clearing the speakers of a session
+
+The model has eight places for speakers. A session that hears more than that,
+known ones included, gives a further voice the place of another, and so
+possibly a known speaker's name. A session that stays open for hours or days
+should therefore forget the strangers now and then, for example when a
+conversation is over. A new connection does that too, as every session starts
+from the set as it was learned; without one the client sends
+
+```json
+{"type":"speakers.clear"}
+```
+
+and from the next item on the session knows only the speakers it began with,
+as they were learned; without known speakers it knows nobody. The answer is
+`speakers.cleared`, with the ID of the set in `known_speakers` or `null`:
+
+```json
+{"type":"speakers.cleared","known_speakers":"spk_SSf6eAE8QNZHv1uGbkQeXg3v","event_id":"event_r1_12"}
+```
+
+With `"known_speakers":"ID"` in the event the session goes on with the voices
+of another set, for example one without a voice that is no longer wanted, and
+with `"known_speakers":null` with none. Clearing takes no noticeable time
+and can come at any moment, also while audio arrives: an item being
+transcribed live keeps the speakers it began with, and one transcribed after
+its commit has those known at the commit. Afterwards the strangers' labels
+begin with `A` again, so an `A` before and after it can be two people. The
+connection, its other settings and the numbering of items and segments stay.
 
 ### A1111 image API
 

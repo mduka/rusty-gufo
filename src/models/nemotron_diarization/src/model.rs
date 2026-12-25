@@ -276,10 +276,7 @@ impl Model {
     /// one frame per complete 10 ms.
     pub fn diarize(&self, samples: &[f32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
         let mut session = Session::new(self, self.config.offline)?;
-        // The features never hold the whole recording.
-        for block in samples.chunks(30 * self.config.features.sample_rate) {
-            session.push(block, cancelled)?;
-        }
+        session.push(samples, cancelled)?;
         session.finish(cancelled)?;
         Ok(session.take_probabilities())
     }
@@ -563,10 +560,7 @@ impl PassDevice {
 /// memory (about 1 MB). Sessions started from it know them and give them the
 /// same places; it does not change with them.
 #[derive(Debug, Clone)]
-pub struct Speakers {
-    windows: Windows,
-    cache: SpeakerCache,
-}
+pub struct Speakers(SpeakerCache);
 
 /// One recording or stream. Feeding the same samples in any split gives the
 /// same probabilities. A copy goes on from the same audio by itself.
@@ -591,20 +585,27 @@ impl<'m> Session<'m> {
     pub fn new(model: &'m Model, windows: Windows) -> Result<Self> {
         let config = &model.config;
         let cache = SpeakerCache::new(&config.cache, &windows, config.encoder.hidden);
-        Self::with_speakers(model, &Speakers { windows, cache })
+        Self::with_speakers(model, windows, &Speakers(cache))
     }
 
-    /// A new recording or stream in which `speakers` are known, with the
-    /// windows they were heard with. They come from a session of this
-    /// checkpoint.
-    pub fn with_speakers(model: &'m Model, speakers: &Speakers) -> Result<Self> {
+    /// A new recording or stream in which `speakers` are known. They come
+    /// from a session of this checkpoint, with these windows or with others
+    /// that keep no more recent frames.
+    pub fn with_speakers(
+        model: &'m Model,
+        windows: Windows,
+        Speakers(cache): &Speakers,
+    ) -> Result<Self> {
         let config = &model.config;
-        let Speakers { windows, ref cache } = *speakers;
-        if windows.chunk == 0 || config.pass_rows(&windows) > model.rows {
+        let rows = config.pass_rows(&windows);
+        if windows.chunk == 0 || rows > model.rows {
             return Err(failed("unsupported windows"));
         }
         if !cache.fits(&config.cache, config.encoder.hidden) {
             return Err(failed("the speakers were heard by another model"));
+        }
+        if cache.frames() + windows.chunk + windows.lookahead > rows {
+            return Err(failed("the speakers were heard with longer windows"));
         }
         Ok(Self {
             model,
@@ -612,7 +613,7 @@ impl<'m> Session<'m> {
             features: FeatureStream::new(&config.features, config.encoder.mel_bins)?,
             mel: Vec::new(),
             embeds: Vec::new(),
-            cache: cache.clone(),
+            cache: cache.clone().with_windows(&windows),
             probabilities: Vec::new(),
             passes: 0,
             compute_ms: 0.0,
@@ -623,7 +624,7 @@ impl<'m> Session<'m> {
     /// The speakers in the audio of the passes so far, after
     /// [`Self::finish`] in all of it.
     pub fn speakers(&self) -> Speakers {
-        Speakers { windows: self.windows, cache: self.cache.clone() }
+        Speakers(self.cache.clone())
     }
 
     /// The speaker probabilities so far, `[frames][speakers]`, a frame per
@@ -651,8 +652,12 @@ impl<'m> Session<'m> {
         if self.finished {
             return Err(failed("push after finish"));
         }
-        self.features.push(samples, &mut self.mel);
-        self.run(false, cancelled)
+        // The features never hold a whole recording.
+        for block in samples.chunks(30 * self.model.config.features.sample_rate) {
+            self.features.push(block, &mut self.mel);
+            self.run(false, cancelled)?;
+        }
+        Ok(())
     }
 
     /// Ends the audio: the frames of its complete 10 ms steps, the last

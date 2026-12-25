@@ -17,6 +17,15 @@ Notable user-facing changes are recorded here. Versions follow
   arrives, and `gufo transcribe --live` prints its text the same way. Words
   said at the same time stay with one speaker
   ([Nemotron 3 Diarization](docs/models/nemotron-3-diarization/README.md)).
+* Known voices: `POST /v1/audio/known_speakers` learns them from recordings,
+  and transcripts (`known_speakers=ID` or OpenAI's `known_speaker_names[]`
+  and `known_speaker_references[]` with `diarized_json`) and realtime
+  sessions (`&known_speakers=ID`) then use their names instead of `A` and
+  `B`. `POST /v1/audio/diarizations` answers who talks when in an audio file,
+  without a transcription. The event `speakers.clear` makes a running
+  realtime session forget everyone else it has heard, or go on with other
+  known voices, without a new connection
+  ([known speakers](docs/SERVER.md#known-speakers)).
 * Nemotron 3.5 ASR reports when each word and each sentence is said:
   `verbose_json` has `segments` and `words` with `native` times, where it
   had `segments: []` and no `words`, and so has `gufo transcribe --format

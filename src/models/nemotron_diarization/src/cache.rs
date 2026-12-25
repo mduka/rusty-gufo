@@ -49,6 +49,11 @@ impl SpeakerCache {
         }
     }
 
+    /// The cache for passes with `windows` from here on.
+    pub fn with_windows(self, windows: &Windows) -> Self {
+        Self { fifo_length: windows.fifo, update: windows.update, ..self }
+    }
+
     /// Whether a model with this policy and encoder width can go on from the
     /// cache.
     pub fn fits(&self, policy: &CachePolicy, hidden: usize) -> bool {

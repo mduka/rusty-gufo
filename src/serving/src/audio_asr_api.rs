@@ -18,6 +18,8 @@ use gufo_ext_asr::{TranscriptionError, TranscriptionRequest, TranscriptionTiming
 use crate::asr_service::AsrService;
 use crate::audio_asr_result::{TranscriptionFields, append_transcription_timestamps};
 use crate::http::{BodyWriter, HttpRequest, HttpResponse, StreamLog};
+use crate::known_speakers::KnownSpeakers;
+use crate::known_speakers_api::{VoiceFields, known_speakers};
 use crate::multipart::{self, Failure, Limits};
 use crate::transcription_audio::{decode_transcription_audio, resample_for_transcription};
 
@@ -28,15 +30,15 @@ const MAXIMUM_TEXT_FIELD_BYTES: usize = 16 << 10;
 const MAXIMUM_FIELDS: usize = 12;
 
 /// A form field's content (`MultipartPart`).
-struct Part {
-    body: Vec<u8>,
+pub(crate) struct Part {
+    pub body: Vec<u8>,
 }
 
 fn dump(value: &Value) -> String {
     value.dump().unwrap_or_default()
 }
 
-fn error(status: u16, reason: &str, message: &str, code: &str) -> HttpResponse {
+pub(crate) fn error(status: u16, reason: &str, message: &str, code: &str) -> HttpResponse {
     let root = Value::object().with(
         "error",
         Value::object()
@@ -201,25 +203,40 @@ fn text(part: Option<&Part>) -> String {
     part.map(|p| String::from_utf8_lossy(&p.body).into_owned()).unwrap_or_default()
 }
 
-fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpResponse> {
+/// A form's fields by name, and the recordings of known speakers in it.
+pub(crate) struct Form {
+    pub parts: HashMap<String, Part>,
+    pub voices: VoiceFields,
+}
+
+/// Reads a multipart form. `take` gets each field first and returns whether
+/// it kept it; the others cannot repeat.
+pub(crate) fn read_form(
+    request: &HttpRequest,
+    take: &mut dyn FnMut(&str, &[u8]) -> bool,
+) -> Result<std::result::Result<Form, Box<HttpResponse>>> {
     let mut parts: HashMap<String, Part> = HashMap::new();
-    let mut requested = TranscriptionFields { segments: false, words: false };
-    let mut invalid_granularity = false;
+    let mut voices = VoiceFields::default();
+    let mut fields = 0;
     let mut duplicate: Option<String> = None;
     let form = multipart::parse(
         &request.header("content-type"),
         &request.body,
-        Limits { max_fields: MAXIMUM_FIELDS, unique_names: false },
+        Limits { max_fields: MAXIMUM_FIELDS + VoiceFields::MAXIMUM, unique_names: false },
         &mut |field| {
-            if field.name == "timestamp_granularities[]" {
-                match field.content {
-                    b"segment" => requested.segments = true,
-                    b"word" => requested.words = true,
-                    _ => invalid_granularity = true,
-                }
+            // rusty-gufo: recordings of known speakers have a limit of their
+            // own.
+            if voices.take(&field.name, field.content) {
                 return true;
             }
-            // Only the array can repeat. Stop before copying a second file.
+            fields += 1;
+            if fields > MAXIMUM_FIELDS {
+                return false;
+            }
+            if take(&field.name, field.content) {
+                return true;
+            }
+            // Only an array can repeat. Stop before copying a second file.
             match parts.entry(field.name) {
                 Entry::Occupied(entry) => {
                     duplicate = Some(entry.key().clone());
@@ -233,30 +250,49 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         },
     );
     let message = match (form, duplicate) {
-        (Ok(()), _) => None,
+        (Ok(()), _) => return Ok(Ok(Form { parts, voices })),
         (Err(Failure::NotFormData | Failure::Boundary), _) => {
-            return Ok(error(
+            return Ok(Err(Box::new(error(
                 400,
                 "Bad Request",
                 "Content-Type must be multipart/form-data with a boundary",
                 "invalid_content_type",
-            ));
+            ))));
         }
         (Err(Failure::NoMemory), _) => {
             return Err(Error::runtime("Rust multipart parser failed internally"));
         }
-        (Err(Failure::TooManyFields), _) => {
-            Some("multipart request contains too many fields".into())
+        // The field handler stops at a repeated name and at one field too
+        // many.
+        (Err(Failure::Stopped), Some(name)) => format!("multipart field is duplicated: {name}"),
+        (Err(Failure::TooManyFields | Failure::Stopped), _) => {
+            "multipart request contains too many fields".into()
         }
-        // The field handler stops at a repeated name.
-        (Err(_), Some(name)) => Some(format!("multipart field is duplicated: {name}")),
-        (Err(Failure::Malformed(message)), None) => Some(message.to_owned()),
+        (Err(Failure::Malformed(message)), _) => message.to_owned(),
         // The parser leaves repeated names to the handler.
-        (Err(Failure::Duplicate(_) | Failure::Stopped), None) => Some(String::new()),
+        (Err(Failure::Duplicate(_)), _) => String::new(),
     };
-    if let Some(message) = message {
-        return Ok(error(400, "Bad Request", &message, "invalid_multipart"));
-    }
+    Ok(Err(Box::new(error(400, "Bad Request", &message, "invalid_multipart"))))
+}
+
+fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpResponse> {
+    let mut requested = TranscriptionFields { segments: false, words: false };
+    let mut invalid_granularity = false;
+    let form = read_form(request, &mut |name, content| {
+        if name != "timestamp_granularities[]" {
+            return false;
+        }
+        match content {
+            b"segment" => requested.segments = true,
+            b"word" => requested.words = true,
+            _ => invalid_granularity = true,
+        }
+        true
+    })?;
+    let Form { parts, voices } = match form {
+        Ok(form) => form,
+        Err(refusal) => return Ok(*refusal),
+    };
     // As in vLLM and the other OpenAI-compatible servers, unknown fields are
     // ignored.
     let Some(file) = parts.get("file").filter(|f| !f.body.is_empty()) else {
@@ -333,6 +369,16 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
             "unsupported_option",
         ));
     }
+    // rusty-gufo: names of known speakers for the segments.
+    let set = parts.get("known_speakers");
+    if !diarized && (set.is_some() || !voices.is_empty()) {
+        return Ok(error(
+            400,
+            "Bad Request",
+            "known speakers require diarized_json",
+            "unsupported_option",
+        ));
+    }
     let mut stream = false;
     if let Some(value) = parts.get("stream") {
         if value.body != b"true" && value.body != b"false" {
@@ -399,6 +445,10 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         }
     };
     let decode_ms = decode_begin.elapsed().as_secs_f64() * 1000.0;
+    let known = match known_speakers(service, set.map(|set| &set.body[..]), &voices, &cancelled) {
+        Ok(known) => known,
+        Err(refusal) => return Ok(*refusal),
+    };
     let input = TranscriptionRequest {
         wav: audio.wav,
         context: text(prompt),
@@ -409,10 +459,10 @@ fn transcribe(request: &HttpRequest, service: &Arc<AsrService>) -> Result<HttpRe
         pcm16k: audio.pcm16k,
     };
     if stream {
-        return Ok(streaming_transcription(request, service, input, diarized));
+        return Ok(streaming_transcription(request, service, input, diarized, known));
     }
     let transcribed = if diarized {
-        service.transcribe_speakers(&input, None, &cancelled)
+        service.transcribe_speakers(&input, known.as_deref(), None, &cancelled)
     } else {
         service.transcribe(&input, None, &cancelled)
     };
@@ -488,6 +538,7 @@ fn streaming_transcription(
     service: &Arc<AsrService>,
     input: TranscriptionRequest,
     diarized: bool,
+    known: Option<Arc<KnownSpeakers>>,
 ) -> HttpResponse {
     let log = Arc::new(Mutex::new(StreamLog::default()));
     let mut response = HttpResponse::new(200, "OK", Vec::new())
@@ -532,7 +583,7 @@ fn streaming_transcription(
         };
         let stop = || !connected.get() || cancelled.as_ref().is_some_and(|c| c());
         let outcome = if diarized {
-            service.transcribe_speakers(&input, Some(&mut progress), &stop)
+            service.transcribe_speakers(&input, known.as_deref(), Some(&mut progress), &stop)
         } else {
             service.transcribe(&input, Some(&mut progress), &stop)
         };

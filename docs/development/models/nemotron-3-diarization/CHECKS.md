@@ -10,6 +10,7 @@ GUFO_NEMOTRON_DIARIZATION_MODEL=models/Nemotron-3-Diarization \
   cargo test --profile gpu-test -p gufo-nemotron-diarization --features gpu,models
 cargo test -p gufo-serve --lib speakers                           # words to speakers
 cargo test -p gufo-serve --test asr_speakers                      # diarized_json over a fake model
+cargo test -p gufo-serve --test known_speakers                    # known voices and diarizations over fake models
 cargo test -p gufo-serve --test audio_websocket                   # realtime segments over fake models
 cargo test -p gufo-realtime-voice segments                        # the segment events of a session
 ```
@@ -26,8 +27,9 @@ cargo test -p gufo-realtime-voice segments                        # the segment 
   split; a live stream goes on with the same bits after its rest was asked
   for; sessions started from the speakers another one heard
   (`Session::with_speakers`) give both voices the places they had there,
-  alone and in any order, and leave that state as it is; audio shorter than
-  a frame, silence and cancellation.
+  alone and in any order, and leave that state as it is; voices heard as a
+  whole recording are known to live streams and other recordings, from a
+  second of speech; audio shorter than a frame, silence and cancellation.
 - `speakers` and `asr_speakers` (gufo-serve): which speaker a word gets,
   where segments split, which formats run the model, the buffered and
   streamed answers, silence, failures and the refusal of a model without
@@ -36,7 +38,14 @@ cargo test -p gufo-realtime-voice segments                        # the segment 
 - `audio_websocket` and `segments`: which segments come before the commit
   and which after it, labels and ids over several items of a connection,
   items transcribed after their commit, and a session that goes on without
-  speakers when the diarization model fails.
+  speakers when the diarization model fails; a session with known voices,
+  one that has more speakers than the model has places, and `speakers.clear`
+  with the same set, another, a deleted one and none, between items and
+  within one.
+- `known_speakers`: learning, listing and deleting sets, recordings that are
+  refused and why, the probabilities of a diarization with a set, with the
+  recordings in the request and without, names in buffered and streamed
+  transcripts, and a server without a diarization model.
 - The kernel crate's extents test probes every launcher of `launch.toml`.
 
 ## The reference

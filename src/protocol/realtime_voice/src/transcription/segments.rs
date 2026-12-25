@@ -1,6 +1,7 @@
-//! `conversation.item.input_audio_transcription.segment` events: what a
-//! speaker said within an item, for a host with a diarization model. Only in
-//! rusty-gufo; Gufo's sessions report no speakers.
+//! Sessions of a host with a diarization model:
+//! `conversation.item.input_audio_transcription.segment` events tell what a
+//! speaker said within an item, and `speakers.clear` forgets the speakers
+//! heard. Only in rusty-gufo; Gufo's sessions report no speakers.
 
 use gufo_json::{Number, Value};
 
@@ -18,7 +19,35 @@ pub struct Segment {
     pub end: f64,
 }
 
+/// Whom a session knows after `speakers.clear`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Known<'a> {
+    /// Those it knew before anyone talked.
+    Same,
+    /// Nobody.
+    Nobody,
+    /// The speakers of this set.
+    Set(&'a str),
+}
+
+/// The error of `speakers.clear` without a diarization model.
+pub const NO_SPEAKERS: &str = "the session has no diarization model";
+
 impl<H: Host> Session<H> {
+    /// Forgets the speakers heard, from the next item on, and reports the set
+    /// of those the session knows then.
+    pub(super) fn clear_speakers(&self, known: Option<&Value>) -> Step {
+        let known = match known {
+            None => Known::Same,
+            Some(Value::Null) => Known::Nobody,
+            Some(Value::String(set)) => Known::Set(set),
+            Some(_) => return Err("known_speakers must be a string or null".into()),
+        };
+        let set = self.host.clear_speakers(known)?;
+        let set = set.map_or(Value::Null, text);
+        self.send(event("speakers.cleared", [("known_speakers", set)]))
+    }
+
     /// Sends the segments the last runner call completed.
     pub(super) fn send_segments(&self, item: &str) -> Step {
         let seconds = |time| Value::Number(Number::new(time).expect("a time is finite"));
@@ -46,7 +75,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::super::ffi::{GufoRealtimeVadEvent, RunFailure, Transcription, TranscriptionHost};
-    use super::Segment;
+    use super::{Known, Segment};
 
     /// A host whose every runner call completes the next of `segments`; the
     /// second live stream fails.
@@ -133,6 +162,15 @@ mod tests {
         fn segments(&self) -> Vec<Segment> {
             std::mem::take(&mut self.ready.borrow_mut())
         }
+
+        fn clear_speakers(&self, known: Known<'_>) -> Result<Option<String>, String> {
+            match known {
+                Known::Same => Ok(Some("first".into())),
+                Known::Nobody => Ok(None),
+                Known::Set("second") => Ok(Some("second".into())),
+                Known::Set(_) => Err("no such set".into()),
+            }
+        }
     }
 
     fn segment(id: &str, speaker: &str, text: &str, start: f64, end: f64) -> Segment {
@@ -181,5 +219,34 @@ mod tests {
         assert_eq!(buffered.len(), 2, "{buffered:?}");
         assert!(buffered[0].contains(r#""id":"seg_2","speaker":"A""#), "{buffered:?}");
         assert!(buffered[1].contains("transcription.completed"));
+    }
+
+    #[test]
+    fn speakers_are_cleared_on_request() {
+        let host = Host::default();
+        let sent = host.sent.clone();
+        let mut session = Transcription::new("r".into(), "asr".into(), true, host);
+        let mut answer = |members: &str| -> String {
+            let event = format!(r#"{{"type":"speakers.clear"{members}}}"#);
+            assert!(session.handle(event.as_bytes()));
+            sent.borrow_mut().pop().expect("an answer")
+        };
+        for (members, set) in [
+            ("", r#""first""#),
+            (r#","known_speakers":"second""#, r#""second""#),
+            (r#","known_speakers":null"#, "null"),
+        ] {
+            let cleared = format!(r#"{{"type":"speakers.cleared","known_speakers":{set},"#);
+            let answer = answer(members);
+            assert!(answer.starts_with(&cleared), "{answer}");
+        }
+        for (members, message) in [
+            (r#","known_speakers":"third""#, "no such set"),
+            (r#","known_speakers":["x"]"#, "known_speakers must be a string or null"),
+            (r#","x":1"#, "unsupported transcription field: x"),
+        ] {
+            let answer = answer(members);
+            assert!(answer.contains(message) && answer.contains(r#""type":"error""#), "{answer}");
+        }
     }
 }
