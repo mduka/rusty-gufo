@@ -890,10 +890,13 @@ utterance and `silence_duration_ms` (default 500) ends a turn.
 the same bearer authentication and connection limits as HTTP. Messages are
 bounded to 4 MiB, queued input to 8 MiB/128 messages, and unconsumed output to
 a five-second socket timeout. A connection on which neither side sends a
-message for two minutes is closed with 1001, as in Gufo; a WebSocket ping is
-answered but does not count, an event such as `input_audio_buffer.clear`
-does. Native generation observes close/disconnect;
-no per-server streaming flag or extra model is required.
+message for two minutes is closed with 1001. A client's WebSocket ping
+counts as a message (in Gufo it does not), so a client that pings, as
+Python's `websockets` does every 20 seconds by itself, keeps a silent session
+open; browsers offer no ping, and there an event such as
+`{"type":"session.update","session":{}}` does the same. Native generation
+observes close/disconnect; no per-server streaming flag or extra model is
+required.
 
 The same command serves [Nemotron 3.5 ASR Streaming 0.6B](models/nemotron-3.5-asr/README.md)
 when `--model` names its Hugging Face directory: model id

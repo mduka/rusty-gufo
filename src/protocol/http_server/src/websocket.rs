@@ -20,7 +20,8 @@ const MAX_QUEUE_BYTES: usize = 8 << 20;
 const MAX_QUEUE_MESSAGES: usize = 128;
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 /// A session where neither side sent anything for this long closes with 1001,
-/// like the socket receive timeout the C++ transport used.
+/// like the socket receive timeout the C++ transport used. A client's ping
+/// counts here, unlike in Gufo.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Unread client bytes are drained this long before the socket closes: on
 /// Windows, closing with unread data aborts the connection with RST and
@@ -307,6 +308,7 @@ pub(crate) fn run_websocket_session(
                     shared.ready.notify_one();
                 }
                 Event::Ping(payload) => {
+                    shared.touch();
                     if !shared.is_closed() && !write_frame(&runtime, &writer, OPCODE_PONG, payload)
                     {
                         break;
@@ -377,15 +379,16 @@ mod tests {
         }
     }
 
-    // A session where neither side speaks closes with 1001 after the idle
-    // limit, then drains and closes the socket.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn silent_session_closes_after_idle_limit() {
-        const IDLE: Duration = Duration::from_millis(300);
+    const IDLE: Duration = Duration::from_millis(300);
+
+    /// A session that only receives, with [`IDLE`] as its limit: the client's
+    /// socket behind the upgrade, the bytes read past it and the server's
+    /// shutdown, which must live as long as the session.
+    async fn silent_session() -> (TcpStream, Vec<u8>, watch::Sender<bool>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
-        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-        let server = tokio::spawn(async move {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        tokio::spawn(async move {
             let (stream, _) = listener.accept().await.expect("accept");
             let service = service_fn(move |mut req: Request<Incoming>| {
                 let on_upgrade = hyper::upgrade::on(&mut req);
@@ -417,7 +420,6 @@ mod tests {
             )
             .await
             .expect("write");
-        let started = Instant::now();
         let mut buffer = Vec::new();
         while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
             let len = buffer.len() + 1;
@@ -425,7 +427,16 @@ mod tests {
         }
         let head_end = buffer.windows(4).position(|w| w == b"\r\n\r\n").expect("head") + 4;
         assert!(buffer.starts_with(b"HTTP/1.1 101"));
-        let mut frame = buffer.split_off(head_end);
+        let rest = buffer.split_off(head_end);
+        (client, rest, shutdown_tx)
+    }
+
+    // A session where neither side speaks closes with 1001 after the idle
+    // limit, then drains and closes the socket.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_session_closes_after_idle_limit() {
+        let started = Instant::now();
+        let (mut client, mut frame, _shutdown) = silent_session().await;
         read_until(&mut client, &mut frame, 4).await;
         assert_eq!(&frame[..4], b"\x88\x02\x03\xE9");
         assert!(started.elapsed() >= IDLE);
@@ -436,6 +447,27 @@ mod tests {
             .expect("server closes the socket")
             .expect("read");
         assert_eq!(n, 0);
-        server.await.expect("server task");
+    }
+
+    // A client that only pings keeps its session past the idle limit, which
+    // then counts from the last ping (Gufo's counts from the last message).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pings_keep_a_session_open() {
+        let (mut client, mut frames, _shutdown) = silent_session().await;
+        let started = Instant::now();
+        let mut pinged = started;
+        while started.elapsed() < 3 * IDLE {
+            tokio::time::sleep(IDLE / 6).await;
+            pinged = Instant::now();
+            // Masked with zeros.
+            client.write_all(b"\x89\x82\0\0\0\0hi").await.expect("ping");
+            read_until(&mut client, &mut frames, 4).await;
+            assert_eq!(frames, b"\x8A\x02hi");
+            frames.clear();
+        }
+        read_until(&mut client, &mut frames, 4).await;
+        assert_eq!(frames, b"\x88\x02\x03\xE9");
+        // The session counts whole milliseconds.
+        assert!(pinged.elapsed() + Duration::from_millis(1) >= IDLE);
     }
 }

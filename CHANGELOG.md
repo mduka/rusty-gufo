@@ -26,6 +26,9 @@ Notable user-facing changes are recorded here. Versions follow
   realtime session forget everyone else it has heard, or go on with other
   known voices, without a new connection
   ([known speakers](docs/SERVER.md#known-speakers)).
+* A client's WebSocket ping keeps its connection open: realtime and speech
+  sessions on which nobody spoke for two minutes were closed with 1001 even
+  when the client pinged ([realtime sessions](docs/SERVER.md#other-model-services)).
 * The delay of Nemotron 3.5 ASR's live transcription can be chosen, 0.08 to
   1.12 s, the longer the more accurate: `--live-delay LEVEL` of `gufo serve
   asr` and `gufo transcribe --live`, and OpenAI's `delay` of a realtime
